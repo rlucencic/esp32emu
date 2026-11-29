@@ -495,10 +495,12 @@ static PRESENT_HOT uint32_t line_hash(const uint16_t *line, int width)
  * PRESENT_MS: a pointer's move shows within the frame. What it draws is held
  * to PRESENT_ROWS_PER_S panel rows a second: a round over its share makes
  * the next ones wait, so a scroll that changes every row leaves the PSRAM's
- * time to the emulation.
+ * time to the emulation. 30 whole pictures on the Tab5 (its rows go by
+ * strips); on the MaTouch, whose framebuffer the panel's refills read, the
+ * 25 the presenter could draw every 40 ms before.
  */
 #ifndef PRESENT_ROWS_PER_S
-#define PRESENT_ROWS_PER_S  (VIEW_H * 30)
+#define PRESENT_ROWS_PER_S  (VIEW_H * (LCD_STRIPS ? 30 : 25))
 #endif
 
 /* Widest source line (the Amiga's super-hires frames on the Tab5), widest

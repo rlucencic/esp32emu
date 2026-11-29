@@ -434,16 +434,22 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
   Which lines changed: each line rendered and hashed (every 40 ms), or,
   with the machine's optional `line_key(y)` (a value that changes whenever
   the line's picture does: esp32mac3's, its VRAM's writes counted per 512
-  bytes), only the lines whose keys changed are rendered (each key read
+  bytes; esp32ste's, its screen memory's, with each line's colours), only
+  the lines whose keys changed are rendered (each key read
   before its line, so the machine bumps a key after the write it
   describes), every 2 s (`AUDIT_MS`) the hashes compared all the same. With
   keys the presenter looks after every emulated frame (the emulation task
   wakes it, `s_present_task`) under a budget of `PRESENT_ROWS_PER_S`
-  panel rows a second (30 whole pictures; a round over its share makes the
-  next ones wait). esp32mac3 (2026-11-28, its `docs/cpu-cost-2026-11-28.md`):
-  a scrolled window ~15 pictures a second instead of 6.5, a pointer's move
-  on the panel in 25-30 ms instead of ~60, and the LC III's CPU 7% faster
-  meanwhile. `tools/test_presenter_snapshots.py` (576 cases) runs every
+  panel rows a second (30 whole pictures on the Tab5, 25 on the MaTouch:
+  as many as it drew every 40 ms before, its framebuffer being what the
+  panel's refills read; a round over its share makes the next ones wait).
+  esp32mac3 (2026-11-28, its `docs/cpu-cost-2026-11-28.md`): a scrolled
+  window ~15 pictures a second instead of 6.5, a pointer's move on the
+  panel in 25-30 ms instead of ~60, and the LC III's CPU 7% faster
+  meanwhile. esp32ste (2026-11-28, Tab5): a full screen scroll ~21
+  pictures a second instead of ~11, GEM's pointer 25 ms instead of 51. A
+  whole changed picture takes the presenter ~47 ms on the Tab5, mostly
+  waiting for the PPA to turn 90 strips of 1152 pixels (To do). `tools/test_presenter_snapshots.py` (576 cases) runs every
   case through strips and the framebuffer against the framebuffer's
   unkeyed picture (the panel mocked, starting as garbage), with the keyed
   cases (a change after a line was rendered, a change no key saw, which
@@ -921,6 +927,15 @@ and the cores.
   - Compatibility with Oric Atmos BASIC 1.1 and testing with original Oric
     software.
 
+- **The presenter's strips while the PPA turns the last** (2026-11-28): a
+  picture that changes whole (an ST scrolling every row) shows ~21 times a
+  second on the Tab5: the presenter makes a strip and then waits, blocked,
+  for the PPA to turn it (core 0 51% busy, ~47 ms a picture). Two strips,
+  the PPA's transfers non-blocking: make the next while it turns the last
+  (another 20 KB of internal RAM); maybe 16-row strips (half the PPA's
+  calls). Measure with esp32ste's `tools/scrollboot.py` disks (pictures a
+  second on the panel, the CPU's speed) and check the Mac's and the
+  Amiga's pictures read back (`L`) alike.
 - **README screenshots, from time to time** (the user, 2026-10-21): for
   every emulator, replace them with more spectacular ones as we find them
   (games, demos, desktops at their best), following "README screenshots"
