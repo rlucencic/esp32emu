@@ -130,6 +130,28 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 - `M68K_VECTOR_CALLBACK(v)` (in `m68ki_jump_vector()`): every exception,
   after its frame is pushed (`m68k_host_exception()`). The ST uses it to
   find GEMDOS's memory block (`Getmpb`, trap #13) for the free RAM display.
+- An interrupt costs the level's autovector time whatever vector the
+  acknowledge gives (`m68ki_exception_interrupt()`, 2026-11-29): the
+  exception table has 4 for the user vectors (48-255), so the ST's MFP
+  interrupts cost 4 cycles instead of 44. The other machines autovector.
+  `test_interrupt_cycles` compares the two.
+- `CONFIG_M68K_BUS_SLOTS` (`-DM68K_BUS_SLOTS`, off unless a project sets
+  it, the ST does; 2026-11-29): `M68K_SLOT_ROUND()` after each
+  instruction in Musashi's loops rounds the remaining cycles down to a
+  multiple of 4, so every instruction takes whole 4-cycle bus slots, its
+  dynamic parts (shifts, MULU's bits, branches) included: the ST's 68000
+  shares RAM with the video in 4-cycle slots (DBRA 12, EXG 8). A rounded
+  table can't do it (the dynamic parts come after). A machine's own loop
+  (`M68K_HOST_LOOP`) does its own. `CONFIG_M68K_DIVIDE_TIMING`
+  (`-DM68K_DIVIDE_TIMING`, the ST too): DIVU and DIVS give back what the
+  table's worst case (140, 158) overcharges, from the 68000's microcode
+  steps (Jorge Cwik's analysis: 76-136 and 120-156 cycles, an overflow
+  10 or 16-18); `M68K_DIVU_TIME()`/`M68K_DIVS_TIME()` in the four
+  handlers (`m68k_in.c`, regenerated). Measured against Hatari's
+  cycle-exact 68000 with esp32ste's `tools/cpuprobe.py`. `make -C
+  components/musashi/test run-st` runs the checks with both
+  (`test_bus_slots`, `test_divide_time`; the other builds check the
+  table's times), and with the divides alone.
 - `m68k_use_table_copies(buf)` (in `m68kcpu.c`, needs `<string.h>`): runs
   from copies of the opcode jump table and the 68000 cycle table in `buf`
   (0x50000 bytes). On the ESP32 read-only data stays in flash, so the

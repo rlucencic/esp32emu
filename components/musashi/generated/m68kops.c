@@ -12450,6 +12450,7 @@ static void m68k_op_divs_16_d(void)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -12488,6 +12489,7 @@ static void m68k_op_divs_16_ai(void)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -12526,6 +12528,7 @@ static void m68k_op_divs_16_pi(void)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -12564,6 +12567,7 @@ static void m68k_op_divs_16_pd(void)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -12602,6 +12606,7 @@ static void m68k_op_divs_16_di(void)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -12640,6 +12645,7 @@ static void m68k_op_divs_16_ix(void)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -12678,6 +12684,7 @@ static void m68k_op_divs_16_aw(void)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -12716,6 +12723,7 @@ static void m68k_op_divs_16_al(void)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -12754,6 +12762,7 @@ static void m68k_op_divs_16_pcdi(void)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -12792,6 +12801,7 @@ static void m68k_op_divs_16_pcix(void)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -12830,6 +12840,7 @@ static void m68k_op_divs_16_i(void)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -12866,6 +12877,7 @@ static void m68k_op_divu_16_d(void)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 
@@ -12892,6 +12904,7 @@ static void m68k_op_divu_16_ai(void)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 
@@ -12918,6 +12931,7 @@ static void m68k_op_divu_16_pi(void)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 
@@ -12944,6 +12958,7 @@ static void m68k_op_divu_16_pd(void)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 
@@ -12970,6 +12985,7 @@ static void m68k_op_divu_16_di(void)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 
@@ -12996,6 +13012,7 @@ static void m68k_op_divu_16_ix(void)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 
@@ -13022,6 +13039,7 @@ static void m68k_op_divu_16_aw(void)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 
@@ -13048,6 +13066,7 @@ static void m68k_op_divu_16_al(void)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 
@@ -13074,6 +13093,7 @@ static void m68k_op_divu_16_pcdi(void)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 
@@ -13100,6 +13120,7 @@ static void m68k_op_divu_16_pcix(void)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 
@@ -13126,6 +13147,7 @@ static void m68k_op_divu_16_i(void)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 

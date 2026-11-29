@@ -908,6 +908,85 @@ extern jmp_buf m68ki_aerr_trap;
 #define GET_CYCLES()     m68ki_remaining_cycles
 #define USE_ALL_CYCLES() m68ki_remaining_cycles %= CYC_INSTRUCTION(REG_IR)
 
+/* M68K_BUS_SLOTS (esp32emu, the Atari ST): the 68000 shares RAM with the
+ * video in 4-cycle slots, so each instruction takes a whole number of them
+ * (DBRA 12, EXG 8, LSL.L #1 12). The remaining cycles go down to a multiple
+ * of 4 after each instruction: its time rounded up, the dynamic parts
+ * (shifts, branches, MULU's bits) with it, for slices begun on that grid
+ */
+#ifdef M68K_BUS_SLOTS
+#define M68K_SLOT_ROUND() (m68ki_remaining_cycles &= ~3)
+#else
+#define M68K_SLOT_ROUND()
+#endif
+
+/* M68K_DIVIDE_TIMING (esp32emu, the Atari ST): the 68000's DIVU and DIVS
+ * take their real time instead of the table's worst case (140, 158 plus
+ * the operand's). The microcode works out the quotient's bits from the top,
+ * a step a bit; its time depends on what each step finds (Jorge Cwik's
+ * analysis of the 68000's division, 2008): DIVU 76-136 cycles, DIVS
+ * 120-156, an overflow found at once 10 (DIVU) or 16-18 (DIVS).
+ */
+#ifdef M68K_DIVIDE_TIMING
+static inline int m68ki_divu_time(uint32 dividend, uint divisor)
+{
+	if((dividend >> 16) >= divisor)
+		return 10;
+	/* 15 steps: the dividend shifted left a bit; a bit shifted out forces
+	 * a subtraction (2 clocks), else 4 clocks, 2 of them back if the
+	 * divisor goes in
+	 */
+	uint32 d = dividend, hi = (uint32)divisor << 16;
+	int t = 76;
+	for(int i = 0; i < 15; i++)
+	{
+		uint32 out = d & 0x80000000u;
+		d <<= 1;
+		if(out)
+			d -= hi;
+		else
+		{
+			t += 4;
+			if(d >= hi)
+			{
+				d -= hi;
+				t -= 2;
+			}
+		}
+	}
+	return t;
+}
+
+static inline int m68ki_divs_time(sint32 dividend, sint16 divisor)
+{
+	uint32 ad = dividend < 0 ? 0u - (uint32)dividend : (uint32)dividend;
+	uint ar = divisor < 0 ? (uint)(-divisor) : (uint)divisor;
+	int t = dividend < 0 ? 14 : 12;
+	if((ad >> 16) >= ar)
+		return t + 4;
+	t += 110;
+	if(divisor >= 0)
+		t += dividend < 0 ? 2 : -2;
+	/* 2 clocks for each of the quotient's 15 high bits that is clear */
+	uint32 q = ad / ar;
+	for(int i = 0; i < 15; i++)
+	{
+		if(!(q & 0x8000))
+			t += 2;
+		q <<= 1;
+	}
+	return t;
+}
+
+#define M68K_DIVU_TIME(dividend, divisor) \
+	do { if(CPU_TYPE_IS_000(CPU_TYPE)) ADD_CYCLES(140 - m68ki_divu_time(dividend, divisor)); } while(0)
+#define M68K_DIVS_TIME(dividend, divisor) \
+	do { if(CPU_TYPE_IS_000(CPU_TYPE)) ADD_CYCLES(158 - m68ki_divs_time(dividend, divisor)); } while(0)
+#else
+#define M68K_DIVU_TIME(dividend, divisor)
+#define M68K_DIVS_TIME(dividend, divisor)
+#endif
+
 
 
 /* ----------------------------- Read / Write ----------------------------- */
@@ -2273,8 +2352,11 @@ static inline void m68ki_exception_interrupt(uint int_level)
 
 	m68ki_jump(new_pc);
 
-	/* Defer cycle counting until later */
-	USE_CYCLES(CYC_EXCEPTION[vector]);
+	/* Defer cycle counting until later. An interrupt takes the same time
+	 * whatever vector it was given: the table has 4 for the user vectors
+	 * (48-255), which a device's own vector (the ST's MFP) landed on
+	 */
+	USE_CYCLES(CYC_EXCEPTION[EXCEPTION_INTERRUPT_AUTOVECTOR+int_level]);
 
 #if !M68K_EMULATE_INT_ACK
 	/* Automatically clear IRQ if we are not using an acknowledge scheme */

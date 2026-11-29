@@ -56,4 +56,22 @@ menu "68000 core (Musashi)"
             68EC020: no call, no address mask for the next word). Musashi
             runs the PCs it leaves (odd ones: the address error).
 
+    config M68K_BUS_SLOTS
+        bool "Instructions take whole 4-cycle bus slots"
+        default n
+        help
+            The Atari ST's 68000 shares RAM with the video in 4-cycle
+            slots, so every instruction takes a multiple of 4 cycles (DBRA
+            12, EXG 8, LSL.L #1 12): the remaining cycles are rounded down
+            to a multiple of 4 after each one. The machine's slices start
+            on that grid.
+
+    config M68K_DIVIDE_TIMING
+        bool "DIVU and DIVS take their real time"
+        default n
+        help
+            The 68000's divisions take a time that depends on the numbers
+            (DIVU 76-136 cycles, DIVS 120-156, plus the operand's) instead
+            of the cycle table's worst case (140, 158). The Atari ST's.
+
 endmenu

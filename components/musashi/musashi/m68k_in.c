@@ -4461,6 +4461,7 @@ M68KMAKE_OP(divs, 16, ., d)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -4499,6 +4500,7 @@ M68KMAKE_OP(divs, 16, ., .)
 
 	if(src != 0)
 	{
+		M68K_DIVS_TIME(MAKE_INT_32(*r_dst), src);
 		if((uint32)*r_dst == 0x80000000 && src == -1)
 		{
 			FLAG_Z = 0;
@@ -4535,6 +4537,7 @@ M68KMAKE_OP(divu, 16, ., d)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 
@@ -4561,6 +4564,7 @@ M68KMAKE_OP(divu, 16, ., .)
 
 	if(src != 0)
 	{
+		M68K_DIVU_TIME(*r_dst, src);
 		uint quotient = *r_dst / src;
 		uint remainder = *r_dst % src;
 

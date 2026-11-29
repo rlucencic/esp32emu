@@ -183,6 +183,79 @@ static void test_interrupts(void)
     CHECK(reg(M68K_REG_PC) == 0xA04, "autovector: PC %06x, expected level 4 handler", reg(M68K_REG_PC));
 }
 
+/* An interrupt takes the same time whatever vector the device gives (the
+ * 68000's 44 cycles): the exception table had 4 for the user vectors, the
+ * ST's MFP's. MOVE to SR lowers the mask and takes it within the instruction
+ */
+static void test_interrupt_cycles(void)
+{
+    const unsigned short code[] = { 0x46FC, 0x2300, 0x60FE };           /* MOVE #$2300,SR; BRA.S * */
+    int used[2];
+    for (int v = 0; v < 2; v++) {
+        load(code, 3);
+        ack_vector = v ? 64 : M68K_INT_ACK_AUTOVECTOR;
+        m68k_set_irq(6);
+        used[v] = m68k_execute(1);
+    }
+    CHECK(used[1] == used[0] && used[0] > 44, "interrupt: %d cycles autovectored, %d vectored", used[0], used[1]);
+}
+
+/* M68K_BUS_SLOTS (the ST): every instruction whole 4-cycle slots. MOVEQ 4,
+ * DBRA 10 -> 12 (14 -> 16 as it ends), EXG 6 -> 8; the write that ends the
+ * slice 20
+ */
+static void test_bus_slots(void)
+{
+    unsigned short code[20];
+    int n = 0;
+    code[n++] = 0x7009;                                 /* MOVEQ #9,D0 */
+    code[n++] = 0x51C8; code[n++] = 0xFFFE;             /* DBRA D0,* */
+    for (int i = 0; i < 10; i++) code[n++] = 0xC141;    /* EXG D0,D1 */
+    code[n++] = 0x33FC; code[n++] = 0x1234;             /* MOVE.W #$1234,$F00000.L */
+    code[n++] = 0x00F0; code[n++] = 0x0000;
+    load(code, n);
+    int used = m68k_execute(100000);
+#ifdef M68K_BUS_SLOTS
+    int want = 4 + 9 * 12 + 16 + 10 * 8 + 20;
+#else
+    int want = 4 + 9 * 10 + 14 + 10 * 6 + 20;
+#endif
+    CHECK(used == want, "bus slots: %d cycles, expected %d", used, want);
+}
+
+/* M68K_DIVIDE_TIMING (the ST): DIVU and DIVS take their real time, else the
+ * table's 140 and 158. Rounded to the ST's 4-cycle slots these are what
+ * Hatari's cycle-exact 68000 takes (esp32ste's tools/cpuprobe.py: 136,
+ * 120, 152, 140, 16)
+ */
+static void test_divide_time(void)
+{
+    static const struct { unsigned int dividend, divisor; int s, real; } cases[] = {
+        { 0, 0xFFFF, 0, 136 }, { 100000, 7, 0, 118 },
+        { 0, 0xFFFF, 1, 152 }, { 0xFFFE7960, 7, 1, 138 }, { 100000, 1, 1, 16 },     /* -100000; overflow */
+    };
+    for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const unsigned short code[] = {
+            0x223C, cases[i].dividend >> 16, cases[i].dividend & 0xFFFF,  /* MOVE.L #dividend,D1 */
+            0x263C, cases[i].divisor >> 16, cases[i].divisor & 0xFFFF,    /* MOVE.L #divisor,D3 */
+            cases[i].s ? 0x83C3 : 0x82C3,                                  /* DIVS/DIVU D3,D1 */
+            0x33FC, 0x1234, 0x00F0, 0x0000,                                /* MOVE.W #$1234,$F00000.L */
+        };
+        load(code, 11);
+        int used = m68k_execute(100000);
+#ifdef M68K_DIVIDE_TIMING
+        int t = cases[i].real;
+#else
+        int t = cases[i].s ? 158 : 140;
+#endif
+#ifdef M68K_BUS_SLOTS
+        t = (t + 3) & ~3;
+#endif
+        CHECK(used == 12 + 12 + t + 20, "%s $%x / $%x: %d cycles, expected %d", cases[i].s ? "divs" : "divu",
+              cases[i].dividend, cases[i].divisor, used - 12 - 12 - 20, t);
+    }
+}
+
 static void test_disassembler(void)
 {
     const unsigned short code[] = { 0x3039, 0x00FF, 0x8000 };
@@ -314,6 +387,9 @@ int main(void)
     test_bus_error();
     test_address_error();
     test_interrupts();
+    test_interrupt_cycles();
+    test_bus_slots();
+    test_divide_time();
     test_disassembler();
     test_self_modifying_code();
     return done();

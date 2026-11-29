@@ -49,6 +49,12 @@
 #if defined(CONFIG_M68K_HOST_LOOP) && !defined(M68K_HOST_LOOP)
 #define M68K_HOST_LOOP
 #endif
+#if defined(CONFIG_M68K_BUS_SLOTS) && !defined(M68K_BUS_SLOTS)
+#define M68K_BUS_SLOTS
+#endif
+#if defined(CONFIG_M68K_DIVIDE_TIMING) && !defined(M68K_DIVIDE_TIMING)
+#define M68K_DIVIDE_TIMING
+#endif
 
 #if defined(M68K_68020) || defined(M68K_68030) || defined(M68K_RUNTIME)
 /* Musashi's CPU_TYPE_IS_010_LESS() and friends are only right with the

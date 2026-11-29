@@ -1059,6 +1059,7 @@ int M68K_FAST_FUNC(m68k_execute)(int num_cycles)
 					REG_IR = ir;
 					instruction_jump_table[ir]();
 					USE_CYCLES(CYC_INSTRUCTION(ir));
+					M68K_SLOT_ROUND();
 					if(!m68ki_tracing && GET_CYCLES() > 0)
 						m68k_host_run();
 				}
@@ -1080,6 +1081,7 @@ int M68K_FAST_FUNC(m68k_execute)(int num_cycles)
 				REG_IR = ir;
 				instruction_jump_table[ir]();
 				USE_CYCLES(CYC_INSTRUCTION(ir));
+				M68K_SLOT_ROUND();
 				if(m68ki_tracing)
 				{
 					/* (a T0 this instruction set traces its change of flow, as before) */
@@ -1114,6 +1116,7 @@ traced:
 			REG_IR = m68ki_read_opcode_16();
 			instruction_jump_table[REG_IR]();
 			USE_CYCLES(CYC_INSTRUCTION(REG_IR));
+			M68K_SLOT_ROUND();
 
 			/* Trace m68k_exception, if necessary */
 			m68ki_exception_if_trace(); /* auto-disable (see m68kcpu.h) */
