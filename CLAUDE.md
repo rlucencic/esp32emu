@@ -127,6 +127,10 @@ The same compiler (esp-14.2.0_20260121).
   cleanly. 5.5.6 brought FatFs's exFAT/FAT32 fixes (CVE-2026-6682, -6683,
   -6685, -6687), and still has the RGB bounce-buffer bug (our change
   stays; `x 5/10/20` on the MaTouch: each put right at the next VSYNC).
+  Since 2026-11-29 `vfs/vfs_fat.c` has one more change of ours (the
+  lseek/stat guard, "esp32emu:" comments; the lessons): keep it in the
+  next update. `idf6/fatfs` has the same code without it (no ESP-IDF 6 on
+  the Linux PC to build it): add it there before a move to 6.x.
 - **What changed** (5.5.5 and 5.5.6, from the commit titles between the
   tags; the GitHub notes are short and release-notes.espressif.com needs
   JavaScript): many Wi-Fi and NimBLE fixes (HID service discovery, bond
@@ -236,7 +240,7 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
 | `components/emu/net.c` | WiFi station + SNTP |
 | `components/emu/lcd.c`, `lcd_tab5.c`, `touch.c`, `sdcard.c`, `speaker.c` | Board drivers; `include/emu/board.h` picks the board's header |
 | `components/emu/tab5.c`, `tab5_keyboard.c` | Tab5: battery charging and its state (`battery.h`), the ESP32-C6 (power, esp_hosted, its Bluetooth controller), the Tab5 Keyboard |
-| `components/fatfs/` | ESP-IDF 5.5.6's fatfs with `FF_FS_EXFAT` 1 (from esp32_basic): exFAT SD cards. Overrides ESP-IDF's for every project: update it with ESP-IDF |
+| `components/fatfs/` | ESP-IDF 5.5.6's fatfs with `FF_FS_EXFAT` 1 (from esp32_basic): exFAT SD cards; `vfs/vfs_fat.c` refuses positions and sizes the 32-bit `off_t` can't hold (EOVERFLOW, the size in `st_blocks`: see the lessons). Overrides ESP-IDF's for every project: update it with ESP-IDF |
 | `components/esp_lcd/` | ESP-IDF 5.5.6's esp_lcd (without test_apps), one change marked `esp32emu` in `rgb/esp_lcd_panel_rgb.c` (+ `emu_lcd_rgb_resyncs` in its header): see the lessons. Overrides ESP-IDF's for every project and both boards (a `reconfigure` picks it up): update it with ESP-IDF |
 | `idf6/esp_lcd/`, `idf6/fatfs/` | The same two for ESP-IDF 6 (6.1.1's, the same changes: `FF_FS_EXFAT` 1 and the guards in `ffconf.h`; the resync check in `lcd_rgb_panel_try_restart_transmission()`). See "ESP-IDF 6.1" |
 | `components.cmake` | A project's `EXTRA_COMPONENT_DIRS`, included before ESP-IDF's `project.cmake`: `components/`, or with ESP-IDF 6 its folders but `esp_lcd` and `fatfs`, plus `idf6/` |
@@ -814,6 +818,23 @@ boards send none of them and their page reads as before.
   The drives section calls into the machine even on the setup screen.
   Oric status now checks for attached RAM before reading its CAPS byte.
   `/api/status` answered during setup, emulation and pause on both boards.
+- **A file over 2 GB on an exFAT card could fill the card** (2026-11-29,
+  esp32ste's ACSI limit): `off_t` is 32 bits here (`long`), exFAT's files
+  aren't. ESP-IDF's `vfs_fat_lseek()` put `f_size()` into an `off_t`: for
+  a 2-4 GB file negative, and `f_lseek()` took that as a position near
+  2^64; in a file open for writing it stretches the file toward it
+  ("Follow chain with forced stretch") until the card is full. Opening a
+  disk image "r+b" and seeking to its end to size it (esp32ste's
+  `acsi.c`, `floppy.c`) would have done that (read in `ff.c`, not tried);
+  past 4 GB the size wrapped round to a small one and the image was taken
+  for that. Our copy now refuses a position `off_t` can't hold
+  (EOVERFLOW) or a negative one (EINVAL), and `stat()`/`fstat()` fail with
+  EOVERFLOW for such a file (POSIX's way) with its size in `st_blocks`
+  (512-byte units), which the web page's disk list shows. On the Tab5:
+  2 GB - 512 bytes used to its last sector, 2 GB, 3 GB and 4 GB + 1 MB
+  refused with their sizes unchanged (esp32ste's CLAUDE.md, "ACSI's 2
+  GB"). A project's image code past 2 GB gets -1 from its seek now, not a
+  wrong size: refuse with a message that says why.
 - **Internal RAM that runs out lands in the P4's low-power SRAM, many
   times slower** (2026-11-29): the heap has LP SRAM (0x50108000, 32 KB)
   as internal memory at the lowest priority (not DMA-capable), so a task

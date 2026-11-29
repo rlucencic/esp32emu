@@ -658,36 +658,67 @@ static int vfs_fat_close(void* ctx, int fd)
     return rc;
 }
 
+/* esp32emu: off_t is 32 bits here, exFAT's files are not. A position off_t
+ * can't hold is refused (EOVERFLOW), a negative one too (EINVAL): passed on,
+ * a 2-4 GB file's size came back negative, f_lseek() took it as an offset
+ * near 2^64 and, in a file opened for writing, stretched the file over the
+ * card's free space ("Follow chain with forced stretch"); past 4 GB the size
+ * wrapped round to a small one. Positions up to OFF_MAX (2 GB - 1) as before.
+ */
+#define OFF_MAX     ((int64_t)(sizeof(off_t) >= 8 ? INT64_MAX : LONG_MAX))
+
 static off_t vfs_fat_lseek(void* ctx, int fd, off_t offset, int mode)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
     FIL* file = &fat_ctx->files[fd];
-    off_t new_pos;
+    int64_t new_pos;
     if (mode == SEEK_SET) {
         new_pos = offset;
     } else if (mode == SEEK_CUR) {
-        off_t cur_pos = f_tell(file);
-        new_pos = cur_pos + offset;
+        new_pos = (int64_t)f_tell(file) + offset;
     } else if (mode == SEEK_END) {
-        off_t size = f_size(file);
-        new_pos = size + offset;
+        new_pos = (int64_t)f_size(file) + offset;
     } else {
         errno = EINVAL;
         return -1;
     }
+    if (new_pos < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (new_pos > OFF_MAX) {
+        errno = EOVERFLOW;
+        return -1;
+    }
 
 #if FF_FS_EXFAT
-    ESP_LOGD(TAG, "%s: offset=%ld, filesize:=%" PRIu64, __func__, new_pos, f_size(file));
+    ESP_LOGD(TAG, "%s: offset=%ld, filesize:=%" PRIu64, __func__, (long)new_pos, f_size(file));
 #else
-    ESP_LOGD(TAG, "%s: offset=%ld, filesize:=%" PRIu32, __func__, new_pos, f_size(file));
+    ESP_LOGD(TAG, "%s: offset=%ld, filesize:=%" PRIu32, __func__, (long)new_pos, f_size(file));
 #endif
-    FRESULT res = f_lseek(file, new_pos);
+    FRESULT res = f_lseek(file, (FSIZE_t)new_pos);
     if (res != FR_OK) {
         ESP_LOGD(TAG, "%s: fresult=%d", __func__, res);
         errno = fresult_to_errno(res);
         return -1;
     }
-    return new_pos;
+    return (off_t)new_pos;
+}
+
+/* esp32emu: a size off_t can't hold makes stat() and fstat() fail with
+ * EOVERFLOW (POSIX's way: a wrapped size let callers take a 4.5 GB file for a
+ * 0.5 GB one); st_blocks (512-byte units, up to 1 TB) has the size all the
+ * same, also then, for a caller that wants to show it
+ */
+static bool stat_size(struct stat *st, FSIZE_t size)
+{
+    st->st_size = (int64_t)size <= OFF_MAX ? (off_t)size : (off_t)OFF_MAX;
+    st->st_blocks = (blkcnt_t)((size + 511) / 512);
+    if ((int64_t)size > OFF_MAX) {
+        errno = EOVERFLOW;
+        return false;
+    }
+    return true;
 }
 
 static int vfs_fat_fstat(void* ctx, int fd, struct stat * st)
@@ -695,13 +726,12 @@ static int vfs_fat_fstat(void* ctx, int fd, struct stat * st)
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
     FIL* file = &fat_ctx->files[fd];
     memset(st, 0, sizeof(*st));
-    st->st_size = f_size(file);
     st->st_mode = S_IRWXU | S_IRWXG | S_IRWXO | S_IFREG;
     st->st_mtime = 0;
     st->st_atime = 0;
     st->st_ctime = 0;
     st->st_blksize = CONFIG_FATFS_VFS_FSTAT_BLKSIZE;
-    return 0;
+    return stat_size(st, f_size(file)) ? 0 : -1;
 }
 
 static int vfs_fat_fcntl(void* ctx, int fd, int cmd, int arg)
@@ -737,10 +767,9 @@ static inline mode_t get_stat_mode(bool is_dir)
             ((is_dir) ? S_IFDIR : S_IFREG);
 }
 
-static void update_stat_struct(struct stat *st, FILINFO *info)
+static bool update_stat_struct(struct stat *st, FILINFO *info)
 {
     memset(st, 0, sizeof(*st));
-    st->st_size = info->fsize;
     st->st_mode = get_stat_mode((info->fattrib & AM_DIR) != 0);
     fat_date_t fdate = { .as_int = info->fdate };
     fat_time_t ftime = { .as_int = info->ftime };
@@ -761,6 +790,7 @@ static void update_stat_struct(struct stat *st, FILINFO *info)
     st->st_mtime = mktime(&tm);
     st->st_atime = 0;
     st->st_ctime = 0;
+    return stat_size(st, info->fsize);
 }
 
 static vfs_fat_dir_t *vfs_fat_dir_alloc(const char *dir_path)
@@ -803,14 +833,14 @@ static void vfs_fat_invalidate_stat_cache(vfs_fat_ctx_t *fat_ctx, const char *pa
     }
 }
 
-static bool vfs_fat_consume_stat_cache(vfs_fat_ctx_t *fat_ctx, const char *path, struct stat *st)
+static bool vfs_fat_consume_stat_cache(vfs_fat_ctx_t *fat_ctx, const char *path, struct stat *st, int *ret)
 {
     vfs_fat_dir_t *fat_dir;
     SLIST_FOREACH(fat_dir, &fat_ctx->open_dirs, open_dirs_entry) {
         if (fat_dir->cached_data.cached_file_path != NULL &&
                 fat_dir->cached_data.cached_file_path[0] != '\0' &&
                 strcmp(path, fat_dir->cached_data.cached_file_path) == 0) {
-            update_stat_struct(st, &fat_dir->cached_data.cached_fileinfo);
+            *ret = update_stat_struct(st, &fat_dir->cached_data.cached_fileinfo) ? 0 : -1;
             vfs_fat_clear_dir_stat_cache(fat_dir);
             return true;
         }
@@ -845,9 +875,10 @@ static int vfs_fat_stat(void* ctx, const char * path, struct stat * st)
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
 
     _lock_acquire(&fat_ctx->lock);
-    if (vfs_fat_consume_stat_cache(fat_ctx, path, st)) {
+    int cached;
+    if (vfs_fat_consume_stat_cache(fat_ctx, path, st, &cached)) {
         _lock_release(&fat_ctx->lock);
-        return 0;
+        return cached;
     }
 
     prepend_drive_to_path(fat_ctx, &path, NULL);
@@ -860,8 +891,7 @@ static int vfs_fat_stat(void* ctx, const char * path, struct stat * st)
         return -1;
     }
 
-    update_stat_struct(st, &info);
-    return 0;
+    return update_stat_struct(st, &info) ? 0 : -1;
 }
 
 static int vfs_fat_unlink(void* ctx, const char *path)

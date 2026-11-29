@@ -23,6 +23,7 @@
  * time), so the server keeps answering meanwhile: big disk images take
  * minutes. On the Tab5 a file goes through PSRAM whole (WHOLE_FILES).
  */
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -238,7 +239,12 @@ static esp_err_t list_get(httpd_req_t *req)
         struct stat st;
         bool folder = names[i][0] && names[i][strlen(names[i]) - 1] == '/';
         disk_path(path, sizeof(path), names[i]);
-        long long size = !folder && stat(path, &st) == 0 ? (long long)st.st_size : 0;
+        /* (over 2 GB stat() fails, EOVERFLOW: off_t's 32 bits; the size in st_blocks) */
+        long long size = 0;
+        if (!folder) {
+            int r = stat(path, &st);
+            size = r == 0 ? (long long)st.st_size : errno == EOVERFLOW ? (long long)st.st_blocks * 512 : 0;
+        }
         const char *drive = "";
         for (int d = 0; d < disks_config()->drives; d++) {
             if (disks_name(d) != NULL && strcmp(disks_name(d), names[i]) == 0) {
@@ -684,10 +690,12 @@ static esp_err_t disk_get_work(httpd_req_t *req)
     FILE *f = fopen(path, "rb");
     struct stat st;
     if (f == NULL || fstat(fileno(f), &st) != 0) {
+        bool big = f != NULL && errno == EOVERFLOW;
         if (f) {
             fclose(f);
         }
-        return send_text(req, "404 Not Found", "No such disk");
+        return big ? send_text(req, "413 Content Too Large", "Over 2 GB: the board can't read it")
+                   : send_text(req, "404 Not Found", "No such disk");
     }
     char disposition[140];
     snprintf(disposition, sizeof(disposition), "attachment; filename=\"%.100s\"", name);
