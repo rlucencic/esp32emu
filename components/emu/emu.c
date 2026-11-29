@@ -496,12 +496,23 @@ static PRESENT_HOT uint32_t line_hash(const uint16_t *line, int width)
  * to PRESENT_ROWS_PER_S panel rows a second: a round over its share makes
  * the next ones wait, so a scroll that changes every row leaves the PSRAM's
  * time to the emulation. 30 whole pictures on the Tab5 (its rows go by
- * strips); on the MaTouch, whose framebuffer the panel's refills read, the
- * 25 the presenter could draw every 40 ms before.
+ * strips): every second frame at 50 or 60 Hz, evenly (50 gave ~35 a second
+ * at 50 Hz, unevenly, core 0 76% busy instead of 54%); on the MaTouch, whose
+ * framebuffer the panel's refills read, the 25 the presenter could draw
+ * every 40 ms before.
  */
 #ifndef PRESENT_ROWS_PER_S
 #define PRESENT_ROWS_PER_S  (VIEW_H * (LCD_STRIPS ? 30 : 25))
 #endif
+
+/* The presenter's second strip (Tab5) only with this much internal DMA
+ * RAM left after it. Internal RAM that runs out sends allocations to the
+ * P4's low-power SRAM (0x50108000, the heap's last internal choice), many
+ * times slower: the second strip taken at the presenter's start put
+ * esp32ami's 8 KB emulation stack there, and the A1200 ran at 0-20%.
+ * Taken once the machine runs, its own needs met first.
+ */
+#define STRIP_RESERVE       (48 * 1024)
 
 /* Widest source line (the Amiga's super-hires frames on the Tab5), widest
  * picture on the panel (the whole width on the Tab5; on the MaTouch the
@@ -597,12 +608,18 @@ static PRESENT_HOT void present_task(void *arg)
     uint32_t *keys = M->line_key ? heap_caps_calloc(MAX_SOURCE_LINES, sizeof(uint32_t), MALLOC_CAP_SPIRAM)
                                  : NULL;
     /* Tab5: rows go to the panel through a strip in internal RAM (else into
-     * the framebuffer: the MaTouch's own, or the copy lcd_flush() turns)
+     * the framebuffer: the MaTouch's own, or the copy lcd_flush() turns);
+     * a second one, the PPA turning one while the next is made, once the
+     * machine runs and only with STRIP_RESERVE left (see there)
      */
-    uint16_t *strip = LCD_STRIPS ? heap_caps_aligned_calloc(64, LCD_STRIP_ROWS * BOARD_LCD_H_RES,
-                                                            sizeof(uint16_t),
-                                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)
-                                 : NULL;
+    uint16_t *strips[LCD_STRIP_BUFFERS] = { NULL };
+    if (LCD_STRIPS) {
+        strips[0] = heap_caps_aligned_calloc(64, LCD_STRIP_ROWS * BOARD_LCD_H_RES, sizeof(uint16_t),
+                                             MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    }
+    const bool have_strips = strips[0] != NULL;
+    int n_strips = have_strips, next_strip = 0;
+    bool second_tried = !have_strips || LCD_STRIP_BUFFERS < 2;
     rm.xtaps = xtaps;
     rm.ytaps = ytaps;
     rm.hashes = hashes;
@@ -666,9 +683,12 @@ static PRESENT_HOT void present_task(void *arg)
             sx = vx & ~(LCD_STRIP_COLS - 1);
             sw = (vx + vw + LCD_STRIP_COLS - 1) & ~(LCD_STRIP_COLS - 1);
             sw = (sw > BOARD_LCD_H_RES ? BOARD_LCD_H_RES : sw) - sx;
-            if (strip != NULL) {
+            if (have_strips) {
                 /* (the columns beside the picture stay black) */
-                memset(strip, 0, LCD_STRIP_ROWS * BOARD_LCD_H_RES * sizeof(uint16_t));
+                lcd_strips_wait(0);
+                for (int i = 0; i < n_strips; i++) {
+                    memset(strips[i], 0, LCD_STRIP_ROWS * BOARD_LCD_H_RES * sizeof(uint16_t));
+                }
             }
             s_view_x = vx;
             s_view_y = vy;
@@ -681,7 +701,7 @@ static PRESENT_HOT void present_task(void *arg)
         }
         rm.width = mode.width;
         rm.vw = vw;
-        if (clear && strip != NULL) {
+        if (clear && have_strips) {
             /* All black first: the copy holds none of the picture */
             memset(fb, 0, VIEW_H * BOARD_LCD_H_RES * sizeof(uint16_t));
             lcd_flush(0, VIEW_H);
@@ -717,11 +737,26 @@ static PRESENT_HOT void present_task(void *arg)
         }
         redraw = false;
 
+        if (!second_tried && s_started) {
+            second_tried = true;
+            size_t bytes = LCD_STRIP_ROWS * BOARD_LCD_H_RES * sizeof(uint16_t);
+            size_t left = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+            if (n_strips < LCD_STRIP_BUFFERS && left >= bytes + STRIP_RESERVE) {
+                uint16_t *s = heap_caps_aligned_calloc(64, bytes, 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+                if (s != NULL) {
+                    strips[n_strips++] = s;
+                }
+            }
+            ESP_LOGI(TAG, "presenter: %d strips (internal DMA RAM free: %u KB)", n_strips,
+                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) / 1024));
+        }
+
         rm.have[0] = rm.have[1] = -1;
         int drawn = 0;                      /* panel rows */
-        if (strip != NULL) {
-            /* Strips of rows with a changed one: every row made again (the
-             * strip's memory is the next one's), rows beside the picture black
+        if (have_strips) {
+            /* Strips of rows with a changed one: every row made again (a
+             * strip's memory is a later one's), rows beside the picture
+             * black; each made while the PPA turns the one before
              */
             for (int y0 = 0; y0 < VIEW_H; y0 += LCD_STRIP_ROWS) {
                 int n = VIEW_H - y0 < LCD_STRIP_ROWS ? VIEW_H - y0 : LCD_STRIP_ROWS;
@@ -734,6 +769,9 @@ static PRESENT_HOT void present_task(void *arg)
                 if (!any) {
                     continue;
                 }
+                uint16_t *strip = strips[next_strip];
+                next_strip = (next_strip + 1) % n_strips;
+                lcd_strips_wait(n_strips - 1);      /* (this one's last turn done) */
                 for (int k = 0; k < n; k++) {
                     uint16_t *d = strip + k * sw;
                     int r = y0 + k - vy;

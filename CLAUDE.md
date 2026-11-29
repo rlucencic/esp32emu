@@ -88,7 +88,16 @@ components a project requires get built: MINIMAL_BUILD).
   the PPA turn an 8-row strip from internal RAM (20 KB; the picture's
   columns, whole 32s, and 8 rows: the rotated DMA tail, DIG-734) straight
   into the panel's framebuffer, a quarter of the PSRAM traffic of a row
-  written to the copy, read back and written again. The copy keeps the
+  written to the copy, read back and written again. Two strips, the PPA
+  turning one (its own client, not blocking, `s_strips`) while the
+  presenter makes the other; the second taken once the machine runs and
+  only with 48 KB of internal DMA RAM left after it (`STRIP_RESERVE`:
+  see the lessons, the low-power SRAM), else one strip, made after the
+  last is turned; `lcd_strips_wait(n)` until at most n are left
+  (the PPA's engine takes the clients' turns in order: `lcd_flush()`'s
+  come after the strips before them); `lcd_read()` waits for all. The
+  driver invalidates the cache over a strip's whole window in the panel's
+  framebuffer (1.7 MB) as it's queued: ~33 us a strip, measured. The copy keeps the
   setup screen's pixels and black: an `lcd_flush()` over the picture would
   put stale rows back, so only the setup screen (drawn whole) and the
   presenter's clear (all black first) flush. `L` reads the panel back
@@ -447,9 +456,20 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
   window ~15 pictures a second instead of 6.5, a pointer's move on the
   panel in 25-30 ms instead of ~60, and the LC III's CPU 7% faster
   meanwhile. esp32ste (2026-11-28, Tab5): a full screen scroll ~21
-  pictures a second instead of ~11, GEM's pointer 25 ms instead of 51. A
-  whole changed picture takes the presenter ~47 ms on the Tab5, mostly
-  waiting for the PPA to turn 90 strips of 1152 pixels (To do). `tools/test_presenter_snapshots.py` (576 cases) runs every
+  pictures a second instead of ~11, GEM's pointer 25 ms instead of 51.
+  The PPA turns a strip while the presenter makes the next (2026-11-29,
+  two strips, `lcd_strips_wait()`): a whole changed picture (90 strips of
+  1152 pixels) 29 ms instead of 49 (9 of them waiting for the PPA instead
+  of 27), so the scroll reaches the budget's every second frame (24
+  pictures a second at 50 Hz); with the budget at 50 pictures, ~35 a
+  second, unevenly, core 0 76% busy instead of 54% (not taken). 16-row
+  strips would halve the PPA's time (14 ms a picture: each panel row's
+  write 32 bytes instead of 16) and take the wait away, but need 40 KB
+  blocks: esp32ste's largest free one is 39 KB. On the Tab5 esp32ste and
+  esp32mac3 take two strips (97 and 90 KB of internal DMA RAM free),
+  esp32ami one (9 KB: as before, its panel the same pixels and its speed
+  100%); the panel read back (`L`) the same as with the blocking strips on
+  all three. `tools/test_presenter_snapshots.py` (576 cases) runs every
   case through strips and the framebuffer against the framebuffer's
   unkeyed picture (the panel mocked, starting as garbage), with the keyed
   cases (a change after a line was rendered, a change no key saw, which
@@ -794,6 +814,21 @@ boards send none of them and their page reads as before.
   The drives section calls into the machine even on the setup screen.
   Oric status now checks for attached RAM before reading its CAPS byte.
   `/api/status` answered during setup, emulation and pause on both boards.
+- **Internal RAM that runs out lands in the P4's low-power SRAM, many
+  times slower** (2026-11-29): the heap has LP SRAM (0x50108000, 32 KB)
+  as internal memory at the lowest priority (not DMA-capable), so a task
+  stack or a small `malloc` goes there once the main SRAM is short, with
+  no error. The presenter's second strip (20 KB) taken at its start left
+  esp32ami's 8 KB emulation stack none: the A1200 ran at 0-20%, core 1
+  100%, a cold boot stuck at frame 106. Found by profiling core 1 (98.9%
+  in Musashi's disassembler table build, `mem_poll_loop()`'s first call:
+  its 4.9 KB copy on the stack took 27 s instead of well under one) and
+  logging the stack's address (`pxTaskGetStackStart()`: 0x5010938c).
+  The status's `internal_free` counts the LP SRAM too: esp32ami's ~44 KB
+  are ~9 KB of main SRAM (the presenter's "internal DMA RAM free" line at
+  start) and the rest LP SRAM. After a change that takes internal RAM,
+  look at esp32ami's speed on the board; a task stack's address says
+  where it went.
 
 ## Repositories
 
@@ -927,15 +962,6 @@ and the cores.
   - Compatibility with Oric Atmos BASIC 1.1 and testing with original Oric
     software.
 
-- **The presenter's strips while the PPA turns the last** (2026-11-28): a
-  picture that changes whole (an ST scrolling every row) shows ~21 times a
-  second on the Tab5: the presenter makes a strip and then waits, blocked,
-  for the PPA to turn it (core 0 51% busy, ~47 ms a picture). Two strips,
-  the PPA's transfers non-blocking: make the next while it turns the last
-  (another 20 KB of internal RAM); maybe 16-row strips (half the PPA's
-  calls). Measure with esp32ste's `tools/scrollboot.py` disks (pictures a
-  second on the panel, the CPU's speed) and check the Mac's and the
-  Amiga's pictures read back (`L`) alike.
 - **README screenshots, from time to time** (the user, 2026-10-21): for
   every emulator, replace them with more spectacular ones as we find them
   (games, demos, desktops at their best), following "README screenshots"

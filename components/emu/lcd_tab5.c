@@ -4,7 +4,8 @@
  * PSRAM. The runtime draws a 1280x720 landscape picture; lcd_flush() has
  * the PPA turn the changed rows by 90 degrees into the panel's framebuffer.
  * The presenter's rows go there straight from internal RAM
- * (lcd_put_strip()), past the landscape copy.
+ * (lcd_put_strip()), past the landscape copy, the PPA turning a strip while
+ * the presenter makes the next.
  */
 #include <string.h>
 #include "bsp/m5stack_tab5.h"
@@ -30,8 +31,11 @@ static const char *TAG = "lcd";
 
 static uint16_t *s_picture;         /* landscape, what the runtime draws */
 static uint16_t *s_panel_fb;        /* portrait, what the panel shows */
-static ppa_client_handle_t s_ppa;
+static ppa_client_handle_t s_ppa;   /* lcd_flush()'s, blocking */
+static ppa_client_handle_t s_strips;    /* lcd_put_strip()'s, not blocking */
 static SemaphoreHandle_t s_lock;
+static SemaphoreHandle_t s_turned;  /* a strip done (given by the PPA's interrupt) */
+static int s_queued;                /* strips given to the PPA, not yet counted back (s_lock) */
 
 /* The BSP drives ST7121 panels (touch firmware 1 at 0x55) a bit slower */
 static bool is_st7121(void)
@@ -64,8 +68,8 @@ static bool is_st7121(void)
  * (in_x, in_y)) onto the panel at (x, y) of the landscape picture: a quarter
  * turn counter-clockwise, (x, y) -> (y, 1279 - x)
  */
-static esp_err_t turn(const uint16_t *in, int pic_w, int pic_h, int in_x, int in_y, int w, int n,
-                      int x, int y)
+static esp_err_t turn(ppa_client_handle_t client, const uint16_t *in, int pic_w, int pic_h,
+                      int in_x, int in_y, int w, int n, int x, int y)
 {
     const ppa_srm_oper_config_t op = {
         .in = {
@@ -90,15 +94,47 @@ static esp_err_t turn(const uint16_t *in, int pic_w, int pic_h, int in_x, int in
         .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
         .scale_x = 1.0f,
         .scale_y = 1.0f,
-        .mode = PPA_TRANS_MODE_BLOCKING,
+        .mode = client == s_strips ? PPA_TRANS_MODE_NON_BLOCKING : PPA_TRANS_MODE_BLOCKING,
     };
-    return ppa_do_scale_rotate_mirror(s_ppa, &op);
+    return ppa_do_scale_rotate_mirror(client, &op);
 }
 
 /* Landscape rows y0 .. y1 - 1 become panel columns y0 .. y1 - 1 */
 static esp_err_t rotate(int y0, int y1)
 {
-    return turn(s_picture, BOARD_LCD_H_RES, BOARD_LCD_V_RES, 0, y0, BOARD_LCD_H_RES, y1 - y0, 0, y0);
+    return turn(s_ppa, s_picture, BOARD_LCD_H_RES, BOARD_LCD_V_RES, 0, y0, BOARD_LCD_H_RES,
+                y1 - y0, 0, y0);
+}
+
+/* (the PPA's interrupt) */
+static bool strip_turned(ppa_client_handle_t client, ppa_event_data_t *event, void *arg)
+{
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(s_turned, &woken);
+    return woken == pdTRUE;
+}
+
+/* Until at most n strips are left to turn (s_lock held). A turn not done
+ * in 500 ms is counted as done: a lost interrupt mustn't stop the picture
+ */
+static void strips_left(int n)
+{
+    while (s_queued > n) {
+        if (xSemaphoreTake(s_turned, pdMS_TO_TICKS(500)) != pdTRUE) {
+            ESP_LOGW(TAG, "PPA strip not done in 500 ms");
+        }
+        s_queued--;
+    }
+}
+
+void lcd_strips_wait(int n)
+{
+    if (s_strips == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    strips_left(n);
+    xSemaphoreGive(s_lock);
 }
 
 void lcd_flush(int y0, int y1)
@@ -128,15 +164,18 @@ void lcd_flush(int y0, int y1)
 
 /* (The rotated block's last macroblocks are what DIG-734 is about: its
  * width (n) and height (w) as lcd.h asks keep them above the FIFO's
- * threshold, as lcd_flush()'s eight rows by 1280 do)
+ * threshold, as lcd_flush()'s eight rows by 1280 do.) Queued behind the
+ * strips before it (the PPA's engine takes its clients' turns in order)
  */
 void lcd_put_strip(const uint16_t *pixels, int x, int w, int y, int n)
 {
-    if (s_ppa == NULL || w <= 0 || n <= 0) {
+    if (s_strips == NULL || w <= 0 || n <= 0) {
         return;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    esp_err_t err = turn(pixels, w, n, 0, 0, w, n, x, y);
+    strips_left(LCD_STRIP_BUFFERS - 1);     /* (the client's room: one turn each) */
+    esp_err_t err = turn(s_strips, pixels, w, n, 0, 0, w, n, x, y);
+    s_queued += err == ESP_OK;
     xSemaphoreGive(s_lock);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "PPA strip failed: %s", esp_err_to_name(err));
@@ -144,7 +183,7 @@ void lcd_put_strip(const uint16_t *pixels, int x, int w, int y, int n)
 }
 
 /* The panel's own pixels, turned back (each landscape row a panel column):
- * the cache forgets the framebuffer first, the PPA wrote it
+ * the strips turned, then the cache forgets the framebuffer, the PPA wrote it
  */
 void lcd_read(int y, int n, uint16_t *dst)
 {
@@ -152,6 +191,7 @@ void lcd_read(int y, int n, uint16_t *dst)
         return;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    strips_left(0);
     esp_cache_msync(s_panel_fb, BOARD_PANEL_W * BOARD_PANEL_H * sizeof(uint16_t),
                     ESP_CACHE_MSYNC_FLAG_DIR_M2C);
     for (int py = 0; py < BOARD_PANEL_H; py++) {
@@ -211,8 +251,16 @@ uint16_t *lcd_init(void)
     size_t bytes = BOARD_LCD_H_RES * BOARD_LCD_V_RES * sizeof(uint16_t);
     s_picture = heap_caps_aligned_calloc(128, 1, bytes, MALLOC_CAP_SPIRAM);
     s_lock = xSemaphoreCreateMutex();
+    s_turned = xSemaphoreCreateCounting(LCD_STRIP_BUFFERS, 0);
     const ppa_client_config_t ppa = { .oper_type = PPA_OPERATION_SRM, .max_pending_trans_num = 1 };
-    if (s_picture == NULL || ppa_register_client(&ppa, &s_ppa) != ESP_OK) {
+    const ppa_client_config_t strips = {
+        .oper_type = PPA_OPERATION_SRM,
+        .max_pending_trans_num = LCD_STRIP_BUFFERS,
+    };
+    const ppa_event_callbacks_t done = { .on_trans_done = strip_turned };
+    if (s_picture == NULL || s_turned == NULL || ppa_register_client(&ppa, &s_ppa) != ESP_OK ||
+        ppa_register_client(&strips, &s_strips) != ESP_OK ||
+        ppa_client_register_event_callbacks(s_strips, &done) != ESP_OK) {
         ESP_LOGE(TAG, "no picture buffer or PPA");
         return NULL;
     }

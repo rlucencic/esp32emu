@@ -26,17 +26,30 @@ static inline void lcd_flush(int y0, int y1)
  * (x, y) of the picture; x and w multiples of LCD_STRIP_COLS, y and n of
  * LCD_STRIP_ROWS (the PPA's tail, DIG-734). The copy keeps what it had: an
  * lcd_flush() of those rows puts that back. MaTouch: none (LCD_STRIPS 0).
+ *
+ * The PPA turns a strip after lcd_put_strip() returns, while the caller
+ * makes the next one: its memory must stay as it is until
+ * lcd_strips_wait() says the PPA is done with it. lcd_strips_wait(n)
+ * returns once at most n strips are still queued or being turned; they're
+ * turned in the order given, so with LCD_STRIP_BUFFERS strips taken in
+ * turn, lcd_strips_wait(LCD_STRIP_BUFFERS - 1) frees the next.
  */
 #if CONFIG_IDF_TARGET_ESP32P4
 #define LCD_STRIPS          1
 #define LCD_STRIP_ROWS      8
 #define LCD_STRIP_COLS      32
+#define LCD_STRIP_BUFFERS   2
 void lcd_put_strip(const uint16_t *pixels, int x, int w, int y, int n);
+void lcd_strips_wait(int n);
 #else
 #define LCD_STRIPS          0
 #define LCD_STRIP_ROWS      8
 #define LCD_STRIP_COLS      32
+#define LCD_STRIP_BUFFERS   1
 static inline void lcd_put_strip(const uint16_t *pixels, int x, int w, int y, int n)
+{
+}
+static inline void lcd_strips_wait(int n)
 {
 }
 #endif
