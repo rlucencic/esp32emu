@@ -16,6 +16,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "emu/board.h"
@@ -420,6 +421,26 @@ static void console_task(void *arg)
         case 'i':
             print_info();
             break;
+        case 'u': {
+            /* Until the machine has typed what it was given */
+            const emu_machine_t *m = emu_machine();
+            float limit = 60;
+            sscanf(line + 1, "%f", &limit);
+            if (m->typing == NULL) {
+                emu_console_printf("no typing\n");
+                break;
+            }
+            int64_t until = esp_timer_get_time() + (int64_t)(limit * 1e6f);
+            while (m->typing() && esp_timer_get_time() < until) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+            }
+            if (m->typing()) {
+                emu_console_printf("still typing after %g s\n", (double)limit);
+            } else {
+                emu_console_printf("typed\n");
+            }
+            break;
+        }
         case 'p': {
             int samples = 0, core = 1;
             sscanf(line + 1, "%d %d", &samples, &core);

@@ -20,6 +20,9 @@
  *                      lines, "EMUPROF END"
  *   v [0-100|m]        the speaker's volume (the setup screen's slider), set
  *                      it, or m: mute or unmute; saved (with a speaker only)
+ *   u [seconds]        until the machine has typed what its T gave it (at
+ *                      most 60 s): "typed", "still typing after <n> s", or
+ *                      "no typing" (emu_machine_t.typing)
  *
  * Anything else goes to the machine (emu_machine_t.console_command), e.g.
  * keys and mouse.

@@ -4,7 +4,8 @@
   emu_console.py PORT log SECONDS          print the log for a while
   emu_console.py PORT screenshot OUT.png   save the machine's screen (needs macOS sips)
   emu_console.py PORT lcd OUT.png          save the whole LCD (setup screen too)
-  emu_console.py PORT send "r" ...         send console commands
+  emu_console.py PORT send "r" ...         send console commands (after a "u", the
+                                           next once the machine has typed: its answer)
   emu_console.py PORT info                 print the machine state
   emu_console.py PORT reset                hard-reset the board, then log 10 s
   emu_console.py PORT profile ELF [N [TOP [CORE]]]  where a core spends its time
@@ -71,6 +72,17 @@ def log(port, seconds):
         if data:
             sys.stdout.write(data.decode(errors="replace"))
             sys.stdout.flush()
+
+
+def wait_typed(port, command):
+    """After a u: its answer, once the machine has typed what T gave it"""
+    parts = command.split()
+    end = time.time() + (float(parts[1]) if len(parts) > 1 else 60) + 5
+    while time.time() < end:
+        line = port.readline().decode(errors="replace").strip()
+        if line in ("typed", "no typing") or line.startswith("still typing"):
+            print(line)
+            return
 
 
 def screenshot(port, out_png, command=b"s"):
@@ -213,7 +225,10 @@ def main():
     elif cmd == "send":
         for c in sys.argv[3:]:
             port.write(c.encode() + b"\n")
-            time.sleep(0.1)
+            if c == "u" or c.startswith("u "):
+                wait_typed(port, c)
+            else:
+                time.sleep(0.1)
     elif cmd == "info":
         port.reset_input_buffer()
         port.write(b"i\n")

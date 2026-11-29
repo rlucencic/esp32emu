@@ -130,6 +130,10 @@ typedef struct {
     void (*console_info)(char *buf, size_t len);
     /* Console lines the runtime doesn't know (e.g. 'R'); true if handled */
     bool (*console_command)(const char *line);
+    /* Whether text given to the machine's typing (its console's T) is still
+     * being typed: the console's u waits till it isn't. NULL: no typing.
+     */
+    bool (*typing)(void);
     /* Once a second from a core 0 task (e.g. save a setting) */
     void (*every_second)(void);
 } emu_machine_t;
