@@ -79,10 +79,13 @@ static f80 inf(bool neg)
     return with_sign(r, neg);
 }
 
-/* A finite value's exponent (unbiased) and mantissa with bit 63 set: false for zero */
+/* A finite value's exponent (unbiased) and mantissa with bit 63 set: false
+ * for zero (both 0 then: GCC 13 couldn't see the callers rule it out) */
 static bool normal(f80 a, int *e, uint64_t *m)
 {
     if (a.m == 0) {
+        *e = 0;
+        *m = 0;
         return false;
     }
     int x = exp_of(a) ? exp_of(a) : 1;

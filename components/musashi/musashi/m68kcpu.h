@@ -2342,7 +2342,7 @@ static inline void m68ki_exception_interrupt(uint int_level)
 
 	/* Generate a stack frame */
 	m68ki_stack_frame_0000(REG_PC, sr, vector);
-	if(FLAG_M && CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
+	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE) && FLAG_M)	/* (the constant first with a fixed CPU type: clang) */
 	{
 		/* Create throwaway frame */
 		m68ki_set_sm_flag(FLAG_S);	/* clear M */
