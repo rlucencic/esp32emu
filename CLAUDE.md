@@ -124,6 +124,14 @@ The same compiler (esp-14.2.0_20260121).
   (EIM sends usage data unless told not to). The build commands stay as
   they were (`$IDF_PATH/export.sh`, `IDF_PATH` from `~/.zprofile`, now
   v5.5.6), with the installer's Python: `tools/python/v5.5.6/venv`.
+- **On the Linux PC** (the boards' build folders there too): EIM's
+  `~/.espressif/tools/activate_idf_v5.5.6.sh`, as `bash -c '.
+  ~/.espressif/tools/activate_idf_v5.5.6.sh > /dev/null 2>&1; idf.py
+  ...' bash ARGS`. It takes itself as sourced only when `$0` is a shell's
+  name (`bash`, `sh`, ...); otherwise it says "should be sourced" and
+  calls `exit 1`, which ends what sourced it: a script file, or `bash -c
+  '...' idf ARGS` (2026-11-30: a build loop ended at once, its message
+  sent to `/dev/null`, nothing built).
 - **Build folders made with 5.5.4 must start afresh**: `idf.py` refuses a
   folder configured with another Python ("Run 'idf.py fullclean'"), and the
   bootloader sub-build keeps the old ESP-IDF path in its own CMake cache.
