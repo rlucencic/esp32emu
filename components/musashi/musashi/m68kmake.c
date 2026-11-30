@@ -632,8 +632,12 @@ int get_oper_cycles(opcode_struct* op, int ea_mode, int cpu_type)
 				return op->cycles[cpu_type] + g_clr_cycle_table[ea_mode][size];
 		}
 
-		/* ASG: added these cases -- immediate modes take 2 extra cycles here */
-		if(cpu_type == CPU_TYPE_000 && ea_mode == EA_MODE_I &&
+		/* ASG: added these cases -- immediate modes take 2 extra cycles here.
+		 * esp32emu: only the long ones (the 68000's manual: "8 if the
+		 * effective address is register direct or immediate", for .L);
+		 * ADD.W #1,D1 takes 8, ADDA.W #2,A1 12, as Hatari's cycle-exact
+		 * 68000 has them (esp32ste's tools/cpuprobe.py) */
+		if(cpu_type == CPU_TYPE_000 && ea_mode == EA_MODE_I && op->size == 32 &&
 		   ((strcmp(op->name, "add") == 0 && strcmp(op->spec_proc, "er") == 0) ||
 			strcmp(op->name, "adda")   == 0                                    ||
 			(strcmp(op->name, "and") == 0 && strcmp(op->spec_proc, "er") == 0) ||

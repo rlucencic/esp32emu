@@ -49,6 +49,17 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 
 ### Changed in place, not yet in `patches/`
 
+- `m68kmake.c`'s immediate-source case (ASG's "immediate modes take 2
+  extra cycles"), 2026-11-30: only for the long sizes now. The 68000's
+  manual gives ADD/SUB/AND/OR.L <ea>,Dn 8 (not 6) for an immediate source,
+  which is those 2; the byte and word forms are 4 + 4: ADD.W #1,D1 takes
+  8, not 10, and ADDA/SUBA.W #imm 12, not 14, as Hatari's cycle-exact
+  68000 has them (esp32ste's `tools/cpuprobe.py`). The 68000 column of
+  `generated/` (regenerated) changed in those entries only. Checked: the
+  ST's probe and a loader that syncs to the video counter through
+  `sub.w #$40,d3` the same as Hatari; the Amiga's 96-game collection 92
+  the same, 4 with small timing shifts (a scroll position, a fade step);
+  its replays pass; the QL and the Mac Plus boot.
 - `m68k_set_cpu_type()` (in `m68kcpu.c`): the fork's
   `assert(cpu_type == M68K_FIXED_CPU_TYPE)` compared the public CPU type
   with the internal bit mask (true by chance for the 68000 only); removed.

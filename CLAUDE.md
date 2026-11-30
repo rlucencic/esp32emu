@@ -38,7 +38,11 @@ Amiga's 68EC020, 2026-11-26); `CONFIG_M68K_BUS_SLOTS`: every
 instruction rounded up to whole 4-cycle bus slots, and
 `CONFIG_M68K_DIVIDE_TIMING`: DIVU/DIVS at the 68000's data-dependent time
 (both the ST's, 2026-11-29; an interrupt through a device's own vector now
-costs the autovector's 44, not the table's 4); on the P4 the CPU's state is reached from gp
+costs the autovector's 44, not the table's 4; ADD/SUB/AND/OR #imm,Dn in
+byte and word size 8 cycles, ADDA/SUBA.W #imm 12, not 10 and 14:
+`m68kmake.c` gave every size the long forms' 2 more, 2026-11-30, found
+by the ST's video counter sync and its `tools/cpuprobe.py` against
+Hatari); on the P4 the CPU's state is reached from gp
 (`M68K_STATE_ATTR`, `.sdata.m68k`: keep `m68ki_cpu` small, its 68030 MMU
 page cache is apart),
 the Z80 ones the
