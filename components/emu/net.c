@@ -92,9 +92,6 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 
 bool net_init(void)
 {
-    setenv("TZ", CONFIG_EMU_TIMEZONE, 1);
-    tzset();
-
     esp_err_t err = esp_netif_init();
     if (err == ESP_OK) {
         err = esp_event_loop_create_default();

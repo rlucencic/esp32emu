@@ -16,11 +16,13 @@ menu "Emulator board"
 
     config EMU_TIMEZONE
         string "Time zone (POSIX TZ)"
-        depends on EMU_WIFI
         default "CET-1CEST,M3.5.0,M10.5.0/3"
         help
             Local time rules, e.g. "CET-1CEST,M3.5.0,M10.5.0/3" for Central
-            Europe or "GMT0BST,M3.5.0/1,M10.5.0" for the UK.
+            Europe or "GMT0BST,M3.5.0/1,M10.5.0" for the UK. The machines'
+            clocks and the setup screen's time follow them, WiFi or not: set
+            as the board starts (the clock itself is UTC, from the Tab5's
+            clock chip or the internet).
 
     config EMU_WEB
         bool "Web page for disk images"

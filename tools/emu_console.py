@@ -2,7 +2,7 @@
 """Talk to the emulator's serial console (see components/emu/include/emu/console.h).
 
   emu_console.py PORT log SECONDS          print the log for a while
-  emu_console.py PORT screenshot OUT.png   save the machine's screen (needs macOS sips)
+  emu_console.py PORT screenshot OUT.png   save the machine's screen
   emu_console.py PORT lcd OUT.png          save the whole LCD (setup screen too)
   emu_console.py PORT send "r" ...         send console commands (after a "u", the
                                            next once the machine has typed: its answer)
@@ -21,10 +21,11 @@ import collections
 import glob
 import os
 import re
+import struct
 import subprocess
 import sys
-import tempfile
 import time
+import zlib
 
 import serial
 
@@ -126,13 +127,17 @@ def write_png(width, height, rgb565, out_png, repeat=1):
     # Rows repeated for pixels taller than wide (e.g. ST medium resolution)
     rows = [rgb[y * width * 3:(y + 1) * width * 3] for y in range(height)]
     rows = [r for row in rows for r in [row] * repeat]
-    with tempfile.NamedTemporaryFile(suffix=".ppm", delete=False) as f:
-        f.write(b"P6\n%d %d\n255\n" % (width, len(rows)))
-        f.write(b"".join(rows))
-        ppm = f.name
-    subprocess.run(["sips", "-s", "format", "png", ppm, "--out", out_png],
-                   check=True, stdout=subprocess.DEVNULL)
-    os.unlink(ppm)
+
+    # The PNG written here (macOS's sips made it once: the Linux PC has none)
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+    with open(out_png, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+        f.write(chunk(b"IHDR", struct.pack(">IIBBBBB", width, len(rows), 8, 2, 0, 0, 0)))
+        f.write(chunk(b"IDAT", zlib.compress(bytes(raw), 6)))
+        f.write(chunk(b"IEND", b""))
     print(f"{width}x{height} -> {out_png}")
 
 

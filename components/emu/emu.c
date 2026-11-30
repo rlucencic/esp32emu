@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -1083,6 +1084,13 @@ void emu_run(const emu_machine_t *machine)
 {
     M = machine;
     s_pause_lock = xSemaphoreCreateMutex();
+    /* Local time for everything that shows it (the machines' clocks, the
+     * setup screen, FAT's file times) before anything does: net_init() set
+     * it, so with no network (the Tab5's C6 not starting) the clock chip's
+     * UTC showed as local time
+     */
+    setenv("TZ", CONFIG_EMU_TIMEZONE, 1);
+    tzset();
 
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {

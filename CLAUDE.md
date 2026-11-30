@@ -1047,11 +1047,12 @@ and the cores.
   MSM6242, PC MC146818, MSX RP5C01, CPC Symbiface II) all read `time()` +
   `localtime_r()` on each access: the Tab5's RTC chip sets the system time
   at boot (before the machine starts), NTP on both boards (written back to
-  the Tab5's RTC), so a later sync shows at once. To fix here: the time
-  zone is set only in `net_init()` (`net.c`), so with WiFi off (or the
-  Tab5's C6 not starting) local time is UTC, and the Tab5 shows its RTC's
-  UTC as local: set TZ in `emu_run()` before `tab5_init()`. No shared
-  "not set yet" (the MaTouch before NTP is at 1970; a manual Start there
+  the Tab5's RTC), so a later sync shows at once. The time zone: set at
+  `emu_run()`'s start since 2026-11-30 (it was `net_init()`'s, so with the
+  Tab5's C6 not starting the clock chip's UTC showed as local: a test
+  build without the network showed 21:12 at 22:12 CET before, local time
+  after; `EMU_TIMEZONE` no longer depends on `EMU_WIFI`). To fix here: no
+  shared "not set yet" (the MaTouch before NTP is at 1970; a manual Start there
   starts the machine then, autostart waits): the Archimedes and the PC's
   BIOS take years before 2024 as unset, the MSX shows garbage, the PC's
   CMOS 1970 with a good battery; perhaps one `emu_time_set()` for all.
