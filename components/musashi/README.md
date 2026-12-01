@@ -112,15 +112,25 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
   the prefetch too, as `m68ki_read_imm_16()` already did for extension
   words (the fork's opcode fetch skipped it). Two words queued
   (`m68ki_prefetch_take()`, since 2026-12-01; one before), as the 68000's
-  IRD and IRC hold them when an instruction begins: taking a word fetches
-  the one two further on at once. An instruction writing over the next
+  IRD and IRC hold them when an instruction begins, each as memory had it
+  when the word before it was taken. An instruction writing over the next
   one then runs the old word, even its second word: a read-modify-write
   prefetches before it writes. MOVE writes before its last prefetch (to
-  -(An) after it): a MOVE over the queue's second word puts its new value
-  there (`m68ki_prefetch_written()`). Copylock-style trace decoders (Razor
+  -(An) after it): a MOVE over the queue's second word leaves its new
+  value there. The queue is lazy: a word is read when it's taken, or just
+  before a write over it (`m68ki_prefetch_writing()`, from each write
+  function: one compare inline, the rest out of line), so no more reads
+  than without the option. Fetched at once and inlined, the two words
+  after every branch's target and the bigger handlers (the ST's code 7%
+  bigger) cost the ST's host build 11%; now 1-3% (the code 3% bigger).
+  Memory changed by anything else than the CPU's writes (DMA, a blitter)
+  between a word's queuing and its taking would show through, which a
+  68000 wouldn't. Copylock-style trace decoders (Razor
   1911's Voyage, Rob Northen's on the ST: Rick Dangerous) toggle the next
   instruction; Toki's boot code rewrites the displacement of the DBcc after
   its ADD.L (with one word queued it looped elsewhere and crashed).
+  The write functions check the queue first, so `M68K_FAULT_ADDRESS`
+  still notes the write's own address after a queued word's read.
   `make -C components/musashi/test run-prefetch` checks self-modifying
   opcodes, extension-word prefetch, branch refetching and the second word
   (ADD.W, MOVE.W, MOVE.W to -(An) over the next ADDI's immediate) with the
