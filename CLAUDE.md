@@ -229,7 +229,7 @@ points (below) and its internal RAM.
 
 | Path | What |
 |---|---|
-| `components/musashi/` | 68000 core (Musashi, evansm7 fork) + `m68kconf.h` with the `m68k_host_*()` hooks; `test/` host tests (`make -C components/musashi/test`) |
+| `components/musashi/` | 68000 core (Musashi, evansm7 fork) + `m68kconf.h` with the `m68k_host_*()` hooks; a double fault (a bus or address error while its frame is written) halts the CPU at once: the frame's other words unwritten, the slice's time spent, `m68k_host_halted()` called (until 2026-12-01 the loop ran on after the halt: an Atari ST's stack walked down through its I/O registers, a blit of 65536 x 65535 words started there and the cycle count wrapped, the host hung); `test/` host tests (`make -C components/musashi/test`) |
 | `components/z80/` | Z80 core (from the CPC): T-states with optional ZX contention, or CPC microseconds (menuconfig "Z80 core"); `Z80_READ_SPECIAL` sends reads of NULL banks to the bus (the C128's MMU); `Z80_MSX`: eight 8 KB banks (`Z80_BANK_SHIFT` 13) and accesses to `$FFFF` to `read_special`/`write_special` while `z80_ffff_special` is set (an expanded slot's subslot register); `test/` zexdoc/zexall host test for each build (`z80_test_msx` too) |
 | `components/w65816/` | 65C816 core (the IIGS): `rd`/`wr` tables of 65,536 page pointers, NULL to the bus callbacks (which may add `penalty` cycles and call `w65816_end_run()`); `vector_bank` (the IIGS reads vectors from its ROM, bank $FF); the code page cached as a pointer (`refill()`); helpers left to the compiler and `-Os` (forced inline it was 72 KB, twice the S3's instruction cache: ~850 cycles an instruction); `test/`: SingleStepTests (`ssts`), interrupts (`irq`), run against step (`diff`), `speed` |
 | `components/m6502/` | 6502 core (from the Commodore): every bus cycle, all 256 opcodes, several CPUs at once, `m6502_run()` to the machine's next event; stalls from `stall_from` (reads only, or writes too with `stall_writes`: the Atari's HALT), and for the Atari's ANTIC tables of a line's busy and free cycles (`dma_free`, `dma_busy`, `dma_base`, `dma_len`, `dma_stop`) that it skips by itself, calling `bus.stall()` only past them or at `dma_stop` (WSYNC); slow pages
@@ -250,7 +250,7 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
 | `components/emu/setup_ui.c` | LVGL setup screen (status, WiFi, password, Bluetooth, pairing, drives, images) |
 | `components/emu/web.c` + `web/index.html` | Web server and the page (one page for all machines: it reads `/api/info`) |
 | `components/emu/disks.c` | Disk image folder, drives, NVS memory of inserted disks, blank disks |
-| `components/emu/console.c` | Serial console (`include/emu/console.h` lists the commands), with `p [samples] [core]`: a 20 kHz sampling profiler of a core (1 the emulation, 0 the presenter, WiFi, ...) |
+| `components/emu/console.c` | Serial console (`include/emu/console.h` lists the commands), with `p [samples] [core]`: a 20 kHz sampling profiler of a core (1 the emulation, 0 the presenter, WiFi, ...); its buffer only as large as asked, from PSRAM or else internal RAM (a running Atari ST leaves the MaTouch ~200 KB of PSRAM: the old fixed 128 KB failed, `no samples`) |
 | `components/emu/ble_hid.c` | BLE HID host: pairing, reconnecting, reports -> HID usages |
 | `components/emu/usb_hid.c` | Tab5: USB keyboards and mice (boot protocol) on the USB-A port, the same callbacks as BLE's |
 | `components/emu/net.c` | WiFi station + SNTP |

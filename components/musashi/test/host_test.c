@@ -14,6 +14,7 @@ static unsigned char ram[RAM_SIZE];
 static unsigned int last_ack_level;
 static int ack_vector;
 static int failures;
+static int berr_writes, halts;     /* writes that faulted; double faults */
 
 #define CHECK(cond, ...) do { \
     if (!(cond)) { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } \
@@ -43,18 +44,18 @@ unsigned int m68k_read_disassembler_16(unsigned int a) { return a < RAM_SIZE ? r
 unsigned int m68k_read_disassembler_32(unsigned int a) { return a < RAM_SIZE ? rd32(a) : 0; }
 void m68k_write_memory_8(unsigned int a, unsigned int v)
 {
-    if (a >= BERR_BASE && a < BERR_BASE + 0x1000) m68k_bus_error(a, 1);
+    if (a >= BERR_BASE && a < BERR_BASE + 0x1000) { berr_writes++; m68k_bus_error(a, 1); }
     if (a < RAM_SIZE) ram[a] = v;
 }
 void m68k_write_memory_16(unsigned int a, unsigned int v)
 {
     if (a == IO_TIMESLICE) { m68k_end_timeslice(); return; }
-    if (a >= BERR_BASE && a < BERR_BASE + 0x1000) m68k_bus_error(a, 1);
+    if (a >= BERR_BASE && a < BERR_BASE + 0x1000) { berr_writes++; m68k_bus_error(a, 1); }
     if (a < RAM_SIZE) wr16(a, v);
 }
 void m68k_write_memory_32(unsigned int a, unsigned int v)
 {
-    if (a >= BERR_BASE && a < BERR_BASE + 0x1000) m68k_bus_error(a, 1);
+    if (a >= BERR_BASE && a < BERR_BASE + 0x1000) { berr_writes++; m68k_bus_error(a, 1); }
     if (a < RAM_SIZE) wr32(a, v);
 }
 
@@ -66,6 +67,7 @@ int m68k_host_illegal(int opcode)
 
 void m68k_host_halted(void)
 {
+    halts++;
 }
 
 void m68k_host_exception(unsigned int vector)
@@ -193,6 +195,30 @@ static void test_bus_error_write(void)
 #endif
     CHECK(rd16(sp + 6) == 0x1941, "write bus error: IR %04x", rd16(sp + 6));
     CHECK(rd16(sp + 8) == 0x2708, "write bus error: SR %04x, expected MOVE's flags (N)", rd16(sp + 8));
+}
+
+/* A bus error while its frame is written (the stack pointer where writes
+ * fault): the 68000 halts there. The frame's other words aren't written,
+ * the slice ends with its time spent, and the CPU stays halted: Musashi's
+ * loop ran on after the halt, an Atari ST's stack walking down through its
+ * I/O registers (2026-12-01) */
+static void test_double_fault(void)
+{
+    const unsigned short code[] = {
+        0x2E7C, 0x00FF, 0x8010,         /* MOVEA.L #$FF8010,A7 (writes there fault) */
+        0x3039, 0x00FF, 0x8000,         /* MOVE.W $FF8000.L,D0: a bus error */
+        0x4E71 };
+    load(code, 7);
+    berr_writes = halts = 0;
+    int used = m68k_execute(1000);
+    CHECK(halts == 1, "double fault: %d halts, expected 1", halts);
+    CHECK(berr_writes == 1, "double fault: %d frame writes faulted, expected 1 (then halted)", berr_writes);
+    CHECK(used == 1000, "double fault: the slice used %d cycles, expected all 1000", used);
+    unsigned int pc = reg(M68K_REG_PC);
+    CHECK(pc != 0x600 && pc != 0x604, "double fault: PC %06x at the bus error handler", pc);
+    used = m68k_execute(1000);
+    CHECK(used == 1000 && reg(M68K_REG_PC) == pc && halts == 1,
+          "double fault: halted, then ran %d cycles to PC %06x", used, reg(M68K_REG_PC));
 }
 
 static void test_address_error(void)
@@ -508,6 +534,7 @@ int main(void)
     test_addq_an_cycles();
     test_bus_error();
     test_bus_error_write();
+    test_double_fault();
     test_address_error();
     test_interrupts();
     test_interrupt_cycles();

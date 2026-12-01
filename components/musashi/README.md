@@ -94,6 +94,18 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
   CMPA.L stay 6. The 68000 column of `generated/` changed in those
   entries only. The QL's `PRINT 2+2` and the Mac Plus's boot on their
   hosts.
+- A double fault stops the 68000 at once (`m68kcpu.h`, 2026-12-01; on
+  top of `0003`): a bus error while a bus or address error's frame is
+  written halts the CPU and longjmps out, so the frame's other words
+  aren't written, and the bus error's trap in `m68k_execute()` ends the
+  slice with its time spent while the CPU is halted, as the address
+  error's trap did. Before, the fault returned into the frame being
+  written and the loop ran on (it never looks at `CPU_STOPPED`): on the
+  ST two crashed loaders' stacks walked down through the DMA sound and
+  blitter registers, started a blit of 65536 x 65535 words, and the
+  blitter's wait wrapped Musashi's cycle count round (the host hung).
+  `test_double_fault` checks one faulting write, one halt, the slice's
+  time and a halted next slice.
 - `m68k_set_cpu_type()` (in `m68kcpu.c`): the fork's
   `assert(cpu_type == M68K_FIXED_CPU_TYPE)` compared the public CPU type
   with the internal bit mask (true by chance for the 68000 only); removed.

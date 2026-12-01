@@ -2332,7 +2332,21 @@ static inline void m68ki_exception_privilege_violation(void)
 #if M68K_BUS_ERR_ENABLE
 extern jmp_buf m68ki_bus_error_jmp_buf;
 
-#define m68ki_check_bus_error_trap() setjmp(m68ki_bus_error_jmp_buf)
+/* (esp32emu) A double fault ends the slice there, its time spent, as the
+ * address error's trap does: the loop below doesn't look at CPU_STOPPED,
+ * and a halted 68000 ran on, its stack pointer walking down through the
+ * machine's registers (the Atari ST's DMA sound and blitter: a blit of
+ * 65536 x 65535 words, Musashi's cycle count wrapping round)
+ */
+#define m68ki_check_bus_error_trap() \
+	if(setjmp(m68ki_bus_error_jmp_buf) != 0) \
+	{ \
+		if(CPU_STOPPED) \
+		{ \
+			SET_CYCLES(0); \
+			return m68ki_initial_cycles; \
+		} \
+	}
 
 /* Exception for bus error */
 static inline void m68ki_exception_bus_error(void)
@@ -2352,7 +2366,11 @@ static inline void m68ki_exception_bus_error(void)
 #ifdef M68K_HALT_CALLBACK
 		M68K_HALT_CALLBACK();
 #endif
-		return;
+		/* (esp32emu) At once: the frame being written stops where it
+		 * faulted, as on the 68000 (its other words went to whatever the
+		 * stack pointer had reached: I/O registers)
+		 */
+		longjmp(m68ki_bus_error_jmp_buf, 1);
 	}
 	CPU_RUN_MODE = RUN_MODE_BERR_AERR_RESET_WSF;
 

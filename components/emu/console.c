@@ -275,6 +275,7 @@ static void disk_command(void *arg)
 #define PROFILE_MAX     32000
 
 static uint32_t *s_prof;
+static int s_prof_size;
 static volatile int s_prof_n, s_prof_want;
 
 /* The interrupted program counter (Xtensa: a level 1 interrupt's EPC1;
@@ -325,8 +326,16 @@ static void profile(int samples, int core)
     if (samples <= 0 || samples > PROFILE_MAX) {
         samples = 8000;
     }
-    if (s_prof == NULL) {
-        s_prof = heap_caps_malloc(PROFILE_MAX * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    /* Only what's asked: on the MaTouch a running machine leaves ~200 KB
+     * of PSRAM, too little for the largest buffer at once
+     */
+    if (s_prof_size < samples) {
+        heap_caps_free(s_prof);
+        s_prof = heap_caps_malloc(samples * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+        if (s_prof == NULL) {
+            s_prof = heap_caps_malloc(samples * sizeof(uint32_t), MALLOC_CAP_DEFAULT);
+        }
+        s_prof_size = s_prof ? samples : 0;
         if (s_prof == NULL) {
             emu_console_printf("EMUPROF END\n");
             return;
