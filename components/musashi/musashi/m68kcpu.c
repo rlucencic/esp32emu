@@ -67,6 +67,37 @@ extern const unsigned char m68ki_static_cycles[][0x10000];
 #endif
 #endif
 
+#ifdef M68K_PACKED_TABLE
+#include <stdint.h>
+/* (esp32emu) The packed table (m68k_use_table_copies()), NULL: none */
+static const uint32_t *m68ki_packed;
+static uintptr_t m68ki_packed_base;
+/* An instruction's handler, then its cycles: from the packed table */
+#define m68ki_run_instruction(ir) \
+	do \
+	{ \
+		const uint32_t *packed_ = m68ki_packed; \
+		if(packed_) \
+		{ \
+			uint32_t e_ = packed_[ir]; \
+			((void (*)(void))(m68ki_packed_base + ((uintptr_t)(e_ & 0xFFFFFF) << 2)))(); \
+			USE_CYCLES(e_ >> 24); \
+		} \
+		else \
+		{ \
+			instruction_jump_table[ir](); \
+			USE_CYCLES(CYC_INSTRUCTION(ir)); \
+		} \
+	} while(0)
+#else
+#define m68ki_run_instruction(ir) \
+	do \
+	{ \
+		instruction_jump_table[ir](); \
+		USE_CYCLES(CYC_INSTRUCTION(ir)); \
+	} while(0)
+#endif
+
 /* ======================================================================== */
 /* ================================= DATA ================================= */
 /* ======================================================================== */
@@ -837,6 +868,9 @@ void m68k_set_cpu_type(unsigned int cpu_type)
 	 * the public type with the internal bit mask: true by chance for the
 	 * 68000 only. The caller asks for the type it was built for.)
 	 */
+#ifdef M68K_PACKED_TABLE
+	m68ki_packed = NULL;	/* (its cycles the old type's: copy the tables again) */
+#endif
 	switch(cpu_type)
 	{
 		case M68K_CPU_TYPE_68000:
@@ -1064,8 +1098,7 @@ int M68K_FAST_FUNC(m68k_execute)(int num_cycles)
 					uint ir = m68ki_read_opcode_16();
 					REG_IR = ir;
 					M68K_SLOT_BEFORE(ir);
-					instruction_jump_table[ir]();
-					USE_CYCLES(CYC_INSTRUCTION(ir));
+					m68ki_run_instruction(ir);
 					M68K_SLOT_ROUND(ir);
 					if(!m68ki_tracing && GET_CYCLES() > 0)
 						m68k_host_run();
@@ -1087,8 +1120,7 @@ int M68K_FAST_FUNC(m68k_execute)(int num_cycles)
 				uint ir = m68ki_read_opcode_16();
 				REG_IR = ir;
 				M68K_SLOT_BEFORE(ir);
-				instruction_jump_table[ir]();
-				USE_CYCLES(CYC_INSTRUCTION(ir));
+				m68ki_run_instruction(ir);
 				M68K_SLOT_ROUND(ir);
 				if(m68ki_tracing)
 				{
@@ -1123,8 +1155,7 @@ traced:
 			/* Read an instruction and call its handler */
 			REG_IR = m68ki_read_opcode_16();
 			M68K_SLOT_BEFORE(REG_IR);
-			instruction_jump_table[REG_IR]();
-			USE_CYCLES(CYC_INSTRUCTION(REG_IR));
+			m68ki_run_instruction(REG_IR);
 			M68K_SLOT_ROUND(REG_IR);
 
 			/* Trace m68k_exception, if necessary */
@@ -1220,10 +1251,65 @@ void m68k_use_table_copies(void *buf)
 {
 	void (**jump)(void) = buf;
 	unsigned char *cycles = (unsigned char *)buf + 0x10000 * sizeof(*jump);
-	memcpy(jump, m68ki_static_instruction_jump_table, 0x10000 * sizeof(*jump));
 	memcpy(cycles, m68ki_cpu.cyc_instruction, 0x10000);
-	instruction_jump_table = jump;
 	m68ki_cpu.cyc_instruction = cycles;
+#ifdef M68K_PACKED_TABLE
+	/* (esp32emu) One 32-bit word an opcode in the jump table copy's place:
+	 * the handler's offset from the lowest one in words (24 bits) and its
+	 * cycles (8), one load before an instruction instead of two from tables
+	 * of 256 and 64 KB (the ESP32-S3's 32 KB data cache: the MaTouch's ST
+	 * spent 15% of core 1 on the jump table's load and call, 8% on the
+	 * cycles'). Built only if every handler fits; else the jump table
+	 */
+	m68ki_packed = NULL;
+	{
+		uintptr_t lo = UINTPTR_MAX, hi = 0;
+		int fits = 1, i;
+		for (i = 0; i < 0x10000; i++)
+		{
+			uintptr_t h = (uintptr_t)m68ki_static_instruction_jump_table[i];
+			lo = h < lo ? h : lo;
+			hi = h > hi ? h : hi;
+		}
+		fits = ((hi - lo) >> 2) < 0x1000000;
+		for (i = 0; fits && i < 0x10000; i++)
+			fits = (((uintptr_t)m68ki_static_instruction_jump_table[i] - lo) & 3) == 0;
+		if (fits)
+		{
+			uint32_t *packed = buf;
+			for (i = 0; i < 0x10000; i++)
+				packed[i] = ((uint32_t)cycles[i] << 24) |
+				            (uint32_t)(((uintptr_t)m68ki_static_instruction_jump_table[i] - lo) >> 2);
+			m68ki_packed_base = lo;
+			m68ki_packed = packed;
+			instruction_jump_table = (void (**)(void))m68ki_static_instruction_jump_table;
+			return;
+		}
+	}
+#endif
+	memcpy(jump, m68ki_static_instruction_jump_table, 0x10000 * sizeof(*jump));
+	instruction_jump_table = jump;
+}
+
+void m68k_cycles_changed(void)
+{
+#ifdef M68K_PACKED_TABLE
+	if (m68ki_packed)
+	{
+		uint32_t *packed = (uint32_t *)m68ki_packed;
+		for (int i = 0; i < 0x10000; i++)
+			packed[i] = ((uint32_t)m68ki_cpu.cyc_instruction[i] << 24) | (packed[i] & 0xFFFFFF);
+	}
+#endif
+}
+
+int m68k_packed_dispatch(void)
+{
+#ifdef M68K_PACKED_TABLE
+	return m68ki_packed != NULL;
+#else
+	return 0;
+#endif
 }
 
 void m68k_init(void)

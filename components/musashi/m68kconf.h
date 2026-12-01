@@ -58,6 +58,9 @@
 #if defined(CONFIG_M68K_DIVIDE_TIMING) && !defined(M68K_DIVIDE_TIMING)
 #define M68K_DIVIDE_TIMING
 #endif
+#if defined(CONFIG_M68K_PACKED_TABLE) && !defined(M68K_PACKED_TABLE)
+#define M68K_PACKED_TABLE
+#endif
 
 #if defined(M68K_68020) || defined(M68K_68030) || defined(M68K_RUNTIME)
 /* Musashi's CPU_TYPE_IS_010_LESS() and friends are only right with the

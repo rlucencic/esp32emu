@@ -44,7 +44,13 @@ byte and word size 8 cycles, ADDA/SUBA.W #imm 12, not 10 and 14:
 by the ST's video counter sync and its `tools/cpuprobe.py` against
 Hatari); on the P4 the CPU's state is reached from gp
 (`M68K_STATE_ATTR`, `.sdata.m68k`: keep `m68ki_cpu` small, its 68030 MMU
-page cache is apart),
+page cache is apart); `CONFIG_M68K_PACKED_TABLE` (on by default for the
+S3 only: its handlers lie within 64 MB, the P4's don't): the table copies
+one 32-bit word an opcode, the handler's offset and its cycles, one load
+before an instruction instead of two (the MaTouch's ST desktop 56-58% ->
+63-65%, 2026-12-01); a machine that changes the cycle copy after
+`m68k_use_table_copies()` calls `m68k_cycles_changed()` (the ST's slot
+waits),
 the Z80 ones the
 Z80 core (the MSX with its `CONFIG_Z80_MSX` memory), the Commodores and the
 Atari XL the 6502 core (the C128 the Z80 too), the IIGS the 65C816 core, the

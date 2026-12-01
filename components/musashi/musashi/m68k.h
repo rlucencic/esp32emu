@@ -354,6 +354,12 @@ void m68k_pulse_halt(void);
 
 /* Run from copies of the opcode tables in buf (0x50000 bytes) */
 void m68k_use_table_copies(void *buf);
+/* The cycle copy changed by the machine after m68k_use_table_copies() (the
+ * Atari ST's slot waits): the packed table takes the new cycles */
+void m68k_cycles_changed(void);
+/* Whether the copies are one packed table (M68K_PACKED_TABLE: the
+ * handlers' offsets and cycles, one word an opcode): 0 the jump table */
+int m68k_packed_dispatch(void);
 
 /* A 68881 floating-point coprocessor beside the CPU (the 68030 and up
  * always have Musashi's FPU): its instructions run instead of trapping

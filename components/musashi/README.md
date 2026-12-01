@@ -152,6 +152,23 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
   s counts, two each). `test_double_fault` now has an instruction after
   the fault that must not run (a bus error's return that missed the halt
   ran one: the old NOP hid it).
+- A packed dispatch table (`M68K_PACKED_TABLE`, `CONFIG_M68K_PACKED_TABLE`,
+  on by default for the ESP32-S3 only; 2026-12-01):
+  `m68k_use_table_copies()` builds one 32-bit word an opcode in the jump
+  table copy's place, the handler's offset in words from the lowest
+  handler (24 bits) and its cycles (8), and the three dispatch sites
+  (`m68ki_run_instruction()`) take both with one load: on the S3 the
+  jump table's load and call were 15% of the MaTouch's ST core 1, the
+  cycle table's 8% (256 and 64 KB in PSRAM against a 32 KB data cache).
+  Built only if every handler fits (the S3's IRAM and flash lie ~28 MB
+  apart; the P4's 255 MB: off there), else the jump table as before
+  (`m68k_packed_dispatch()` says which). The cycle copy stays (exceptions
+  read it); `m68k_cycles_changed()` gives the packed words a machine's
+  later changes to it (the ST's slot waits), `m68k_set_cpu_type()` drops
+  the table. The ST's desktop 40-41.6 -> 45.2 frames a second; the host
+  tests' `run-packed` (fails with a cycle off in the packed path), the
+  ST's 145 Pasti titles, the Mac Plus's and the QL's boot pictures the
+  same with and without it.
 - `m68k_set_cpu_type()` (in `m68kcpu.c`): the fork's
   `assert(cpu_type == M68K_FIXED_CPU_TYPE)` compared the public CPU type
   with the internal bit mask (true by chance for the 68000 only); removed.

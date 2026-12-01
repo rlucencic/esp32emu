@@ -530,6 +530,12 @@ int main(void)
     return done();
 #endif
     m68k_set_cpu_type(M68K_CPU_TYPE_68000);
+#ifdef M68K_PACKED_TABLE
+    /* (every check below through the packed table) */
+    static unsigned char tables[0x10000 * sizeof(void *) + 0x10000];
+    m68k_use_table_copies(tables);
+    CHECK(m68k_packed_dispatch(), "the packed table wasn't built");
+#endif
 
     test_trace(0);
     test_cycles_and_timeslice();

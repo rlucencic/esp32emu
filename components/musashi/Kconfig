@@ -75,6 +75,19 @@ menu "68000 core (Musashi)"
             ST: ULM's protection checksums its frames). Each data access
             notes its address for that: a store per access.
 
+    config M68K_PACKED_TABLE
+        bool "One packed dispatch table (handler and cycles in a word)"
+        default y if IDF_TARGET_ESP32S3
+        default n
+        help
+            m68k_use_table_copies() builds one 32-bit word an opcode, the
+            handler's offset in words from the lowest one (24 bits) and its
+            cycles (8): one load before each instruction instead of two, and
+            256 KB of tables instead of 320 against the ESP32-S3's 32 KB data
+            cache. Only where every handler lies within 64 MB of the lowest
+            (the S3's IRAM and flash do; the P4's don't): else the jump
+            table, as without it.
+
     config M68K_DIVIDE_TIMING
         bool "DIVU and DIVS take their real time"
         default n

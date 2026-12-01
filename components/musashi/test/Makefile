@@ -21,6 +21,12 @@ run-st:
 	$(MAKE) BUILD=build/st CFLAGS="$(CFLAGS) -DM68K_BUS_SLOTS -DM68K_DIVIDE_TIMING -DM68K_FAULT_ADDRESS" run
 	$(MAKE) BUILD=build/div CFLAGS="$(CFLAGS) -DM68K_DIVIDE_TIMING" run
 
+# one packed dispatch table (M68K_PACKED_TABLE): the plain checks, and the
+# ST's options with it
+run-packed:
+	$(MAKE) BUILD=build/packed CFLAGS="$(CFLAGS) -DM68K_PACKED_TABLE" run
+	$(MAKE) BUILD=build/packed-st CFLAGS="$(CFLAGS) -DM68K_PACKED_TABLE -DM68K_PREFETCH -DM68K_BUS_SLOTS -DM68K_DIVIDE_TIMING -DM68K_FAULT_ADDRESS" run
+
 # the machine's own loop (M68K_HOST_LOOP), the 68000's checks and the 68020's
 run-hostloop:
 	$(MAKE) BUILD=build/hostloop CFLAGS="$(CFLAGS) -DM68K_HOST_LOOP" run
@@ -36,4 +42,4 @@ $(BUILD)/%.o: $(COMPONENT)/%.c $(COMPONENT)/m68kconf.h $(wildcard $(COMPONENT)/m
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: run run-prefetch run-020 run-st run-hostloop clean
+.PHONY: run run-prefetch run-020 run-st run-hostloop run-packed clean
