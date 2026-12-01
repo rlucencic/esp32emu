@@ -370,6 +370,15 @@ void m68k_pulse_bus_error(void);
  */
 void m68k_bus_error(unsigned int address, int write);
 
+/* M68K_BUS_SLOTS (m68kcpu.h, pairing): whether an opcode starts with an odd
+ * number of 2-cycle internal steps (1; 2 a branch, when taken; else 0), and
+ * whether its last steps are internal ones. A machine whose table gives
+ * such a start's wait in the instruction's time (the ST's slot gaps) asks
+ * which those are.
+ */
+int m68k_slot_lead(unsigned int ir);
+int m68k_slot_tail_end(unsigned int ir);
+
 
 /* Context switching to allow multiple CPUs */
 

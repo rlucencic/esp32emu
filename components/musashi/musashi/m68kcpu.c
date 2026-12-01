@@ -83,6 +83,9 @@ uint m68ki_address_space M68K_STATE_ATTR;
 #ifdef M68K_FAULT_ADDRESS
 uint m68ki_fault_address M68K_STATE_ATTR;    /* the last data access's whole address */
 #endif
+#ifdef M68K_BUS_SLOTS
+uint m68ki_slot_tail M68K_STATE_ATTR;        /* (m68kcpu.h: pairing) */
+#endif
 
 #ifdef M68K_HOST_LOOP
 /* (for the machine's own loop: m68kconf.h) */
@@ -1060,9 +1063,10 @@ int M68K_FAST_FUNC(m68k_execute)(int num_cycles)
 					REG_PPC = REG_PC;
 					uint ir = m68ki_read_opcode_16();
 					REG_IR = ir;
+					M68K_SLOT_BEFORE(ir);
 					instruction_jump_table[ir]();
 					USE_CYCLES(CYC_INSTRUCTION(ir));
-					M68K_SLOT_ROUND();
+					M68K_SLOT_ROUND(ir);
 					if(!m68ki_tracing && GET_CYCLES() > 0)
 						m68k_host_run();
 				}
@@ -1082,9 +1086,10 @@ int M68K_FAST_FUNC(m68k_execute)(int num_cycles)
 				m68ki_save_da();
 				uint ir = m68ki_read_opcode_16();
 				REG_IR = ir;
+				M68K_SLOT_BEFORE(ir);
 				instruction_jump_table[ir]();
 				USE_CYCLES(CYC_INSTRUCTION(ir));
-				M68K_SLOT_ROUND();
+				M68K_SLOT_ROUND(ir);
 				if(m68ki_tracing)
 				{
 					/* (a T0 this instruction set traces its change of flow, as before) */
@@ -1117,9 +1122,10 @@ traced:
 
 			/* Read an instruction and call its handler */
 			REG_IR = m68ki_read_opcode_16();
+			M68K_SLOT_BEFORE(REG_IR);
 			instruction_jump_table[REG_IR]();
 			USE_CYCLES(CYC_INSTRUCTION(REG_IR));
-			M68K_SLOT_ROUND();
+			M68K_SLOT_ROUND(REG_IR);
 
 			/* Trace m68k_exception, if necessary */
 			m68ki_exception_if_trace(); /* auto-disable (see m68kcpu.h) */
@@ -1251,6 +1257,18 @@ void m68k_pulse_bus_error(void)
 #endif
 }
 
+#ifdef M68K_BUS_SLOTS
+int m68k_slot_lead(unsigned int ir)
+{
+	return m68ki_slot_lead(ir & 0xFFFF);
+}
+
+int m68k_slot_tail_end(unsigned int ir)
+{
+	return m68ki_slot_tail_end(ir & 0xFFFF);
+}
+#endif
+
 void m68k_bus_error(unsigned int address, int write)
 {
 #if M68K_BUS_ERR_ENABLE
@@ -1274,6 +1292,9 @@ void m68k_pulse_reset(void)
 	/* Clear all stop levels and eat up all remaining cycles */
 	CPU_STOPPED = 0;
 	SET_CYCLES(0);
+#ifdef M68K_BUS_SLOTS
+	m68ki_slot_tail = 0;
+#endif
 
 	CPU_RUN_MODE = RUN_MODE_BERR_AERR_RESET;
 	CPU_INSTR_MODE = INSTRUCTION_YES;

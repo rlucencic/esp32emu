@@ -84,6 +84,16 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
   after the trap's (`m68kcpu.h`, the same day). `test_bus_error_write`
   checks the frame (`make -C components/musashi/test run-st` with the
   address's top byte).
+- ADD, SUB, AND and OR.L <ea>,Dn and ADDA/SUBA.L from a register
+  (`m68k_in.c`'s `er d`/`er a` and `d`/`a` entries, 2026-12-01): 8 cycles on
+  the 68000, as its manual's footnote has them for a register or an
+  immediate source (the immediate ones got theirs on 2026-11-30); the
+  fork's 6 rounded to the same slots on the ST and the Amiga (whose
+  table is rounded up at init: unchanged), but the ST's pairing (below)
+  took ADD.L D0,D1 for an instruction ending at mid-slot. CMP.L and
+  CMPA.L stay 6. The 68000 column of `generated/` changed in those
+  entries only. The QL's `PRINT 2+2` and the Mac Plus's boot on their
+  hosts.
 - `m68k_set_cpu_type()` (in `m68kcpu.c`): the fork's
   `assert(cpu_type == M68K_FIXED_CPU_TYPE)` compared the public CPU type
   with the internal bit mask (true by chance for the 68000 only); removed.
@@ -187,6 +197,25 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
   components/musashi/test run-st` runs the checks with both
   (`test_bus_slots`, `test_divide_time`; the other builds check the
   table's times), and with the divides alone.
+  Pairing (2026-12-01, `m68kcpu.h`'s `m68ki_slot_*()`): only the bus
+  accesses keep to the slots, so an instruction that ends with an odd
+  number of 2-cycle internal steps (EXG, CMP.L, a shift, MULU, ADD.L to a
+  register: "np n") and one that starts with them (a taken branch or
+  DBcc, an index or predecrement operand read first, JMP/JSR through a
+  displacement) share one: 4 cycles less than both rounded (exg + bra 16,
+  not 20). `M68K_SLOT_BEFORE(ir)` gives an instruction that starts so
+  back 4 before its handler (its accesses' places with it), a branch
+  after (its time says whether it was taken); `M68K_SLOT_ROUND(ir)` notes
+  whether one ended at mid-slot (its class, `m68ki_slot_tail_end()`, and
+  its time). A machine whose table holds such a start's wait (the ST's
+  `slot_gaps()`) asks `m68k_slot_lead()` and `m68k_slot_tail_end()`. No
+  pairing across an exception; the trace exception (34, taken after the
+  rounding) rounded to 36. BCHG, BCLR and BSET on a data register (and
+  their immediate forms) 2 cycles less for a bit in the low word, as on
+  the 68000 (BSET 6 or 8), with bus slots only: a table rounded at init
+  (the Amiga's) keeps the worst case. Esp32ste's `tools/cpuprobe.py
+  KIND=pairs` and `pairs2`, 66 pairs and their controls, all Hatari's;
+  `test_bus_pairing` fails without it. Only the ST sets bus slots.
 - `m68k_use_table_copies(buf)` (in `m68kcpu.c`, needs `<string.h>`): runs
   from copies of the opcode jump table and the 68000 cycle table in `buf`
   (0x50000 bytes). On the ESP32 read-only data stays in flash, so the

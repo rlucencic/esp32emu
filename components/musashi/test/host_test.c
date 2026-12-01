@@ -269,6 +269,49 @@ static void test_bus_slots(void)
     CHECK(used == want, "bus slots: %d cycles, expected %d", used, want);
 }
 
+/* M68K_BUS_SLOTS: pairing. An instruction ending with an odd 2-cycle
+ * internal step and one starting with one share a slot (Hatari's, esp32ste's
+ * tools/cpuprobe.py KIND=pairs): EXG + a taken BRA 16, not 8 + 12. Each case
+ * then MOVE.W #$1234,$F00000.L (20), which ends the slice. Without bus
+ * slots the bare sums
+ */
+static void test_bus_pairing(void)
+{
+    static const struct {
+        const char *what;
+        unsigned short code[3];
+        int words, slots, bare;
+    } cases[] = {
+        { "exg + bra.w (taken)", { 0xC141, 0x6000, 0x0002 }, 3, 16, 16 },
+        { "cmp.l + bne.s (not taken) + nop", { 0xB280, 0x6602, 0x4E71 }, 3, 20, 18 },
+        { "lsl.w #8 + move.w 0(a0,d0.w),d1", { 0xE149, 0x3230, 0x0000 }, 3, 36, 36 },
+        { "add.l d0,d1 (8) + bra.w", { 0xD280, 0x6000, 0x0002 }, 3, 20, 18 },
+#ifdef M68K_BUS_SLOTS
+        { "bset d0,d1 (bit 0: 6) + bra.w", { 0x01C1, 0x6000, 0x0002 }, 3, 16, 16 },
+#else
+        { "bset d0,d1 (8 whatever the bit) + bra.w", { 0x01C1, 0x6000, 0x0002 }, 3, 18, 18 },
+#endif
+    };
+    for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        unsigned short code[8];
+        int n = 0;
+        for (int w = 0; w < cases[i].words; w++) code[n++] = cases[i].code[w];
+        code[n++] = 0x33FC; code[n++] = 0x1234;         /* MOVE.W #$1234,$F00000.L */
+        code[n++] = 0x00F0; code[n++] = 0x0000;
+        load(code, n);
+        m68k_set_reg(M68K_REG_D0, 0);
+        m68k_set_reg(M68K_REG_D1, 0);
+        m68k_set_reg(M68K_REG_A0, 0x2000);
+        int used = m68k_execute(100000) - 20;
+#ifdef M68K_BUS_SLOTS
+        int want = cases[i].slots;
+#else
+        int want = cases[i].bare;
+#endif
+        CHECK(used == want, "%s: %d cycles, expected %d", cases[i].what, used, want);
+    }
+}
+
 /* M68K_DIVIDE_TIMING (the ST): DIVU and DIVS take their real time, else the
  * table's 140 and 158. Rounded to the ST's 4-cycle slots these are what
  * Hatari's cycle-exact 68000 takes (esp32ste's tools/cpuprobe.py: 136,
@@ -437,6 +480,7 @@ int main(void)
     test_interrupts();
     test_interrupt_cycles();
     test_bus_slots();
+    test_bus_pairing();
     test_divide_time();
     test_disassembler();
     test_self_modifying_code();

@@ -917,12 +917,18 @@ extern jmp_buf m68ki_aerr_trap;
  * video in 4-cycle slots, so each instruction takes a whole number of them
  * (DBRA 12, EXG 8, LSL.L #1 12). The remaining cycles go down to a multiple
  * of 4 after each instruction: its time rounded up, the dynamic parts
- * (shifts, branches, MULU's bits) with it, for slices begun on that grid
+ * (shifts, branches, MULU's bits) with it, for slices begun on that grid.
+ * Only the bus accesses keep to the grid, so an instruction that ends with
+ * an odd number of 2-cycle internal steps and one that starts with them
+ * share a slot: 4 cycles less than both rounded (pairing, m68ki_slot_*()
+ * below)
  */
 #ifdef M68K_BUS_SLOTS
-#define M68K_SLOT_ROUND() (m68ki_remaining_cycles &= ~3)
+#define M68K_SLOT_BEFORE(ir) do { if(m68ki_slot_tail) m68ki_slot_before(ir); } while(0)
+#define M68K_SLOT_ROUND(ir) m68ki_slot_round(ir)
 #else
-#define M68K_SLOT_ROUND()
+#define M68K_SLOT_BEFORE(ir)
+#define M68K_SLOT_ROUND(ir)
 #endif
 
 /* M68K_DIVIDE_TIMING (esp32emu, the Atari ST): the 68000's DIVU and DIVS
@@ -1130,6 +1136,122 @@ typedef struct
 
 extern m68ki_cpu_core m68ki_cpu;
 extern sint           m68ki_remaining_cycles;
+
+#ifdef M68K_BUS_SLOTS
+/* Pairing (esp32emu, the Atari ST; Hatari's cycle-exact 68000 to the cycle,
+ * esp32ste's tools/cpuprobe.py KIND=pairs). An instruction's own time,
+ * rounded up to whole slots, is right when it starts and ends on a slot.
+ * One that ends with an odd number of 2-cycle internal steps after its
+ * last bus access (EXG, CMP.L, a shift, MULU, ADD.L to a register: "np n")
+ * leaves the next one at mid-slot; when that one starts with an odd number
+ * of them (a taken branch, an index or predecrement operand read first,
+ * JMP and JSR through a displacement), they fill the slot and its first
+ * bus access needs no wait: the two take 4 cycles less (cmp.l + a taken
+ * bne 16, not 20). Instructions with such a start have the slot's wait in
+ * their table time (esp32ste's slot_gaps()), so an instruction ending at
+ * mid-slot is one ending with them.
+ *
+ * m68ki_slot_tail: 1 the last instruction ended at mid-slot with internal
+ * steps; 2 a branch after one (a taken one starts with a step: its time
+ * says which); 3 an exception (they end with a prefetch: no pairing)
+ */
+extern uint m68ki_slot_tail;
+
+/* The instruction starts with an odd number of internal steps whatever it
+ * does (1), may (2: a branch, taken), or doesn't (0)
+ */
+static inline int m68ki_slot_lead(uint ir)
+{
+	uint mode = (ir >> 3) & 7;
+	switch(ir >> 12)
+	{
+		case 0x0:
+			if(!(ir & 0x0100))
+				return 0;                       /* an immediate first */
+			break;
+		case 0x1: case 0x2: case 0x3:           /* MOVE: a register to an index */
+			if(mode <= 1)
+				return ((ir >> 6) & 7) == 6;
+			break;
+		case 0x4:
+			if((ir & 0xFB80) == 0x4880 || (ir & 0xFFC0) == 0x4E40)
+				return 0;                       /* MOVEM's mask first; TRAP ... RTR */
+			if((ir & 0xFF80) == 0x4E80)         /* JSR, JMP */
+				return mode == 5 || mode == 6 || (mode == 7 && (ir & 7) != 1);
+			break;
+		case 0x5:
+			if((ir & 0xF0F8) == 0x50C8)
+				return 2;                       /* DBcc */
+			break;
+		case 0x6:
+			return 2;                           /* BRA, BSR, Bcc */
+		case 0x7: case 0xA: case 0xF:
+			return 0;
+		case 0x8: case 0x9: case 0xB: case 0xC: case 0xD:
+			if(((ir >> 6) & 7) >= 4 && ((ir >> 6) & 7) != 7 && mode <= 1)
+				return 0;                       /* ABCD, ADDX, EXG, CMPM ... */
+			break;
+		case 0xE:
+			if((ir & 0xC0) != 0xC0)
+				return 0;                       /* a register's shift */
+			break;
+	}
+	return mode == 4 || mode == 6 || (mode == 7 && (ir & 7) == 3);
+}
+
+/* The instruction's last steps are internal (its time decides whether they
+ * leave it at mid-slot): a result in a register. Not ANDI.L #,Dn (14),
+ * CHK (10) or DIVU/DIVS, whose last step is the prefetch (Hatari's)
+ */
+static inline int m68ki_slot_tail_end(uint ir)
+{
+	switch(ir >> 12)
+	{
+		case 0x0:
+			return ((ir >> 3) & 7) == 0 && (ir & 0x0F00) != 0x0200;   /* CMPI.L #,Dn, BTST #,Dn ... */
+		case 0x4:
+			return ((ir >> 3) & 7) == 0 && (ir & 0xFFF8) != 0x4E40 &&   /* NEG.L Dn, MOVE SR,Dn ... */
+			       (ir & 0xF1C0) != 0x4180;
+		case 0x5:
+			return (ir & 0xF0F8) == 0x50C0;     /* Scc Dn */
+		case 0x8: case 0x9: case 0xB: case 0xC: case 0xD:
+		{
+			uint opmode = (ir >> 6) & 7, mode = (ir >> 3) & 7;
+			if((ir & 0xB0C0) == 0x80C0)
+				return (ir >> 12) == 0xC;       /* MULU, MULS; not DIVU, DIVS */
+			if(opmode < 4 || opmode == 7)
+				return 1;                       /* to Dn or An */
+			return mode == 0 || ((ir >> 12) == 0xC && mode == 1 && opmode != 4);   /* ABCD Dy,Dx; EXG */
+		}
+		case 0xE:
+			return (ir & 0xC0) != 0xC0;         /* a register's shift */
+	}
+	return 0;
+}
+
+/* (m68ki_slot_tail isn't 0) */
+static inline void m68ki_slot_before(uint ir)
+{
+	int lead = m68ki_slot_tail == 1 ? m68ki_slot_lead(ir) : 0;
+	m68ki_slot_tail = lead == 2 ? 2 : 0;
+	if(lead == 1)
+		m68ki_remaining_cycles += 4;            /* (its accesses' places with it) */
+}
+
+static inline void m68ki_slot_round(uint ir)
+{
+	uint pending = m68ki_slot_tail;
+	m68ki_slot_tail = 0;
+	if((m68ki_remaining_cycles & 3) == 2)
+	{
+		if(pending == 2)
+			m68ki_remaining_cycles += 4;        /* a taken branch */
+		else if(pending == 0)
+			m68ki_slot_tail = m68ki_slot_tail_end(ir);
+	}
+	m68ki_remaining_cycles &= ~3;
+}
+#endif
 
 /* Recent pages each function code read and wrote (m68kmmu.h): 16 for each
  * of them, by the page number's low bits; tag the logical page | 1 (0 =
@@ -1815,6 +1937,9 @@ static inline uint m68ki_init_exception(void)
 	m68ki_clear_trace();
 	/* Enter supervisor mode */
 	m68ki_set_s_flag(SFLAG_SET);
+#ifdef M68K_BUS_SLOTS
+	m68ki_slot_tail = 3;
+#endif
 
 	return sr;
 }
@@ -2120,6 +2245,14 @@ static inline void m68ki_exception_trace(void)
 
 	/* Use up some clock cycles */
 	USE_CYCLES(CYC_EXCEPTION[EXCEPTION_TRACE]);
+#ifdef M68K_BUS_SLOTS
+	/* (taken after the instruction's rounding: 34 is 36 in slots, its last
+	 * prefetch waiting for one; Mindbomb's decoder reads the video counter
+	 * in its handler)
+	 */
+	m68ki_remaining_cycles &= ~3;
+	m68ki_slot_tail = 0;
+#endif
 }
 
 /* Exception for privilege violation */
@@ -2335,6 +2468,7 @@ static inline void m68ki_exception_interrupt(uint int_level)
 	uint vector;
 	uint sr;
 	uint new_pc;
+
 
 	#if M68K_EMULATE_ADDRESS_ERROR == OPT_ON
 	if(CPU_TYPE_IS_000(CPU_TYPE))

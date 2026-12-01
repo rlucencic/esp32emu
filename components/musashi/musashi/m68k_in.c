@@ -415,8 +415,8 @@ add        8  er    .     1101...000......  A+-DXWLdxI  U U U U U   4   4   2   
 add       16  er    d     1101...001000...  ..........  U U U U U   4   4   2   2   2
 add       16  er    a     1101...001001...  ..........  U U U U U   4   4   2   2   2
 add       16  er    .     1101...001......  A+-DXWLdxI  U U U U U   4   4   2   2   2
-add       32  er    d     1101...010000...  ..........  U U U U U   6   6   2   2   2
-add       32  er    a     1101...010001...  ..........  U U U U U   6   6   2   2   2
+add       32  er    d     1101...010000...  ..........  U U U U U   8   6   2   2   2
+add       32  er    a     1101...010001...  ..........  U U U U U   8   6   2   2   2
 add       32  er    .     1101...010......  A+-DXWLdxI  U U U U U   6   6   2   2   2
 add        8  re    .     1101...100......  A+-DXWL...  U U U U U   8   8   4   4   4
 add       16  re    .     1101...101......  A+-DXWL...  U U U U U   8   8   4   4   4
@@ -424,8 +424,8 @@ add       32  re    .     1101...110......  A+-DXWL...  U U U U U  12  12   4   
 adda      16  .     d     1101...011000...  ..........  U U U U U   8   8   2   2   2
 adda      16  .     a     1101...011001...  ..........  U U U U U   8   8   2   2   2
 adda      16  .     .     1101...011......  A+-DXWLdxI  U U U U U   8   8   2   2   2
-adda      32  .     d     1101...111000...  ..........  U U U U U   6   6   2   2   2
-adda      32  .     a     1101...111001...  ..........  U U U U U   6   6   2   2   2
+adda      32  .     d     1101...111000...  ..........  U U U U U   8   6   2   2   2
+adda      32  .     a     1101...111001...  ..........  U U U U U   8   6   2   2   2
 adda      32  .     .     1101...111......  A+-DXWLdxI  U U U U U   6   6   2   2   2
 addi       8  .     d     0000011000000...  ..........  U U U U U   8   8   2   2   2
 addi       8  .     .     0000011000......  A+-DXWL...  U U U U U  12  12   4   4   4
@@ -454,7 +454,7 @@ and        8  er    d     1100...000000...  ..........  U U U U U   4   4   2   
 and        8  er    .     1100...000......  A+-DXWLdxI  U U U U U   4   4   2   2   2
 and       16  er    d     1100...001000...  ..........  U U U U U   4   4   2   2   2
 and       16  er    .     1100...001......  A+-DXWLdxI  U U U U U   4   4   2   2   2
-and       32  er    d     1100...010000...  ..........  U U U U U   6   6   2   2   2
+and       32  er    d     1100...010000...  ..........  U U U U U   8   6   2   2   2
 and       32  er    .     1100...010......  A+-DXWLdxI  U U U U U   6   6   2   2   2
 and        8  re    .     1100...100......  A+-DXWL...  U U U U U   8   8   4   4   4
 and       16  re    .     1100...101......  A+-DXWL...  U U U U U   8   8   4   4   4
@@ -774,7 +774,7 @@ or         8  er    d     1000...000000...  ..........  U U U U U   4   4   2   
 or         8  er    .     1000...000......  A+-DXWLdxI  U U U U U   4   4   2   2   2
 or        16  er    d     1000...001000...  ..........  U U U U U   4   4   2   2   2
 or        16  er    .     1000...001......  A+-DXWLdxI  U U U U U   4   4   2   2   2
-or        32  er    d     1000...010000...  ..........  U U U U U   6   6   2   2   2
+or        32  er    d     1000...010000...  ..........  U U U U U   8   6   2   2   2
 or        32  er    .     1000...010......  A+-DXWLdxI  U U U U U   6   6   2   2   2
 or         8  re    .     1000...100......  A+-DXWL...  U U U U U   8   8   4   4   4
 or        16  re    .     1000...101......  A+-DXWL...  U U U U U   8   8   4   4   4
@@ -846,8 +846,8 @@ sub        8  er    .     1001...000......  A+-DXWLdxI  U U U U U   4   4   2   
 sub       16  er    d     1001...001000...  ..........  U U U U U   4   4   2   2   2
 sub       16  er    a     1001...001001...  ..........  U U U U U   4   4   2   2   2
 sub       16  er    .     1001...001......  A+-DXWLdxI  U U U U U   4   4   2   2   2
-sub       32  er    d     1001...010000...  ..........  U U U U U   6   6   2   2   2
-sub       32  er    a     1001...010001...  ..........  U U U U U   6   6   2   2   2
+sub       32  er    d     1001...010000...  ..........  U U U U U   8   6   2   2   2
+sub       32  er    a     1001...010001...  ..........  U U U U U   8   6   2   2   2
 sub       32  er    .     1001...010......  A+-DXWLdxI  U U U U U   6   6   2   2   2
 sub        8  re    .     1001...100......  A+-DXWL...  U U U U U   8   8   4   4   4
 sub       16  re    .     1001...101......  A+-DXWL...  U U U U U   8   8   4   4   4
@@ -855,8 +855,8 @@ sub       32  re    .     1001...110......  A+-DXWL...  U U U U U  12  12   4   
 suba      16  .     d     1001...011000...  ..........  U U U U U   8   8   2   2   2
 suba      16  .     a     1001...011001...  ..........  U U U U U   8   8   2   2   2
 suba      16  .     .     1001...011......  A+-DXWLdxI  U U U U U   8   8   2   2   2
-suba      32  .     d     1001...111000...  ..........  U U U U U   6   6   2   2   2
-suba      32  .     a     1001...111001...  ..........  U U U U U   6   6   2   2   2
+suba      32  .     d     1001...111000...  ..........  U U U U U   8   6   2   2   2
+suba      32  .     a     1001...111001...  ..........  U U U U U   8   6   2   2   2
 suba      32  .     .     1001...111......  A+-DXWLdxI  U U U U U   6   6   2   2   2
 subi       8  .     d     0000010000000...  ..........  U U U U U   8   8   2   2   2
 subi       8  .     .     0000010000......  A+-DXWL...  U U U U U  12  12   4   4   4
@@ -2376,6 +2376,14 @@ M68KMAKE_OP(bchg, 32, r, d)
 	uint* r_dst = &DY;
 	uint mask = 1 << (DX & 0x1f);
 
+#ifdef M68K_BUS_SLOTS
+	/* (the 68000: 2 cycles less for a bit in the low word; only where each
+	 * instruction is rounded to its slots, not a table rounded at init)
+	 */
+	if(CPU_TYPE_IS_000(CPU_TYPE) && mask < 0x10000)
+		USE_CYCLES(-2);
+#endif
+
 	FLAG_Z = *r_dst & mask;
 	*r_dst ^= mask;
 }
@@ -2396,6 +2404,14 @@ M68KMAKE_OP(bchg, 32, s, d)
 {
 	uint* r_dst = &DY;
 	uint mask = 1 << (OPER_I_8() & 0x1f);
+
+#ifdef M68K_BUS_SLOTS
+	/* (the 68000: 2 cycles less for a bit in the low word; only where each
+	 * instruction is rounded to its slots, not a table rounded at init)
+	 */
+	if(CPU_TYPE_IS_000(CPU_TYPE) && mask < 0x10000)
+		USE_CYCLES(-2);
+#endif
 
 	FLAG_Z = *r_dst & mask;
 	*r_dst ^= mask;
@@ -2418,6 +2434,14 @@ M68KMAKE_OP(bclr, 32, r, d)
 	uint* r_dst = &DY;
 	uint mask = 1 << (DX & 0x1f);
 
+#ifdef M68K_BUS_SLOTS
+	/* (the 68000: 2 cycles less for a bit in the low word; only where each
+	 * instruction is rounded to its slots, not a table rounded at init)
+	 */
+	if(CPU_TYPE_IS_000(CPU_TYPE) && mask < 0x10000)
+		USE_CYCLES(-2);
+#endif
+
 	FLAG_Z = *r_dst & mask;
 	*r_dst &= ~mask;
 }
@@ -2438,6 +2462,14 @@ M68KMAKE_OP(bclr, 32, s, d)
 {
 	uint* r_dst = &DY;
 	uint mask = 1 << (OPER_I_8() & 0x1f);
+
+#ifdef M68K_BUS_SLOTS
+	/* (the 68000: 2 cycles less for a bit in the low word; only where each
+	 * instruction is rounded to its slots, not a table rounded at init)
+	 */
+	if(CPU_TYPE_IS_000(CPU_TYPE) && mask < 0x10000)
+		USE_CYCLES(-2);
+#endif
 
 	FLAG_Z = *r_dst & mask;
 	*r_dst &= ~mask;
@@ -3226,6 +3258,14 @@ M68KMAKE_OP(bset, 32, r, d)
 	uint* r_dst = &DY;
 	uint mask = 1 << (DX & 0x1f);
 
+#ifdef M68K_BUS_SLOTS
+	/* (the 68000: 2 cycles less for a bit in the low word; only where each
+	 * instruction is rounded to its slots, not a table rounded at init)
+	 */
+	if(CPU_TYPE_IS_000(CPU_TYPE) && mask < 0x10000)
+		USE_CYCLES(-2);
+#endif
+
 	FLAG_Z = *r_dst & mask;
 	*r_dst |= mask;
 }
@@ -3246,6 +3286,14 @@ M68KMAKE_OP(bset, 32, s, d)
 {
 	uint* r_dst = &DY;
 	uint mask = 1 << (OPER_I_8() & 0x1f);
+
+#ifdef M68K_BUS_SLOTS
+	/* (the 68000: 2 cycles less for a bit in the low word; only where each
+	 * instruction is rounded to its slots, not a table rounded at init)
+	 */
+	if(CPU_TYPE_IS_000(CPU_TYPE) && mask < 0x10000)
+		USE_CYCLES(-2);
+#endif
 
 	FLAG_Z = *r_dst & mask;
 	*r_dst |= mask;
