@@ -216,6 +216,14 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
   (the Amiga's) keeps the worst case. Esp32ste's `tools/cpuprobe.py
   KIND=pairs` and `pairs2`, 66 pairs and their controls, all Hatari's;
   `test_bus_pairing` fails without it. Only the ST sets bus slots.
+- STOP that lowers the mask under a pending interrupt (2026-12-01,
+  `m68k_in.c`'s `stop`, regenerated): the new SR without the check
+  (`m68ki_set_sr_noint()`), then the slice ends, and the next one's check
+  in `m68k_execute()` takes the interrupt, STOP's 4 cycles counted. Taken
+  inside `m68ki_set_sr()` it came during STOP, and the stop's end of the
+  slice dropped the exception's time: the ST's HBL handler started at the
+  next line's cycle 0 instead of ~60 cycles after the STOP (esp32ste's
+  `tools/lenprobe.py hblwin50` and `vblprobe.py`, as Hatari has them).
 - `m68k_use_table_copies(buf)` (in `m68kcpu.c`, needs `<string.h>`): runs
   from copies of the opcode jump table and the 68000 cycle table in `buf`
   (0x50000 bytes). On the ESP32 read-only data stays in flash, so the

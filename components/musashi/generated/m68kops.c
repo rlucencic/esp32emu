@@ -31079,7 +31079,21 @@ static void m68k_op_stop(void)
 		uint new_sr = OPER_I_16();
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		CPU_STOPPED |= STOP_LEVEL_STOP;
-		m68ki_set_sr(new_sr);
+		/* (esp32emu) An interrupt pending above the new mask is taken once
+		 * STOP has completed, as a 68000 does: the slice ends there and
+		 * the next one's check (m68k_execute()) takes it, its time
+		 * counted. Taken inside m68ki_set_sr() it came during STOP and
+		 * the slice's end below dropped its time; left to the slice's end
+		 * it came that much late (the ST: a STOP woken at once by a
+		 * pending HBL, esp32ste's tools/lenprobe.py hblwin50, Hatari's
+		 * times)
+		 */
+		m68ki_set_sr_noint(new_sr);
+		if(m68ki_cpu.nmi_pending || CPU_INT_LEVEL > FLAG_INT_MASK)
+		{
+			m68k_end_timeslice();
+			return;
+		}
 		if(m68ki_remaining_cycles >= CYC_INSTRUCTION(REG_IR))
 			m68ki_remaining_cycles = CYC_INSTRUCTION(REG_IR);
 		else
