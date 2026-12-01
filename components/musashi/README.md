@@ -71,11 +71,12 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 20. `0020` the prefetch's two words queued.
 21. `0021` the queue lazy.
 22. `0022` a double fault halts at once.
+23. `0023` one `setjmp` a slice for both errors.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
-commit that changed `musashi/` (each names its commit; dated as it);
-`b3144f1` with all 22 applied by `git am` is the vendored tree byte for
-byte. A change to `musashi/` gets a patch of its own: in a clone of the
+commit that changed `musashi/` (each names its commit; dated as it), the
+ones after as they come; `b3144f1` with all of them applied by `git am`
+is the vendored tree byte for byte. A change to `musashi/` gets a patch of its own: in a clone of the
 fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
 --relative=components/musashi/musashi <commit>^ <commit> | git apply
 --index`, commit with that commit's message, then `git format-patch

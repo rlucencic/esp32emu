@@ -1,0 +1,122 @@
+From 8a658dbaa305aedf7b1e7aa8029cf0034f367053 Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Tue, 1 Dec 2026 23:17:45 +0100
+Subject: [PATCH] One setjmp a slice for both errors
+
+With address and bus errors both on, m68ki_set_address_error_trap() is a
+switch on one setjmp and a bus error comes back to it with
+M68KI_TRAP_BUS (m68ki_bus_trap_jump()); m68ki_check_bus_error_trap() is
+then empty. Otherwise (no bus errors: the Amiga; macOS's sigsetjmp) as
+before. On the Xtensa each setjmp spills the register windows: the
+MaTouch's ST, a slice a line at least, spent 5.1% of core 1 in setjmp,
+2.6% now; its TOS 2.06 high-resolution desktop 39.4 -> 40.2-41.6 frames
+a second (60 s counts, two runs each).
+
+test_double_fault: the instruction after the fault is MOVEQ #1,D1, which
+must not run (a bus error's return that missed the halt ran one; the
+NOP there hid it). The five Musashi suites pass; the Amiga's host tests;
+the ST's, and its 145 Pasti titles the same pictures; all 32 builds.
+
+(esp32emu commit bb0b73c)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68kcpu.h | 38 ++++++++++++++++++++++++++++++++++----
+ 1 file changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/m68kcpu.h b/m68kcpu.h
+index 414fb1d..9a7b039 100644
+--- a/m68kcpu.h
++++ b/m68kcpu.h
+@@ -662,9 +662,31 @@ extern sigjmp_buf m68ki_aerr_trap;
+ 	}
+ #else
+ extern jmp_buf m68ki_aerr_trap;
++/* (esp32emu) One setjmp a slice for both errors when both are on: a bus
++ * error comes back here with M68KI_TRAP_BUS (m68ki_check_bus_error_trap()
++ * is then empty). On the Xtensa each setjmp spills the register windows:
++ * the MaTouch's ST, a slice a line at least, spent 5% + 2% of core 1 on
++ * its two, 2026-12-01
++ */
++#if M68K_BUS_ERR_ENABLE
++	#define M68KI_ONE_TRAP
++	#define M68KI_TRAP_BUS 2
++#else
++	#define M68KI_TRAP_BUS (-1)
++#endif
+ 	#define m68ki_set_address_error_trap() \
+-		if(setjmp(m68ki_aerr_trap) != 0) \
++		switch(setjmp(m68ki_aerr_trap)) \
+ 		{ \
++		case 0: \
++			break; \
++		case M68KI_TRAP_BUS: \
++			if(CPU_STOPPED) \
++			{ \
++				SET_CYCLES(0); \
++				return m68ki_initial_cycles; \
++			} \
++			break; \
++		default: \
+ 			m68ki_exception_address_error(); \
+ 			if(CPU_STOPPED) \
+ 			{ \
+@@ -678,6 +700,7 @@ extern jmp_buf m68ki_aerr_trap;
+ 				/* return how many clocks we used */ \
+ 				return m68ki_initial_cycles - GET_CYCLES(); \
+ 			} \
++			break; \
+ 		}
+ 
+ 	#define m68ki_check_address_error(ADDR, WRITE_MODE, FC) \
+@@ -2338,6 +2361,12 @@ extern jmp_buf m68ki_bus_error_jmp_buf;
+  * machine's registers (the Atari ST's DMA sound and blitter: a blit of
+  * 65536 x 65535 words, Musashi's cycle count wrapping round)
+  */
++#ifdef M68KI_ONE_TRAP
++/* (the address error's trap takes it: one setjmp, above) */
++#define m68ki_bus_trap_jump() longjmp(m68ki_aerr_trap, M68KI_TRAP_BUS)
++#define m68ki_check_bus_error_trap() do {} while(0)
++#else
++#define m68ki_bus_trap_jump() longjmp(m68ki_bus_error_jmp_buf, 1)
+ #define m68ki_check_bus_error_trap() \
+ 	if(setjmp(m68ki_bus_error_jmp_buf) != 0) \
+ 	{ \
+@@ -2347,6 +2376,7 @@ extern jmp_buf m68ki_bus_error_jmp_buf;
+ 			return m68ki_initial_cycles; \
+ 		} \
+ 	}
++#endif
+ 
+ /* Exception for bus error */
+ static inline void m68ki_exception_bus_error(void)
+@@ -2370,7 +2400,7 @@ static inline void m68ki_exception_bus_error(void)
+ 		 * faulted, as on the 68000 (its other words went to whatever the
+ 		 * stack pointer had reached: I/O registers)
+ 		 */
+-		longjmp(m68ki_bus_error_jmp_buf, 1);
++		m68ki_bus_trap_jump();
+ 	}
+ 	CPU_RUN_MODE = RUN_MODE_BERR_AERR_RESET_WSF;
+ 
+@@ -2392,7 +2422,7 @@ static inline void m68ki_exception_bus_error(void)
+ 		 */
+ 		USE_CYCLES(CYC_EXCEPTION[EXCEPTION_BUS_ERROR]);
+ 
+-		longjmp(m68ki_bus_error_jmp_buf, 1);
++		m68ki_bus_trap_jump();
+ 	}
+ 
+ 	/* Use up some clock cycles and undo the instruction's cycles */
+@@ -2411,7 +2441,7 @@ static inline void m68ki_exception_bus_error(void)
+ 
+ 	CPU_RUN_MODE = RUN_MODE_BERR_AERR_RESET;
+ 
+-	longjmp(m68ki_bus_error_jmp_buf, 1);
++	m68ki_bus_trap_jump();
+ }
+ #else  /* M68K_BUS_ERR_ENABLE */
+ #define m68ki_check_bus_error_trap() do {} while(0)
+-- 
+2.43.0
+
