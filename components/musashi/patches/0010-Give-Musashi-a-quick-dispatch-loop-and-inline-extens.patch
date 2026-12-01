@@ -1,0 +1,209 @@
+From 0e3628695fbeca845cc9e5c055fe5d67b64c409f Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Thu, 26 Nov 2026 07:27:12 +0100
+Subject: [PATCH 10/22] Give Musashi a quick dispatch loop and inline extension
+ words
+
+For the Amiga's 68EC020 (esp32ami's TODO 19), each part measured on
+its own on the Tab5.
+
+m68k_execute() runs a quick loop while T1 and T0 are clear and no
+debugger looks as a slice starts: the opcode, the handler, the cycles,
+one test of m68ki_tracing. An SR write that sets a trace bit marks
+m68ki_tracing (m68ki_trace_sr(), bit 0, which the trace exception
+ignores) and the original loop takes over before the next instruction.
+M68K_DEBUGGER_WANTED() and M68K_QUICK_CALLBACK() in m68kconf.h.
+
+No odd-PC check on extension words without the prefetch: the opcode's
+fetch checks the PC and the words follow it, so it never fired; GCC
+now inlines the read into the handlers. No project uses
+CONFIG_M68K_PREFETCH any more (the Amiga fetches ahead for its 68000
+itself).
+
+Tests: run-020 and traces of T1 (MOVE to SR, RTE) and T0 in slices of
+1 to 100000 cycles, the same with the old loop. The ST, Mac, Mac LC/II,
+LC III and QL hosts' pictures the same; their firmware built (Tab5 and
+MaTouch), not run on the boards. The Amiga's collection 96/96.
+
+(esp32emu commit d2cf617)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68kcpu.c | 64 +++++++++++++++++++++++++++++++++++++++++++++----------
+ m68kcpu.h | 28 +++++++++++++++++++++---
+ 2 files changed, 78 insertions(+), 14 deletions(-)
+
+diff --git a/m68kcpu.c b/m68kcpu.c
+index 0bd6a5f..885679d 100644
+--- a/m68kcpu.c
++++ b/m68kcpu.c
+@@ -1007,6 +1007,54 @@ int M68K_FAST_FUNC(m68k_execute)(int num_cycles)
+ 
+ 		m68ki_check_bus_error_trap();
+ 
++#if M68K_BUS_ERR_ENABLE
++		/* Record previous D/A register state (in case of bus error).
++		 * The 68000 does not restore registers, so it needs no copy.
++		 */
++		#define m68ki_save_da() \
++			if(!CPU_TYPE_IS_000(CPU_TYPE)) \
++			{ \
++				for (int i = 15; i >= 0; i--){ \
++					REG_DA_SAVE[i] = REG_DA[i]; \
++				} \
++			}
++#else
++		#define m68ki_save_da()
++#endif
++
++#if M68K_EMULATE_TRACE
++		/* The quick loop (esp32emu): while T1 and T0 are clear and no
++		 * debugger looks as the slice starts, nothing to set or check
++		 * before an instruction, and only m68ki_tracing after it. An
++		 * instruction that sets a trace bit (m68ki_trace_sr()) ends the
++		 * loop before the next one; a debugger's map takes effect at the
++		 * next slice. M68K_QUICK_CALLBACK: hooks that stay (the hosts').
++		 */
++		if(!(FLAG_T1 | FLAG_T0) && !M68K_DEBUGGER_WANTED())
++		{
++			m68ki_tracing = 0;
++			do
++			{
++				M68K_QUICK_CALLBACK(REG_PC);
++				REG_PPC = REG_PC;
++				m68ki_save_da();
++				uint ir = m68ki_read_opcode_16();
++				REG_IR = ir;
++				instruction_jump_table[ir]();
++				USE_CYCLES(CYC_INSTRUCTION(ir));
++				if(m68ki_tracing)
++				{
++					/* (a T0 this instruction set traces its change of flow, as before) */
++					m68ki_exception_if_trace();
++					if(GET_CYCLES() > 0)
++						goto traced;
++					goto done;
++				}
++			} while(GET_CYCLES() > 0);
++			goto done;
++		}
++traced:
++#endif
+ 		/* Main loop.  Keep going until we run out of clock cycles */
+ 		do
+ 		{
+@@ -1022,17 +1070,8 @@ int M68K_FAST_FUNC(m68k_execute)(int num_cycles)
+ 			/* Record previous program counter */
+ 			REG_PPC = REG_PC;
+ 
+-#if M68K_BUS_ERR_ENABLE
+-			/* Record previous D/A register state (in case of bus error).
+-			 * The 68000 does not restore registers, so it needs no copy.
+-			 */
+-			if(!CPU_TYPE_IS_000(CPU_TYPE))
+-			{
+-				for (int i = 15; i >= 0; i--){
+-					REG_DA_SAVE[i] = REG_DA[i];
+-				}
+-			}
+-#endif
++			m68ki_save_da();
++
+ 			/* Read an instruction and call its handler */
+ 			REG_IR = m68ki_read_opcode_16();
+ 			instruction_jump_table[REG_IR]();
+@@ -1041,6 +1080,9 @@ int M68K_FAST_FUNC(m68k_execute)(int num_cycles)
+ 			/* Trace m68k_exception, if necessary */
+ 			m68ki_exception_if_trace(); /* auto-disable (see m68kcpu.h) */
+ 		} while(GET_CYCLES() > 0);
++#if M68K_EMULATE_TRACE
++done:
++#endif
+ 
+ 		/* set previous PC to current PC for the next entry into the loop */
+ 		REG_PPC = REG_PC;
+diff --git a/m68kcpu.h b/m68kcpu.h
+index 78f82e3..c7b13e9 100644
+--- a/m68kcpu.h
++++ b/m68kcpu.h
+@@ -565,6 +565,15 @@ typedef uint32 uint64;
+ 	#define m68ki_instr_hook(pc)
+ #endif /* M68K_INSTRUCTION_HOOK */
+ 
++/* m68k_execute()'s quick loop (esp32emu's m68kconf.h): elsewhere any
++ * instruction hook keeps the loop that calls it */
++#ifndef M68K_DEBUGGER_WANTED
++	#define M68K_DEBUGGER_WANTED() (M68K_INSTRUCTION_HOOK != OPT_OFF)
++#endif
++#ifndef M68K_QUICK_CALLBACK
++	#define M68K_QUICK_CALLBACK(pc)
++#endif
++
+ #if M68K_MONITOR_PC
+ 	#if M68K_MONITOR_PC == OPT_SPECIFY_HANDLER
+ 		#define m68ki_pc_changed(A) M68K_SET_PC_CALLBACK(ADDRESS_68K(A))
+@@ -599,15 +608,21 @@ typedef uint32 uint64;
+ 	/* Initiates trace checking before each instruction (t1) */
+ 	#define m68ki_trace_t1() m68ki_tracing = FLAG_T1
+ 	/* adds t0 to trace checking if we encounter change of flow */
+-	#define m68ki_trace_t0() m68ki_tracing |= FLAG_T0
++	#define m68ki_trace_t0() if(FLAG_T0) m68ki_tracing |= FLAG_T0
+ 	/* Clear all tracing */
+ 	#define m68ki_clear_trace() m68ki_tracing = 0
++	/* m68k_execute()'s quick loop runs while T1 and T0 are clear: an SR
++	 * write that sets either marks m68ki_tracing with this bit, which ends
++	 * the loop (esp32emu) */
++	#define M68KI_TRACE_SR 1
++	#define m68ki_trace_sr() if(FLAG_T1 | FLAG_T0) m68ki_tracing |= M68KI_TRACE_SR
+ 	/* Cause a trace exception if we are tracing */
+-	#define m68ki_exception_if_trace() if(m68ki_tracing) m68ki_exception_trace()
++	#define m68ki_exception_if_trace() if(m68ki_tracing & ~M68KI_TRACE_SR) m68ki_exception_trace()
+ #else
+ 	#define m68ki_trace_t1()
+ 	#define m68ki_trace_t0()
+ 	#define m68ki_clear_trace()
++	#define m68ki_trace_sr()
+ 	#define m68ki_exception_if_trace()
+ #endif /* M68K_EMULATE_TRACE */
+ 
+@@ -1080,7 +1095,12 @@ static inline uint pmmu_translate(uint addr, uint fc, int write)
+ static inline uint m68ki_read_imm_16(void)
+ {
+ 	m68ki_set_fc(FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
++#if M68K_EMULATE_PREFETCH
+ 	m68ki_check_address_error(REG_PC, MODE_READ, FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
++#endif
++	/* (esp32emu: without the prefetch no check here. The opcode's fetch
++	 * found the PC even, and an instruction's words follow it two bytes at
++	 * a time: the check never fired, and kept this from being inlined) */
+ 
+ #if M68K_SEPARATE_READS
+ #if M68K_EMULATE_PMMU
+@@ -1173,7 +1193,7 @@ static inline uint m68ki_read_imm_32(void)
+ 	return temp_val;
+ #else
+ 	m68ki_set_fc(FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
+-	m68ki_check_address_error(REG_PC, MODE_READ, FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
++	/* (no address check: as m68ki_read_imm_16()'s) */
+ 	REG_PC += 4;
+ 	return m68k_read_immediate_32(ADDRESS_68K(REG_PC-4));
+ #endif /* M68K_EMULATE_PREFETCH */
+@@ -1618,6 +1638,7 @@ static inline void m68ki_set_sr_noint(uint value)
+ 	/* Now set the status register */
+ 	FLAG_T1 = BIT_F(value);
+ 	FLAG_T0 = BIT_E(value);
++	m68ki_trace_sr();
+ 	FLAG_INT_MASK = value & 0x0700;
+ 	m68ki_set_ccr(value);
+ 	m68ki_set_sm_flag((value >> 11) & 6);
+@@ -1634,6 +1655,7 @@ static inline void m68ki_set_sr_noint_nosp(uint value)
+ 	/* Now set the status register */
+ 	FLAG_T1 = BIT_F(value);
+ 	FLAG_T0 = BIT_E(value);
++	m68ki_trace_sr();
+ 	FLAG_INT_MASK = value & 0x0700;
+ 	m68ki_set_ccr(value);
+ 	m68ki_set_sm_flag_nosp((value >> 11) & 6);
+-- 
+2.43.0
+

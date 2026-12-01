@@ -1,0 +1,76 @@
+From 26499bc94bf74f41d96eaf04be636ad96b54ee21 Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Thu, 26 Nov 2026 18:10:37 +0100
+Subject: [PATCH 11/22] Let a machine run Musashi's quick loop with its own
+ fetch
+
+CONFIG_M68K_HOST_LOOP: the quick loop hands runs of instructions to the
+machine's m68k_host_run(), with Musashi's state through m68k_loop's
+pointers (PC, PPC, IR, the jump and cycle tables, the cycles left, the
+trace mark). A machine that returns 0 keeps Musashi's own loop. The Amiga's
+68EC020 uses it (esp32ami); the other projects leave it off.
+
+The test's run-hostloop runs every check through a plain machine loop,
+68000 and 68020. Extension words read through a window of the machine's
+were tried with it and measured no faster on the Tab5: not kept.
+
+(esp32emu commit a34eb57)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68kcpu.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/m68kcpu.c b/m68kcpu.c
+index 885679d..2c6ff15 100644
+--- a/m68kcpu.c
++++ b/m68kcpu.c
+@@ -76,6 +76,14 @@ int  m68ki_remaining_cycles = 0;                     /* Number of clocks remaini
+ uint m68ki_tracing = 0;
+ uint m68ki_address_space;
+ 
++#ifdef M68K_HOST_LOOP
++/* (for the machine's own loop: m68kconf.h) */
++const m68k_loop_t m68k_loop = {
++	&REG_PC, &REG_PPC, &REG_IR, &instruction_jump_table, &m68ki_cpu.cyc_instruction,
++	&m68ki_remaining_cycles, &m68ki_tracing
++};
++#endif
++
+ #ifdef M68K_LOG_ENABLE
+ const char *const m68ki_cpu_names[] =
+ {
+@@ -1033,6 +1041,30 @@ int M68K_FAST_FUNC(m68k_execute)(int num_cycles)
+ 		if(!(FLAG_T1 | FLAG_T0) && !M68K_DEBUGGER_WANTED())
+ 		{
+ 			m68ki_tracing = 0;
++#ifdef M68K_HOST_LOOP
++			/* The machine's loop (m68kconf.h); here the PCs it leaves */
++			if(m68k_host_run())
++			{
++				while(!m68ki_tracing && GET_CYCLES() > 0)
++				{
++					M68K_QUICK_CALLBACK(REG_PC);
++					REG_PPC = REG_PC;
++					uint ir = m68ki_read_opcode_16();
++					REG_IR = ir;
++					instruction_jump_table[ir]();
++					USE_CYCLES(CYC_INSTRUCTION(ir));
++					if(!m68ki_tracing && GET_CYCLES() > 0)
++						m68k_host_run();
++				}
++				if(m68ki_tracing)
++				{
++					m68ki_exception_if_trace();
++					if(GET_CYCLES() > 0)
++						goto traced;
++				}
++				goto done;
++			}
++#endif
+ 			do
+ 			{
+ 				M68K_QUICK_CALLBACK(REG_PC);
+-- 
+2.43.0
+

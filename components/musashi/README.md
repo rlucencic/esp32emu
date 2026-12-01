@@ -46,8 +46,42 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 3. `0003` a double bus/address fault halts the CPU without the MAME `$FFFF01`
    read. On the ST that address raises another bus error, so the halt
    recursed until the stack overflowed.
+4. `0004` `m68k_use_table_copies()`, `M68K_VECTOR_CALLBACK()`,
+   `M68K_HALT_CALLBACK()` (in the vendored sources from the start).
+5. `0005` the disassembler's table allocated on first use.
+6. `0006` the 68020 build option; the fork's assert in
+   `m68k_set_cpu_type()` gone.
+7. `0007` the FPU beside a 68000-68020 (`m68k_set_fpu()`), the 68881's
+   functions.
+8. `0008` the 68030's MMU.
+9. `0009` the opcode fetch through the prefetch.
+10. `0010` the quick loop; no odd-PC check on extension words.
+11. `0011` the machine's own loop (`M68K_HOST_LOOP`).
+12. `0012` the state within gp's reach, the index's full format out of
+    line, the address-error check's order.
+13. `0013` extension-word reads always inline (`M68KI_IMM_INLINE`).
+14. `0014` bus slots, the divides' timing, an interrupt's autovector time.
+15. `0015` the interrupt's throwaway frame test, the CPU type first.
+16. `0016` an immediate source's 2 cycles in the long sizes only.
+17. `0017` `M68K_FAULT_ADDRESS`, MOVE's flags before its write,
+    ADDQ.W #n,An 8 cycles, trace after a trap.
+18. `0018` pairing in bus slots, ADD.L and friends from a register 8, the
+    bit number's 2 cycles, the trace exception in slots.
+19. `0019` STOP lowering the mask under a pending interrupt.
+20. `0020` the prefetch's two words queued.
+21. `0021` the queue lazy.
+22. `0022` a double fault halts at once.
 
-### Changed in place, not yet in `patches/`
+`0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
+commit that changed `musashi/` (each names its commit; dated as it);
+`b3144f1` with all 22 applied by `git am` is the vendored tree byte for
+byte. A change to `musashi/` gets a patch of its own: in a clone of the
+fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
+--relative=components/musashi/musashi <commit>^ <commit> | git apply
+--index`, commit with that commit's message, then `git format-patch
+--start-number <n> HEAD~1`.
+
+### What the patches change, by topic
 
 - `m68kmake.c`'s immediate-source case (ASG's "immediate modes take 2
   extra cycles"), 2026-11-30: only for the long sizes now. The 68000's
@@ -294,6 +328,7 @@ before each instruction it tests a pointer, `m68k_dbg_map`, and calls
 |---|---|
 | `m68kconf.h` | Emulator configuration (replaces upstream's) |
 | `musashi/` | Vendored core sources, `m68k_in.c` and the `m68kmake.c` generator |
+| `patches/` | What `musashi/` changes in the fork's `b3144f1`, one patch a change |
 | `generated/` | `m68kops.c/h` produced by `m68kmake`, committed |
 | `tools/regen_ops.sh` | Rebuild `generated/` after changing `m68k_in.c` or `m68kmake.c` |
 | `test/` | Host tests, run with `make -C components/musashi/test` |

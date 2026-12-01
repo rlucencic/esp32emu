@@ -1,0 +1,107 @@
+From 6e30af6d81bc6bf607d956b87e348a181c2e645d Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Thu, 15 Oct 2026 21:39:19 +0200
+Subject: [PATCH 04/22] Table copies; the vector and halt callbacks
+
+- m68k_use_table_copies(buf): runs from copies of the opcode jump table
+  and the current CPU type's cycle counts in buf (0x50000 bytes). On the
+  ESP32 read-only data stays in flash, and reading the tables from there
+  cost about 25% of the emulation speed; the machines copy them to PSRAM
+  at start. Call after m68k_set_cpu_type().
+- M68K_VECTOR_CALLBACK(v) in m68ki_jump_vector(): every exception, after
+  its frame is pushed (the Atari ST finds GEMDOS's memory block by it).
+- M68K_HALT_CALLBACK() in both double-fault halts: the machine stops
+  running the CPU and logs the fault once.
+
+These were in the vendored sources since esp32emu's first commit
+(ccd03cd, 2026-10-15) without a patch of their own.
+---
+ m68k.h    |  3 +++
+ m68kcpu.c | 15 +++++++++++++++
+ m68kcpu.h |  9 +++++++++
+ 3 files changed, 27 insertions(+)
+
+diff --git a/m68k.h b/m68k.h
+index 52dee11..f423d54 100644
+--- a/m68k.h
++++ b/m68k.h
+@@ -352,6 +352,9 @@ unsigned int m68k_get_virq(unsigned int level);
+ /* Halt the CPU as if you pulsed the HALT pin. */
+ void m68k_pulse_halt(void);
+ 
++/* Run from copies of the opcode tables in buf (0x50000 bytes) */
++void m68k_use_table_copies(void *buf);
++
+ 
+ /* Trigger a bus error exception */
+ void m68k_pulse_bus_error(void);
+diff --git a/m68kcpu.c b/m68kcpu.c
+index 42828a9..58c95ae 100644
+--- a/m68kcpu.c
++++ b/m68kcpu.c
+@@ -38,6 +38,7 @@
+ /* ================================ INCLUDES ============================== */
+ /* ======================================================================== */
+ 
++#include <string.h>
+ #include <assert.h>
+ 
+ extern void m68040_fpu_op0(void);
+@@ -1113,6 +1114,20 @@ unsigned int m68k_get_virq(unsigned int level)
+ 	return (m68ki_cpu.virq_state & (1 << level)) ? 1 : 0;
+ }
+ 
++/* Run from copies of the opcode tables in `buf` (0x50000 bytes: handler
++ * pointers, then the current CPU type's cycle counts), e.g. in memory
++ * faster than where the built-in ones are. Call after m68k_set_cpu_type().
++ */
++void m68k_use_table_copies(void *buf)
++{
++	void (**jump)(void) = buf;
++	unsigned char *cycles = (unsigned char *)buf + 0x10000 * sizeof(*jump);
++	memcpy(jump, m68ki_static_instruction_jump_table, 0x10000 * sizeof(*jump));
++	memcpy(cycles, m68ki_cpu.cyc_instruction, 0x10000);
++	instruction_jump_table = jump;
++	m68ki_cpu.cyc_instruction = cycles;
++}
++
+ void m68k_init(void)
+ {
+ 	static uint emulation_initialized = 0;
+diff --git a/m68kcpu.h b/m68kcpu.h
+index 828bedf..be0b846 100644
+--- a/m68kcpu.h
++++ b/m68kcpu.h
+@@ -1497,6 +1497,9 @@ static inline void m68ki_jump(uint new_pc)
+ 
+ static inline void m68ki_jump_vector(uint vector)
+ {
++#ifdef M68K_VECTOR_CALLBACK
++	M68K_VECTOR_CALLBACK(vector);
++#endif
+ 	REG_PC = (vector<<2) + REG_VBR;
+ 	REG_PC = m68ki_read_data_32(REG_PC);
+ 	m68ki_pc_changed(REG_PC);
+@@ -1955,6 +1958,9 @@ static inline void m68ki_exception_bus_error(void)
+ 		 * signal; on a host where that faults it recursed forever.)
+ 		 */
+ 		CPU_STOPPED = STOP_LEVEL_HALT;
++#ifdef M68K_HALT_CALLBACK
++		M68K_HALT_CALLBACK();
++#endif
+ 		return;
+ 	}
+ 	CPU_RUN_MODE = RUN_MODE_BERR_AERR_RESET_WSF;
+@@ -2098,6 +2104,9 @@ static inline void m68ki_exception_address_error(void)
+ 		 * signal; on a host where that faults it recursed forever.)
+ 		 */
+ 		CPU_STOPPED = STOP_LEVEL_HALT;
++#ifdef M68K_HALT_CALLBACK
++		M68K_HALT_CALLBACK();
++#endif
+ 		return;
+ 	}
+ 	CPU_RUN_MODE = RUN_MODE_BERR_AERR_RESET_WSF;
+-- 
+2.43.0
+

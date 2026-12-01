@@ -1,0 +1,51 @@
+From 3820934f68752f672513c6b7b07ae8cb14acf1d3 Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Thu, 26 Nov 2026 22:31:39 +0100
+Subject: [PATCH 13/22] Extension-word reads always inline without the prefetch
+
+Without the prefetch, m68ki_read_imm_16/32() are always inline
+(M68KI_IMM_INLINE): GCC had left them out of line in 268 handlers, the
+DBcc ones among them, a call more per extension word. No change on the
+Tab5 beyond the runs' spread; ~24 KB more code on the Amiga.
+
+(esp32emu commit b140de3)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68kcpu.h | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/m68kcpu.h b/m68kcpu.h
+index 266f5a4..cc964fa 100644
+--- a/m68kcpu.h
++++ b/m68kcpu.h
+@@ -1098,7 +1098,16 @@ static inline uint pmmu_translate(uint addr, uint fc, int write)
+ /* Handles all immediate reads, does address error check, function code setting,
+  * and prefetching if they are enabled in m68kconf.h
+  */
+-static inline uint m68ki_read_imm_16(void)
++/* (esp32emu: without the prefetch the reads are a few instructions, and
++ * GCC left them out of line in some 270 handlers (the DBcc ones among
++ * them): a call more for each extension word there. Always inline then.) */
++#if M68K_EMULATE_PREFETCH
++#define M68KI_IMM_INLINE static inline
++#else
++#define M68KI_IMM_INLINE static inline __attribute__((always_inline))
++#endif
++
++M68KI_IMM_INLINE uint m68ki_read_imm_16(void)
+ {
+ 	m68ki_set_fc(FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
+ #if M68K_EMULATE_PREFETCH
+@@ -1166,7 +1175,7 @@ static inline uint m68ki_read_imm_8(void)
+ 	return MASK_OUT_ABOVE_8(m68ki_read_imm_16());
+ }
+ 
+-static inline uint m68ki_read_imm_32(void)
++M68KI_IMM_INLINE uint m68ki_read_imm_32(void)
+ {
+ #if M68K_SEPARATE_READS
+ #if M68K_EMULATE_PMMU
+-- 
+2.43.0
+

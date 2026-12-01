@@ -1,0 +1,45 @@
+From 742707d6e584b2fa049fcb409c03c8beab211b48 Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Sun, 18 Oct 2026 16:25:32 +0200
+Subject: [PATCH 06/22] A 68020 build option for the Macintosh LC (esp32mac2)
+
+CONFIG_M68K_68020 (the component's new Kconfig; -DM68K_68020 in host
+builds) fixes the CPU type at the 68020. Musashi's CPU_TYPE_IS_010_LESS()
+and friends are only right with the 010 and EC020 switches on too: with
+just the 020, the 68000's address errors stayed in and the LC ROM's
+misaligned-access test failed. With the type fixed they fold to
+constants. The fork's assert(cpu_type == M68K_FIXED_CPU_TYPE) compared
+the public type with the internal bit mask (true by chance for the
+68000): removed. The debugger disassembles for the CPU built.
+
+The 68000 builds are unchanged (esp32ste, esp32mac built for both
+boards; Musashi's host tests pass).
+
+(esp32emu commit c688f01)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68kcpu.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/m68kcpu.c b/m68kcpu.c
+index 58c95ae..89442fd 100644
+--- a/m68kcpu.c
++++ b/m68kcpu.c
+@@ -813,9 +813,10 @@ void m68k_set_instr_hook_callback(void  (*callback)(unsigned int pc))
+ /* Set the CPU type. */
+ void m68k_set_cpu_type(unsigned int cpu_type)
+ {
+-#ifdef M68K_FIXED_CPU_TYPE
+-	assert(cpu_type == M68K_FIXED_CPU_TYPE);
+-#endif
++	/* (The fork asserted cpu_type == M68K_FIXED_CPU_TYPE here, comparing
++	 * the public type with the internal bit mask: true by chance for the
++	 * 68000 only. The caller asks for the type it was built for.)
++	 */
+ 	switch(cpu_type)
+ 	{
+ 		case M68K_CPU_TYPE_68000:
+-- 
+2.43.0
+

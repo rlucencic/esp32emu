@@ -1,0 +1,33 @@
+From ca680b7bc81f491c4dcd6432b54c51602a39713e Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Mon, 30 Nov 2026 17:15:07 +0100
+Subject: [PATCH 15/22] The interrupt's throwaway frame test: the CPU type
+ first
+
+With a fixed CPU type, the interrupt's throwaway frame test put a
+constant on the right of && (a clang warning); the CPU type first, as
+m68k_in.c has it. No change in what runs.
+
+(esp32emu commit 75c0ae8)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68kcpu.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/m68kcpu.h b/m68kcpu.h
+index ff75d2d..82230f3 100644
+--- a/m68kcpu.h
++++ b/m68kcpu.h
+@@ -2342,7 +2342,7 @@ static inline void m68ki_exception_interrupt(uint int_level)
+ 
+ 	/* Generate a stack frame */
+ 	m68ki_stack_frame_0000(REG_PC, sr, vector);
+-	if(FLAG_M && CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
++	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE) && FLAG_M)	/* (the constant first with a fixed CPU type: clang) */
+ 	{
+ 		/* Create throwaway frame */
+ 		m68ki_set_sm_flag(FLAG_S);	/* clear M */
+-- 
+2.43.0
+

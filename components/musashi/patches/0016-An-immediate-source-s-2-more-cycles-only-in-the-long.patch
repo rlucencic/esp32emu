@@ -1,0 +1,52 @@
+From 808d5c9c330c0b6e39d1b9aaa27ad4a8748e4e64 Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Mon, 30 Nov 2026 18:21:17 +0100
+Subject: [PATCH 16/22] An immediate source's 2 more cycles only in the long
+ sizes
+
+m68kmake.c gave ADD, SUB, AND and OR to a data register and ADDA/SUBA
+with an immediate source 2 more cycles in every size (ASG's case). The
+68000's manual has them only for .L ("8 if the effective address is
+register direct or immediate"): ADD.W #1,D1 takes 8, not 10, and
+ADDA/SUBA.W #imm 12, not 14, as Hatari's cycle-exact 68000 has them.
+generated/ regenerated: the 68000 column of those entries only.
+
+Found by the ST: a loader's sync on the video counter through
+sub.w #$40,d3 ran 4 cycles late (12 in bus slots instead of 8), and
+esp32ste's tools/cpuprobe.py, which now times the immediate forms,
+showed every byte and word one 4 cycles over Hatari. Checked: the
+Musashi tests; the ST's probe within 1% of Hatari on every line, host
+and Tab5; the Amiga's tests, its 96-game collection (92 the same, 4 with
+small timing shifts: a scroll, a fade step, a countdown digit) and its
+replays; the QL's PRINT 2+2 and the Mac Plus's boot on their hosts; the
+nine builds of the six projects that use Musashi.
+
+(esp32emu commit 0eb007a)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68kmake.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/m68kmake.c b/m68kmake.c
+index f5b34c8..676ba01 100644
+--- a/m68kmake.c
++++ b/m68kmake.c
+@@ -632,8 +632,12 @@ int get_oper_cycles(opcode_struct* op, int ea_mode, int cpu_type)
+ 				return op->cycles[cpu_type] + g_clr_cycle_table[ea_mode][size];
+ 		}
+ 
+-		/* ASG: added these cases -- immediate modes take 2 extra cycles here */
+-		if(cpu_type == CPU_TYPE_000 && ea_mode == EA_MODE_I &&
++		/* ASG: added these cases -- immediate modes take 2 extra cycles here.
++		 * esp32emu: only the long ones (the 68000's manual: "8 if the
++		 * effective address is register direct or immediate", for .L);
++		 * ADD.W #1,D1 takes 8, ADDA.W #2,A1 12, as Hatari's cycle-exact
++		 * 68000 has them (esp32ste's tools/cpuprobe.py) */
++		if(cpu_type == CPU_TYPE_000 && ea_mode == EA_MODE_I && op->size == 32 &&
+ 		   ((strcmp(op->name, "add") == 0 && strcmp(op->spec_proc, "er") == 0) ||
+ 			strcmp(op->name, "adda")   == 0                                    ||
+ 			(strcmp(op->name, "and") == 0 && strcmp(op->spec_proc, "er") == 0) ||
+-- 
+2.43.0
+

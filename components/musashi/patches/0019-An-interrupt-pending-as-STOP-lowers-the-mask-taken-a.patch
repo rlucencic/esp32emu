@@ -1,0 +1,51 @@
+From 0ed6ad3b47103730b7d6edc0b32c7e2d31e4783e Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Tue, 1 Dec 2026 11:12:16 +0100
+Subject: [PATCH 19/22] An interrupt pending as STOP lowers the mask, taken
+ after STOP with its time counted
+
+Taken inside m68ki_set_sr() it came during STOP, and STOP's end of the
+slice dropped the exception's time: the ST's HBL handler started at the
+next line's cycle 0. Now the slice ends after STOP and m68k_execute()'s
+check takes it (esp32ste's lenprobe.py hblwin50 and vblprobe.py, as
+Hatari has them). Musashi's suites pass; the Amiga's collection moves a
+little in 14 of 96 (Cricket Captain now past its loader), its replays
+pass; the Mac and QL hosts' pictures the same; nine firmware builds.
+
+(esp32emu commit 18116b2)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68k_in.c | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/m68k_in.c b/m68k_in.c
+index ca581c3..b30008c 100644
+--- a/m68k_in.c
++++ b/m68k_in.c
+@@ -9650,7 +9650,21 @@ M68KMAKE_OP(stop, 0, ., .)
+ 		uint new_sr = OPER_I_16();
+ 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
+ 		CPU_STOPPED |= STOP_LEVEL_STOP;
+-		m68ki_set_sr(new_sr);
++		/* (esp32emu) An interrupt pending above the new mask is taken once
++		 * STOP has completed, as a 68000 does: the slice ends there and
++		 * the next one's check (m68k_execute()) takes it, its time
++		 * counted. Taken inside m68ki_set_sr() it came during STOP and
++		 * the slice's end below dropped its time; left to the slice's end
++		 * it came that much late (the ST: a STOP woken at once by a
++		 * pending HBL, esp32ste's tools/lenprobe.py hblwin50, Hatari's
++		 * times)
++		 */
++		m68ki_set_sr_noint(new_sr);
++		if(m68ki_cpu.nmi_pending || CPU_INT_LEVEL > FLAG_INT_MASK)
++		{
++			m68k_end_timeslice();
++			return;
++		}
+ 		if(m68ki_remaining_cycles >= CYC_INSTRUCTION(REG_IR))
+ 			m68ki_remaining_cycles = CYC_INSTRUCTION(REG_IR);
+ 		else
+-- 
+2.43.0
+

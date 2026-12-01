@@ -1,0 +1,194 @@
+From 507db17833d6ce199ec3f08410252c608d9aaccf Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Thu, 26 Nov 2026 21:10:32 +0100
+Subject: [PATCH 12/22] Reach Musashi's state from gp and trim the handlers'
+ helpers
+
+On RISC-V (the P4) m68ki_cpu, the cycle counts and the trace mark go into
+.sdata.m68k (M68K_STATE_ATTR, m68kconf.h): the linker reaches them from
+the global pointer, so every handler and helper builds m68ki_cpu's address
+in one instruction instead of two. m68ki_cpu is 560 bytes for that: the
+68030 MMU's page cache is apart (m68ki_mmu_last). Not plain .sdata: at
+the window's edge the linker keeps a margin and relaxes nothing.
+
+m68ki_get_ea_ix()'s full extension format is out of line, so the brief
+format saves three registers instead of five. The address-error check
+tests the address's bit before the CPU type: with M68K_RUNTIME an even
+access costs one test; a fixed type folds away as before.
+
+Musashi's tests pass (run, run-prefetch, run-020, run-hostloop); the
+other projects build for the Tab5 and the MaTouch, and esp32mac3's LC II
+and LC III ROMs start the same on its host build.
+
+(esp32emu commit 33e451a)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68kcpu.c | 16 +++++++++++-----
+ m68kcpu.h | 41 ++++++++++++++++++++++++++++++-----------
+ m68kmmu.h |  8 ++++----
+ 3 files changed, 45 insertions(+), 20 deletions(-)
+
+diff --git a/m68kcpu.c b/m68kcpu.c
+index 2c6ff15..bab52d0 100644
+--- a/m68kcpu.c
++++ b/m68kcpu.c
+@@ -71,10 +71,15 @@ extern const unsigned char m68ki_static_cycles[][0x10000];
+ /* ================================= DATA ================================= */
+ /* ======================================================================== */
+ 
+-int  m68ki_initial_cycles;
+-int  m68ki_remaining_cycles = 0;                     /* Number of clocks remaining */
+-uint m68ki_tracing = 0;
+-uint m68ki_address_space;
++/* (M68K_STATE_ATTR, m68kconf.h: where the handlers reach them cheaply) */
++#ifndef M68K_STATE_ATTR
++#define M68K_STATE_ATTR
++#endif
++
++int  m68ki_initial_cycles M68K_STATE_ATTR;
++int  m68ki_remaining_cycles M68K_STATE_ATTR = 0;     /* Number of clocks remaining */
++uint m68ki_tracing M68K_STATE_ATTR = 0;
++uint m68ki_address_space M68K_STATE_ATTR;
+ 
+ #ifdef M68K_HOST_LOOP
+ /* (for the machine's own loop: m68kconf.h) */
+@@ -102,7 +107,8 @@ const char *const m68ki_cpu_names[] =
+ #endif /* M68K_LOG_ENABLE */
+ 
+ /* The CPU core */
+-m68ki_cpu_core m68ki_cpu = {0};
++m68ki_cpu_core m68ki_cpu M68K_STATE_ATTR = {0};
++m68ki_mmu_last_t m68ki_mmu_last[16 * 16];
+ 
+ #if M68K_EMULATE_ADDRESS_ERROR
+ #ifdef _BSD_SETJMP_H
+diff --git a/m68kcpu.h b/m68kcpu.h
+index c7b13e9..266f5a4 100644
+--- a/m68kcpu.h
++++ b/m68kcpu.h
+@@ -685,8 +685,11 @@ extern jmp_buf m68ki_aerr_trap;
+ 		}
+ #endif
+ 
++	/* (esp32emu: the address's bit first. With the type chosen at run time,
++	 * M68K_RUNTIME, an even access then costs one test, not the type's load
++	 * and test before it; a fixed type folds away as before) */
+ 	#define m68ki_check_address_error_010_less(ADDR, WRITE_MODE, FC) \
+-		if (CPU_TYPE_IS_010_LESS(CPU_TYPE)) \
++		if (((ADDR) & 1) && CPU_TYPE_IS_010_LESS(CPU_TYPE)) \
+ 		{ \
+ 			m68ki_check_address_error(ADDR, WRITE_MODE, FC) \
+ 		}
+@@ -1021,12 +1024,7 @@ typedef struct
+ 	uint mmu_srp_aptr, mmu_srp_limit;
+ 	uint mmu_tc;
+ 	uint16 mmu_sr;
+-	/* Recent pages each function code read and wrote (m68kmmu.h): 16 for
+-	 * each of them, by the page number's low bits; tag the logical page | 1
+-	 * (0 = empty), phys its physical page
+-	 */
+-	uint mmu_page_mask, mmu_page_shift;
+-	struct { uint tag, phys; } mmu_last[16 * 16];
++	uint mmu_page_mask, mmu_page_shift;  /* (for m68ki_mmu_last, below) */
+ 
+ 	const uint8* cyc_instruction;
+ 	const uint8* cyc_exception;
+@@ -1048,6 +1046,14 @@ typedef struct
+ 
+ extern m68ki_cpu_core m68ki_cpu;
+ extern sint           m68ki_remaining_cycles;
++
++/* Recent pages each function code read and wrote (m68kmmu.h): 16 for each
++ * of them, by the page number's low bits; tag the logical page | 1 (0 =
++ * empty), phys its physical page. Apart from m68ki_cpu, which stays small
++ * (M68K_STATE_ATTR).
++ */
++typedef struct { uint tag, phys; } m68ki_mmu_last_t;
++extern m68ki_mmu_last_t m68ki_mmu_last[16 * 16];
+ extern uint           m68ki_tracing;
+ extern const uint8    m68ki_shift_8_table[];
+ extern const uint16   m68ki_shift_16_table[];
+@@ -1084,8 +1090,8 @@ static inline uint pmmu_translate(uint addr, uint fc, int write)
+ {
+ 	uint i = ((((fc & 7) << 1) | write) << 4) | ((addr >> m68ki_cpu.mmu_page_shift) & 15);
+ 	uint page = addr & m68ki_cpu.mmu_page_mask;
+-	if ((page | 1) == m68ki_cpu.mmu_last[i].tag)
+-		return m68ki_cpu.mmu_last[i].phys | (addr & ~m68ki_cpu.mmu_page_mask);
++	if ((page | 1) == m68ki_mmu_last[i].tag)
++		return m68ki_mmu_last[i].phys | (addr & ~m68ki_cpu.mmu_page_mask);
+ 	return pmmu_translate_addr(addr, fc, write);
+ }
+ 
+@@ -1362,13 +1368,17 @@ static inline uint m68ki_get_ea_pcix(void)
+  * 1  011  mem indir with long outer
+  * 1  100-111  reserved
+  */
++/* The 68020's full extension format (below): out of line, so that the
++ * brief format, the common one, saves three registers around its call to
++ * read the extension word instead of the full format's five (esp32emu)
++ */
++static uint m68ki_get_ea_ix_full(uint An, uint extension) __attribute__((noinline));
++
+ static inline uint m68ki_get_ea_ix(uint An)
+ {
+ 	/* An = base register */
+ 	uint extension = m68ki_read_imm_16();
+ 	uint Xn = 0;                        /* Index register */
+-	uint bd = 0;                        /* Base Displacement */
+-	uint od = 0;                        /* Outer Displacement */
+ 
+ 	if(CPU_TYPE_IS_010_LESS(CPU_TYPE))
+ 	{
+@@ -1396,6 +1406,15 @@ static inline uint m68ki_get_ea_ix(uint An)
+ 		return An + Xn + MAKE_INT_8(extension);
+ 	}
+ 
++	return m68ki_get_ea_ix_full(An, extension);
++}
++
++static uint m68ki_get_ea_ix_full(uint An, uint extension)
++{
++	uint Xn = 0;                        /* Index register */
++	uint bd = 0;                        /* Base Displacement */
++	uint od = 0;                        /* Outer Displacement */
++
+ 	/* Full extension format */
+ 
+ 	USE_CYCLES(m68ki_ea_idx_cycle_table[extension&0x3f]);
+diff --git a/m68kmmu.h b/m68kmmu.h
+index 6188248..4bfb189 100644
+--- a/m68kmmu.h
++++ b/m68kmmu.h
+@@ -16,7 +16,7 @@
+       descriptors, U and M written back, WP, S and limits noted
+     - an address translation cache (direct mapped, 256 pages), flushed by
+       PMOVE to TC/SRP/CRP (unless FD), PFLUSH and resets; before it, 16
+-      recent pages for each function code and direction (m68ki_cpu.mmu_last,
++      recent pages for each function code and direction (m68ki_mmu_last,
+       looked up inline in m68kcpu.h), emptied whenever translation changes
+     - PMOVE (all three formats), PFLUSH/PFLUSHA, PLOAD, PTEST (MMUSR, An)
+ 
+@@ -69,7 +69,7 @@ static void pmmu_log(const char *what, uint value)
+ 
+ static void pmmu_forget_last(void)
+ {
+-	memset(m68ki_cpu.mmu_last, 0, sizeof(m68ki_cpu.mmu_last));
++	memset(m68ki_mmu_last, 0, sizeof(m68ki_mmu_last));
+ }
+ 
+ static void pmmu_flush(void)
+@@ -83,8 +83,8 @@ static inline void pmmu_remember(uint addr, uint fc, int write, uint phys)
+ {
+ 	uint i = ((((fc & 7) << 1) | write) << 4) | ((addr >> m68ki_cpu.mmu_page_shift) & 15);
+ 	uint mask = m68ki_cpu.mmu_page_mask;
+-	m68ki_cpu.mmu_last[i].tag = (addr & mask) | 1;
+-	m68ki_cpu.mmu_last[i].phys = phys & mask;
++	m68ki_mmu_last[i].tag = (addr & mask) | 1;
++	m68ki_mmu_last[i].phys = phys & mask;
+ }
+ 
+ /* After a PMOVE: TC, SRP and CRP flush the ATC unless FD is set (Apple's
+-- 
+2.43.0
+
