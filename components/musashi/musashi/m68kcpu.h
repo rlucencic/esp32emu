@@ -1083,6 +1083,9 @@ typedef struct
 	uint stopped;      /* Stopped state */
 	uint pref_addr;    /* Last prefetch address */
 	uint pref_data;    /* Data in the prefetch queue */
+#if M68K_EMULATE_PREFETCH
+	uint pref_data2;   /* (esp32emu) the word after it: the 68000 queues two */
+#endif
 	uint address_mask; /* Available address pins */
 	uint sr_mask;      /* Implemented status register bits */
 	uint instr_mode;   /* Stores whether we are in instruction mode or group 0/1 exception mode */
@@ -1313,6 +1316,67 @@ static inline uint pmmu_translate(uint addr, uint fc, int write)
 #define M68KI_IMM_INLINE static inline __attribute__((always_inline))
 #endif
 
+#if M68K_EMULATE_PREFETCH
+/* The 68000's prefetch (esp32emu): two words queued, as its IRD and IRC
+ * hold them when an instruction begins (the word at CPU_PREF_ADDR and the
+ * one after it). Taking one fetches the word two further on at once: so an
+ * instruction runs the words that were there before the one ahead of it
+ * wrote, even its second word (a read-modify-write prefetches before it
+ * writes: Toki's boot code rewrites the displacement of the DBcc after its
+ * ADD.L), MOVE excepted (m68ki_prefetch_written()). opcode: a jump's
+ * target through m68k_read_instr_16().
+ */
+static inline uint m68ki_prefetch_take(int opcode)
+{
+	uint result;
+	if(REG_PC == CPU_PREF_ADDR)
+	{
+		result = MASK_OUT_ABOVE_16(CPU_PREF_DATA);
+		CPU_PREF_DATA = m68ki_cpu.pref_data2;
+	}
+	else
+	{
+		if(REG_PC == CPU_PREF_ADDR + 2)     /* (a word stepped over: Bcc.W not taken) */
+			result = MASK_OUT_ABOVE_16(m68ki_cpu.pref_data2);
+		else if(opcode)
+			result = m68k_read_instr_16(ADDRESS_68K(REG_PC));
+		else
+			result = m68k_read_immediate_16(ADDRESS_68K(REG_PC));
+		CPU_PREF_DATA = m68k_read_immediate_16(ADDRESS_68K(REG_PC + 2));
+	}
+	REG_PC += 2;
+	CPU_PREF_ADDR = REG_PC;
+	m68ki_cpu.pref_data2 = m68k_read_immediate_16(ADDRESS_68K(REG_PC + 2));
+	return result;
+}
+
+/* MOVE writes before its last prefetch (but to -(An): before it), so a
+ * MOVE over the word it fetches last (the queue's second) leaves its new
+ * value there
+ */
+static inline void m68ki_prefetch_written(uint address, int bytes, uint value)
+{
+	uint second = CPU_PREF_ADDR + 2;
+	uint ir = REG_IR;
+	if((ir & 0xc000) || !(ir & 0x3000) || ((ir >> 6) & 7) == 4 ||
+	   address > second + 1 || address + bytes <= second)
+		return;
+	for(int i = 0; i < bytes; i++)
+	{
+		uint a = address + i;
+		if(a >> 1 == second >> 1)
+		{
+			uint byte = (value >> (8 * (bytes - 1 - i))) & 0xff;
+			m68ki_cpu.pref_data2 = (a & 1) ? (m68ki_cpu.pref_data2 & 0xff00) | byte
+			                               : (m68ki_cpu.pref_data2 & 0x00ff) | (byte << 8);
+		}
+	}
+}
+#define M68KI_PREFETCH_WRITTEN(A, N, V) m68ki_prefetch_written(A, N, V)
+#else
+#define M68KI_PREFETCH_WRITTEN(A, N, V)
+#endif
+
 M68KI_IMM_INLINE uint m68ki_read_imm_16(void)
 {
 	m68ki_set_fc(FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
@@ -1331,19 +1395,7 @@ M68KI_IMM_INLINE uint m68ki_read_imm_16(void)
 #endif
 
 #if M68K_EMULATE_PREFETCH
-{
-	uint result;
-	if(REG_PC != CPU_PREF_ADDR)
-	{
-		CPU_PREF_ADDR = REG_PC;
-		CPU_PREF_DATA = m68k_read_immediate_16(ADDRESS_68K(CPU_PREF_ADDR));
-	}
-	result = MASK_OUT_ABOVE_16(CPU_PREF_DATA);
-	REG_PC += 2;
-	CPU_PREF_ADDR = REG_PC;
-	CPU_PREF_DATA = m68k_read_immediate_16(ADDRESS_68K(CPU_PREF_ADDR));
-	return result;
-}
+	return m68ki_prefetch_take(0);
 #else
 	REG_PC += 2;
 	return m68k_read_immediate_16(ADDRESS_68K(REG_PC-2));
@@ -1356,19 +1408,9 @@ static inline uint m68ki_read_opcode_16(void)
 	/* FIXME: fc, check PMMU, etc. */
 	m68ki_check_address_error(REG_PC, MODE_READ, FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
 #if M68K_EMULATE_PREFETCH
-	/* the opcode from the prefetch too, and the word after it fetched now:
-	 * an instruction writing over the next one runs the old word */
-	{
-		uint result;
-		if(REG_PC != CPU_PREF_ADDR)
-			result = m68k_read_instr_16(ADDRESS_68K(REG_PC));
-		else
-			result = MASK_OUT_ABOVE_16(CPU_PREF_DATA);
-		REG_PC += 2;
-		CPU_PREF_ADDR = REG_PC;
-		CPU_PREF_DATA = m68k_read_immediate_16(ADDRESS_68K(REG_PC));
-		return result;
-	}
+	/* the opcode from the prefetch too: an instruction writing over the
+	 * next one runs the old word */
+	return m68ki_prefetch_take(1);
 #else
 	REG_PC += 2;
 	return m68k_read_instr_16(ADDRESS_68K(REG_PC-2));
@@ -1396,21 +1438,8 @@ M68KI_IMM_INLINE uint m68ki_read_imm_32(void)
 	m68ki_set_fc(FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error(REG_PC, MODE_READ, FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
 
-	if(REG_PC != CPU_PREF_ADDR)
-	{
-		CPU_PREF_ADDR = REG_PC;
-		CPU_PREF_DATA = m68k_read_immediate_16(ADDRESS_68K(CPU_PREF_ADDR));
-	}
-	temp_val = MASK_OUT_ABOVE_16(CPU_PREF_DATA);
-	REG_PC += 2;
-	CPU_PREF_ADDR = REG_PC;
-	CPU_PREF_DATA = m68k_read_immediate_16(ADDRESS_68K(CPU_PREF_ADDR));
-
-	temp_val = MASK_OUT_ABOVE_32((temp_val << 16) | MASK_OUT_ABOVE_16(CPU_PREF_DATA));
-	REG_PC += 2;
-	CPU_PREF_ADDR = REG_PC;
-	CPU_PREF_DATA = m68k_read_immediate_16(ADDRESS_68K(CPU_PREF_ADDR));
-
+	temp_val = m68ki_prefetch_take(0);
+	temp_val = MASK_OUT_ABOVE_32((temp_val << 16) | m68ki_prefetch_take(0));
 	return temp_val;
 #else
 	m68ki_set_fc(FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
@@ -1496,6 +1525,7 @@ static inline void m68ki_write_8_fc(uint address, uint fc, uint value)
 #endif
 
 	m68k_write_memory_8(ADDRESS_68K(address), value);
+	M68KI_PREFETCH_WRITTEN(ADDRESS_68K(address), 1, value);
 }
 static inline void m68ki_write_16_fc(uint address, uint fc, uint value)
 {
@@ -1510,6 +1540,7 @@ static inline void m68ki_write_16_fc(uint address, uint fc, uint value)
 #endif
 
 	m68k_write_memory_16(ADDRESS_68K(address), value);
+	M68KI_PREFETCH_WRITTEN(ADDRESS_68K(address), 2, value);
 }
 static inline void m68ki_write_32_fc(uint address, uint fc, uint value)
 {
@@ -1524,6 +1555,7 @@ static inline void m68ki_write_32_fc(uint address, uint fc, uint value)
 #endif
 
 	m68k_write_memory_32(ADDRESS_68K(address), value);
+	M68KI_PREFETCH_WRITTEN(ADDRESS_68K(address), 4, value);
 }
 
 #if M68K_SIMULATE_PD_WRITES

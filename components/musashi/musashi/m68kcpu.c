@@ -1313,8 +1313,9 @@ void m68k_pulse_reset(void)
 
 	/* Invalidate the prefetch queue */
 #if M68K_EMULATE_PREFETCH
-	/* Set to arbitrary number since our first fetch is from 0 */
-	CPU_PREF_ADDR = 0x1000;
+	/* Set to arbitrary number since our first fetch is from 0 (esp32emu:
+	 * odd, so it and the word after it match no PC) */
+	CPU_PREF_ADDR = 0x1001;
 #endif /* M68K_EMULATE_PREFETCH */
 
 	/* Read the initial stack pointer and program counter */

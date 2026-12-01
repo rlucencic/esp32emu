@@ -389,6 +389,38 @@ static void test_self_modifying_code(void)
 #else
     CHECK(reg(M68K_REG_D0) == 2, "extension without prefetch: D0 %u", reg(M68K_REG_D0));
 #endif
+
+    /* The 68000 queues two words: an instruction begins with the next
+     * one's second word fetched too. A read-modify-write fetches the word
+     * after that before it writes (Toki's boot code: ADD.L over the next
+     * DBcc's displacement); a MOVE writes first, but to -(An) after. */
+    static const struct {
+        unsigned short op;              /* writes ADDI's immediate with D1 = 5 */
+        unsigned int a0, cycles;
+        unsigned int old;               /* 1 when the old immediate runs */
+        const char *what;
+    } second[] = {
+        { 0xD350, 0x1004, 12, 1, "ADD.W D1,(A0)" },
+        { 0x3081, 0x1004, 8, 0, "MOVE.W D1,(A0)" },
+        { 0x3101, 0x1006, 8, 1, "MOVE.W D1,-(A0)" },
+    };
+    for (unsigned i = 0; i < sizeof(second) / sizeof(second[0]); i++) {
+        const unsigned short addi[] = { second[i].op, 0x0640, 0x0001, 0x4E72, 0x2700 };
+        load(addi, sizeof(addi) / sizeof(addi[0]));
+        m68k_set_reg(M68K_REG_A0, second[i].a0);
+        m68k_set_reg(M68K_REG_D0, 0);
+        m68k_set_reg(M68K_REG_D1, second[i].op == 0xD350 ? 4 : 5);
+        m68k_execute(second[i].cycles);
+        CHECK(rd16(0x1004) == 5, "%s: the immediate %04x", second[i].what, rd16(0x1004));
+        m68k_execute(8);             /* ADDI.W #?,D0 */
+#ifdef M68K_PREFETCH
+        unsigned int want = second[i].old ? 1 : 5;
+#else
+        unsigned int want = 5;
+#endif
+        CHECK(reg(M68K_REG_D0) == want, "%s then ADDI: D0 %u, expected %u", second[i].what,
+              reg(M68K_REG_D0), want);
+    }
 }
 
 /* Trace: an instruction is traced when T1 was set as it began (or, on the
