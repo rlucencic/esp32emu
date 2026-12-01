@@ -140,6 +140,17 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
   blitter's wait wrapped Musashi's cycle count round (the host hung).
   `test_double_fault` checks one faulting write, one halt, the slice's
   time and a halted next slice.
+- One `setjmp` a slice for both errors (`m68kcpu.h`, 2026-12-01): with
+  address and bus errors both on, `m68ki_set_address_error_trap()` is a
+  `switch` on one `setjmp`, a bus error coming back with `M68KI_TRAP_BUS`
+  (`m68ki_bus_trap_jump()`), and `m68ki_check_bus_error_trap()` is empty;
+  otherwise (the Amiga's no bus errors, the macOS `sigsetjmp`) as before.
+  On the Xtensa each `setjmp` spills the register windows: the MaTouch's
+  ST, a slice a line at least, spent 5.1% of core 1 in `setjmp`, 2.6%
+  now; its high-resolution desktop 39.4 -> 40.2-41.6 frames a second (60
+  s counts, two each). `test_double_fault` now has an instruction after
+  the fault that must not run (a bus error's return that missed the halt
+  ran one: the old NOP hid it).
 - `m68k_set_cpu_type()` (in `m68kcpu.c`): the fork's
   `assert(cpu_type == M68K_FIXED_CPU_TYPE)` compared the public CPU type
   with the internal bit mask (true by chance for the 68000 only); removed.

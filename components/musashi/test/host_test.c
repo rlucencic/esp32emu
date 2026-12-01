@@ -207,11 +207,13 @@ static void test_double_fault(void)
     const unsigned short code[] = {
         0x2E7C, 0x00FF, 0x8010,         /* MOVEA.L #$FF8010,A7 (writes there fault) */
         0x3039, 0x00FF, 0x8000,         /* MOVE.W $FF8000.L,D0: a bus error */
-        0x4E71 };
+        0x7201 };                       /* MOVEQ #1,D1: never runs (halted) */
     load(code, 7);
+    m68k_set_reg(M68K_REG_D1, 0);
     berr_writes = halts = 0;
     int used = m68k_execute(1000);
     CHECK(halts == 1, "double fault: %d halts, expected 1", halts);
+    CHECK(reg(M68K_REG_D1) == 0, "double fault: an instruction ran after the halt");
     CHECK(berr_writes == 1, "double fault: %d frame writes faulted, expected 1 (then halted)", berr_writes);
     CHECK(used == 1000, "double fault: the slice used %d cycles, expected all 1000", used);
     unsigned int pc = reg(M68K_REG_PC);
