@@ -72,6 +72,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 21. `0021` the queue lazy.
 22. `0022` a double fault halts at once.
 23. `0023` one `setjmp` a slice for both errors.
+24. `0024` one packed dispatch table on the S3.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
