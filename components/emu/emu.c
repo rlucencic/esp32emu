@@ -54,6 +54,7 @@ static volatile bool s_paused;
 static volatile bool s_present_on = true;
 static TaskHandle_t s_present_task;     /* woken after each frame (line keys) */
 static bool s_started;                  /* the emulation task runs */
+static volatile bool s_supervising;     /* the supervisor reads the touch (the machine runs) */
 static SemaphoreHandle_t s_pause_lock;
 
 /* Set before restarting the board for a big memory block: start the machine
@@ -985,6 +986,9 @@ static void supervisor_task(void *arg)
     bool forwarding = false;
     int last_x = 0, last_y = 0;
 
+    while (!s_supervising) {            /* (the setup screen reads the touch meanwhile) */
+        vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
+    }
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
         int x = 0, y = 0;
@@ -1179,6 +1183,25 @@ void emu_run(const emu_machine_t *machine)
         M->audio_enable(true);
     }
 #endif
+    /* Above the presenter (5): a blinking cursor keeps presenting, and at
+     * priority 4 the long-press corner never got 2 s of polls (even idle).
+     * Stack in PSRAM (like emudbg): on the CBM the largest internal block at
+     * start is often under 10 KB — without this the supervisor never ran
+     * ("no supervisor task"), so the corner died. Made before the machine
+     * starts, then idle until it runs: made after, a machine that took the
+     * PSRAM left it none (the MaTouch's ST with a Pasti disk in, 2026-12-01:
+     * no touchpad, no corner). It only polls the touch: the setup screen
+     * (LVGL's ~16 KB, flash writes) is the main task's.
+     */
+    bool supervisor = s_fb != NULL &&
+        xTaskCreatePinnedToCoreWithCaps(supervisor_task, "supervisor", 16384, NULL, SUPERVISOR_PRIO,
+                                        NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
+    if (s_fb != NULL && !supervisor) {
+        ESP_LOGE(TAG, "no supervisor task: PSRAM %u free, largest block %u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+    }
+
     /* The setup screen first; again whenever the machine can't start */
     for (bool first = true;; first = false) {
 #if CONFIG_EMU_SETUP_SCREEN
@@ -1219,21 +1242,7 @@ void emu_run(const emu_machine_t *machine)
         s_setup_done = xSemaphoreCreateBinary();
     }
 #endif
-    /* Above the presenter (5): a blinking cursor keeps presenting, and at
-     * priority 4 the long-press corner never got 2 s of polls (even idle).
-     * Stack in PSRAM (like emudbg): on the CBM the largest internal block at
-     * start is often under 10 KB — without this the supervisor never ran
-     * ("no supervisor task"), so the corner died. It only polls the touch:
-     * the setup screen (LVGL's ~16 KB, flash writes) is the main task's.
-     */
-    bool supervisor = s_fb != NULL &&
-        xTaskCreatePinnedToCoreWithCaps(supervisor_task, "supervisor", 16384, NULL, SUPERVISOR_PRIO,
-                                        NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
-    if (s_fb != NULL && !supervisor) {
-        ESP_LOGE(TAG, "no supervisor task: PSRAM %u free, largest block %u",
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
-    }
+    s_supervising = true;
 
     ESP_LOGI(TAG, "Free internal: %u bytes, PSRAM: %u bytes",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

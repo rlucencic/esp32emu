@@ -272,9 +272,10 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
   charging, C6 power), SD card ->
   `storage(sd)`, disks restored, LCD, touch, console, (Tab5: esp_hosted),
   WiFi, web, (Tab5: the C6's Bluetooth controller), BLE, (Tab5 Keyboard),
-  stats/temperature tasks, setup screen, `start()`; the setup screen comes back with `emu_set_message()` text when
-  `start()` fails (e.g. no ROM). Then the emulation task and the
-  supervisor, and `emu_run()` never returns: the main task waits to show
+  stats/temperature tasks, the supervisor (made here, idle until the
+  machine runs: see the lessons), setup screen, `start()`; the setup screen comes back with `emu_set_message()` text when
+  `start()` fails (e.g. no ROM). Then the emulation task, the supervisor
+  set going (`s_supervising`), and `emu_run()` never returns: the main task waits to show
   the setup screen whenever the supervisor sees the corner held
   (`show_setup()`, `setup_loop()`; see the lessons).
 - `start()` may be called again (setup screen choices changed, console):
@@ -767,6 +768,16 @@ boards send none of them and their page reads as before.
   68000 `disasm` overflowed 4 KB (Musashi builds its table with a copy of
   its opcode list on the stack): the board rebooted. The task never
   touches the flash, which a PSRAM stack wouldn't allow.
+- **The supervisor is made before the machine starts** (2026-12-01): made
+  after `start()`, its 16 KB PSRAM stack came from what the machine left.
+  The MaTouch's ST (4 MB) started with a Pasti disk in B: (~27 KB of
+  buffers then) had no 16 KB block left: no supervisor, so no touchpad and
+  no setup corner until the board restarted (the machine's resets don't
+  make it again). Now it's made before the setup screen and waits for
+  `s_supervising`, set where it used to be made (the setup screen reads
+  the touch meanwhile). Checked on the MaTouch: the ST started with the
+  Pasti disk in B:, the finger moves the pointer, 198 KB of PSRAM free
+  after Start; all the projects built.
 - **WiFi modem sleep adds ~100 ms to every request** that comes after a
   pause (the radio wakes at the access point's beacons; the Tab5's C6 up
   to 650 ms): a debugger's steps felt it. While a client is connected the
