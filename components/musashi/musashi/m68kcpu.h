@@ -618,12 +618,17 @@ typedef uint32 uint64;
 	#define m68ki_trace_sr() if(FLAG_T1 | FLAG_T0) m68ki_tracing |= M68KI_TRACE_SR
 	/* Cause a trace exception if we are tracing */
 	#define m68ki_exception_if_trace() if(m68ki_tracing & ~M68KI_TRACE_SR) m68ki_exception_trace()
+	/* A trap keeps its instruction's trace (m68ki_exception_trap()) */
+	#define m68ki_keep_trace(saved) uint saved = m68ki_tracing
+	#define m68ki_restore_trace(saved) m68ki_tracing = saved
 #else
 	#define m68ki_trace_t1()
 	#define m68ki_trace_t0()
 	#define m68ki_clear_trace()
 	#define m68ki_trace_sr()
 	#define m68ki_exception_if_trace()
+	#define m68ki_keep_trace(saved)
+	#define m68ki_restore_trace(saved)
 #endif /* M68K_EMULATE_TRACE */
 
 
@@ -1295,6 +1300,20 @@ M68KI_IMM_INLINE uint m68ki_read_imm_32(void)
 
 /* ------------------------- Top level read/write ------------------------- */
 
+/* M68K_FAULT_ADDRESS (esp32emu, the Atari ST): a bus error's group 0 frame
+ * holds the 68000's whole 32-bit address, the top byte its bus leaves off
+ * (ULM's protection checksums its frames). The machine's callbacks get it
+ * masked, so each data access notes it here, and m68k_bus_error() takes
+ * the top byte from it (an instruction fetch's bus error still the masked
+ * address: the PC's top byte is the program's own)
+ */
+#ifdef M68K_FAULT_ADDRESS
+extern uint m68ki_fault_address;
+#define m68ki_note_address(A) (m68ki_fault_address = (A))
+#else
+#define m68ki_note_address(A)
+#endif
+
 /* Handles all memory accesses (except for immediate reads if they are
  * configured to use separate functions in m68kconf.h).
  * All memory accesses must go through these top level functions.
@@ -1304,6 +1323,7 @@ M68KI_IMM_INLINE uint m68ki_read_imm_32(void)
 static inline uint m68ki_read_8_fc(uint address, uint fc)
 {
 	(void)fc;
+	m68ki_note_address(address);
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 
 #if M68K_EMULATE_PMMU
@@ -1316,6 +1336,7 @@ static inline uint m68ki_read_8_fc(uint address, uint fc)
 static inline uint m68ki_read_16_fc(uint address, uint fc)
 {
 	(void)fc;
+	m68ki_note_address(address);
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_READ, fc); /* auto-disable (see m68kcpu.h) */
 
@@ -1329,6 +1350,7 @@ static inline uint m68ki_read_16_fc(uint address, uint fc)
 static inline uint m68ki_read_32_fc(uint address, uint fc)
 {
 	(void)fc;
+	m68ki_note_address(address);
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_READ, fc); /* auto-disable (see m68kcpu.h) */
 
@@ -1343,6 +1365,7 @@ static inline uint m68ki_read_32_fc(uint address, uint fc)
 static inline void m68ki_write_8_fc(uint address, uint fc, uint value)
 {
 	(void)fc;
+	m68ki_note_address(address);
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 
 #if M68K_EMULATE_PMMU
@@ -1355,6 +1378,7 @@ static inline void m68ki_write_8_fc(uint address, uint fc, uint value)
 static inline void m68ki_write_16_fc(uint address, uint fc, uint value)
 {
 	(void)fc;
+	m68ki_note_address(address);
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_WRITE, fc); /* auto-disable (see m68kcpu.h) */
 
@@ -1368,6 +1392,7 @@ static inline void m68ki_write_16_fc(uint address, uint fc, uint value)
 static inline void m68ki_write_32_fc(uint address, uint fc, uint value)
 {
 	(void)fc;
+	m68ki_note_address(address);
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_WRITE, fc); /* auto-disable (see m68kcpu.h) */
 
@@ -1383,6 +1408,7 @@ static inline void m68ki_write_32_fc(uint address, uint fc, uint value)
 static inline void m68ki_write_32_pd_fc(uint address, uint fc, uint value)
 {
 	(void)fc;
+	m68ki_note_address(address);
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_WRITE, fc); /* auto-disable (see m68kcpu.h) */
 
@@ -1846,12 +1872,16 @@ static inline void m68ki_stack_frame_buserr(uint sr)
 	m68ki_push_16(sr);
 	m68ki_push_16(REG_IR);
 	m68ki_push_32(m68ki_aerr_address);	/* access address */
-	/* 0 0 0 0 0 0 0 0 0 0 0 R/W I/N FC
+	/* IR's top 11 bits, R/W I/N FC
 	 * R/W  0 = write, 1 = read
 	 * I/N  0 = instruction, 1 = not
 	 * FC   3-bit function code
+	 * The 11 bits Motorola leaves undefined are the instruction register's
+	 * on a 68000, as Hatari's (WinUAE's) core has them: the Atari ST's
+	 * European Demos checksum its bus error frames (esp32emu, 2026-11-30;
+	 * they were 0)
 	 */
-	m68ki_push_16(m68ki_aerr_write_mode | CPU_INSTR_MODE | m68ki_aerr_fc);
+	m68ki_push_16((REG_IR & 0xFFE0) | m68ki_aerr_write_mode | CPU_INSTR_MODE | m68ki_aerr_fc);
 }
 
 /* Format 8 stack frame (68010).
@@ -2028,9 +2058,16 @@ static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
 
 /* Used for Group 2 exceptions.
  * These stack a type 2 frame on the 020.
+ * An instruction that traps while tracing still has its trace exception,
+ * after the trap's processing: the trace handler runs first, the trap
+ * handler's address and SR stacked (the 68000's manual, multiple
+ * exceptions; Hatari's core has it: the Atari ST's European Demos' trace
+ * decoder divides by zero and steps into the handler. esp32emu,
+ * 2026-11-30: m68ki_init_exception() cleared the pending trace)
  */
 static inline void m68ki_exception_trap(uint vector)
 {
+	m68ki_keep_trace(tracing);
 	uint sr = m68ki_init_exception();
 
 	if(CPU_TYPE_IS_010_LESS(CPU_TYPE))
@@ -2039,17 +2076,20 @@ static inline void m68ki_exception_trap(uint vector)
 		m68ki_stack_frame_0010(sr, vector);
 
 	m68ki_jump_vector(vector);
+	m68ki_restore_trace(tracing);
 
 	/* Use up some clock cycles and undo the instruction's cycles */
 	USE_CYCLES(CYC_EXCEPTION[vector] - CYC_INSTRUCTION(REG_IR));
 }
 
-/* Trap#n stacks a 0 frame but behaves like group2 otherwise */
+/* Trap#n stacks a 0 frame but behaves like group2 otherwise (its trace too) */
 static inline void m68ki_exception_trapN(uint vector)
 {
+	m68ki_keep_trace(tracing);
 	uint sr = m68ki_init_exception();
 	m68ki_stack_frame_0000(REG_PC, sr, vector);
 	m68ki_jump_vector(vector);
+	m68ki_restore_trace(tracing);
 
 	/* Use up some clock cycles and undo the instruction's cycles */
 	USE_CYCLES(CYC_EXCEPTION[vector] - CYC_INSTRUCTION(REG_IR));

@@ -66,6 +66,15 @@ menu "68000 core (Musashi)"
             to a multiple of 4 after each one. The machine's slices start
             on that grid.
 
+    config M68K_FAULT_ADDRESS
+        bool "Bus error frames keep the access address's top byte"
+        default n
+        help
+            The 68000 stacks its whole 32-bit address in a bus error's
+            group 0 frame, the top byte its 24-bit bus leaves off (the Atari
+            ST: ULM's protection checksums its frames). Each data access
+            notes its address for that: a store per access.
+
     config M68K_DIVIDE_TIMING
         bool "DIVU and DIVS take their real time"
         default n

@@ -17271,12 +17271,12 @@ static void m68k_op_move_8_ai_d(void)
 	uint res = MASK_OUT_ABOVE_8(DY);
 	uint ea = EA_AX_AI_8();
 
-	m68ki_write_8(ea, res);
-
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_8(ea, res);
 }
 
 
@@ -17453,12 +17453,12 @@ static void m68k_op_move_8_pi7_d(void)
 	uint res = MASK_OUT_ABOVE_8(DY);
 	uint ea = EA_A7_PI_8();
 
-	m68ki_write_8(ea, res);
-
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_8(ea, res);
 }
 
 
@@ -17467,12 +17467,12 @@ static void m68k_op_move_8_pi_d(void)
 	uint res = MASK_OUT_ABOVE_8(DY);
 	uint ea = EA_AX_PI_8();
 
-	m68ki_write_8(ea, res);
-
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_8(ea, res);
 }
 
 
@@ -17817,12 +17817,12 @@ static void m68k_op_move_8_pd7_d(void)
 	uint res = MASK_OUT_ABOVE_8(DY);
 	uint ea = EA_A7_PD_8();
 
-	m68ki_write_8(ea, res);
-
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_8(ea, res);
 }
 
 
@@ -17831,12 +17831,12 @@ static void m68k_op_move_8_pd_d(void)
 	uint res = MASK_OUT_ABOVE_8(DY);
 	uint ea = EA_AX_PD_8();
 
-	m68ki_write_8(ea, res);
-
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_8(ea, res);
 }
 
 
@@ -18181,12 +18181,12 @@ static void m68k_op_move_8_di_d(void)
 	uint res = MASK_OUT_ABOVE_8(DY);
 	uint ea = EA_AX_DI_8();
 
-	m68ki_write_8(ea, res);
-
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_8(ea, res);
 }
 
 
@@ -18363,12 +18363,12 @@ static void m68k_op_move_8_ix_d(void)
 	uint res = MASK_OUT_ABOVE_8(DY);
 	uint ea = EA_AX_IX_8();
 
-	m68ki_write_8(ea, res);
-
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_8(ea, res);
 }
 
 
@@ -18545,12 +18545,12 @@ static void m68k_op_move_8_aw_d(void)
 	uint res = MASK_OUT_ABOVE_8(DY);
 	uint ea = EA_AW_8();
 
-	m68ki_write_8(ea, res);
-
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_8(ea, res);
 }
 
 
@@ -18727,12 +18727,12 @@ static void m68k_op_move_8_al_d(void)
 	uint res = MASK_OUT_ABOVE_8(DY);
 	uint ea = EA_AL_8();
 
-	m68ki_write_8(ea, res);
-
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_8(ea, res);
 }
 
 
@@ -19077,12 +19077,12 @@ static void m68k_op_move_16_ai_d(void)
 	uint res = MASK_OUT_ABOVE_16(DY);
 	uint ea = EA_AX_AI_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -19091,12 +19091,12 @@ static void m68k_op_move_16_ai_a(void)
 	uint res = MASK_OUT_ABOVE_16(AY);
 	uint ea = EA_AX_AI_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -19245,12 +19245,12 @@ static void m68k_op_move_16_pi_d(void)
 	uint res = MASK_OUT_ABOVE_16(DY);
 	uint ea = EA_AX_PI_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -19259,12 +19259,12 @@ static void m68k_op_move_16_pi_a(void)
 	uint res = MASK_OUT_ABOVE_16(AY);
 	uint ea = EA_AX_PI_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -19413,12 +19413,12 @@ static void m68k_op_move_16_pd_d(void)
 	uint res = MASK_OUT_ABOVE_16(DY);
 	uint ea = EA_AX_PD_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -19427,12 +19427,12 @@ static void m68k_op_move_16_pd_a(void)
 	uint res = MASK_OUT_ABOVE_16(AY);
 	uint ea = EA_AX_PD_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -19581,12 +19581,12 @@ static void m68k_op_move_16_di_d(void)
 	uint res = MASK_OUT_ABOVE_16(DY);
 	uint ea = EA_AX_DI_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -19595,12 +19595,12 @@ static void m68k_op_move_16_di_a(void)
 	uint res = MASK_OUT_ABOVE_16(AY);
 	uint ea = EA_AX_DI_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -19749,12 +19749,12 @@ static void m68k_op_move_16_ix_d(void)
 	uint res = MASK_OUT_ABOVE_16(DY);
 	uint ea = EA_AX_IX_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -19763,12 +19763,12 @@ static void m68k_op_move_16_ix_a(void)
 	uint res = MASK_OUT_ABOVE_16(AY);
 	uint ea = EA_AX_IX_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -19917,12 +19917,12 @@ static void m68k_op_move_16_aw_d(void)
 	uint res = MASK_OUT_ABOVE_16(DY);
 	uint ea = EA_AW_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -19931,12 +19931,12 @@ static void m68k_op_move_16_aw_a(void)
 	uint res = MASK_OUT_ABOVE_16(AY);
 	uint ea = EA_AW_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -20085,12 +20085,12 @@ static void m68k_op_move_16_al_d(void)
 	uint res = MASK_OUT_ABOVE_16(DY);
 	uint ea = EA_AL_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -20099,12 +20099,12 @@ static void m68k_op_move_16_al_a(void)
 	uint res = MASK_OUT_ABOVE_16(AY);
 	uint ea = EA_AL_16();
 
-	m68ki_write_16(ea, res);
-
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea, res);
 }
 
 
@@ -20421,12 +20421,12 @@ static void m68k_op_move_32_ai_d(void)
 	uint res = DY;
 	uint ea = EA_AX_AI_32();
 
-	m68ki_write_32(ea, res);
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_32(ea, res);
 }
 
 
@@ -20435,12 +20435,12 @@ static void m68k_op_move_32_ai_a(void)
 	uint res = AY;
 	uint ea = EA_AX_AI_32();
 
-	m68ki_write_32(ea, res);
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_32(ea, res);
 }
 
 
@@ -20589,12 +20589,12 @@ static void m68k_op_move_32_pi_d(void)
 	uint res = DY;
 	uint ea = EA_AX_PI_32();
 
-	m68ki_write_32(ea, res);
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_32(ea, res);
 }
 
 
@@ -20603,12 +20603,12 @@ static void m68k_op_move_32_pi_a(void)
 	uint res = AY;
 	uint ea = EA_AX_PI_32();
 
-	m68ki_write_32(ea, res);
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_32(ea, res);
 }
 
 
@@ -20757,13 +20757,13 @@ static void m68k_op_move_32_pd_d(void)
 	uint res = DY;
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea+2, res & 0xFFFF );
+	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
 }
 
 
@@ -20772,13 +20772,13 @@ static void m68k_op_move_32_pd_a(void)
 	uint res = AY;
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_16(ea+2, res & 0xFFFF );
+	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
 }
 
 
@@ -20937,12 +20937,12 @@ static void m68k_op_move_32_di_d(void)
 	uint res = DY;
 	uint ea = EA_AX_DI_32();
 
-	m68ki_write_32(ea, res);
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_32(ea, res);
 }
 
 
@@ -20951,12 +20951,12 @@ static void m68k_op_move_32_di_a(void)
 	uint res = AY;
 	uint ea = EA_AX_DI_32();
 
-	m68ki_write_32(ea, res);
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_32(ea, res);
 }
 
 
@@ -21105,12 +21105,12 @@ static void m68k_op_move_32_ix_d(void)
 	uint res = DY;
 	uint ea = EA_AX_IX_32();
 
-	m68ki_write_32(ea, res);
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_32(ea, res);
 }
 
 
@@ -21119,12 +21119,12 @@ static void m68k_op_move_32_ix_a(void)
 	uint res = AY;
 	uint ea = EA_AX_IX_32();
 
-	m68ki_write_32(ea, res);
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_32(ea, res);
 }
 
 
@@ -21273,12 +21273,12 @@ static void m68k_op_move_32_aw_d(void)
 	uint res = DY;
 	uint ea = EA_AW_32();
 
-	m68ki_write_32(ea, res);
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_32(ea, res);
 }
 
 
@@ -21287,12 +21287,12 @@ static void m68k_op_move_32_aw_a(void)
 	uint res = AY;
 	uint ea = EA_AW_32();
 
-	m68ki_write_32(ea, res);
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_32(ea, res);
 }
 
 
@@ -21441,12 +21441,12 @@ static void m68k_op_move_32_al_d(void)
 	uint res = DY;
 	uint ea = EA_AL_32();
 
-	m68ki_write_32(ea, res);
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_32(ea, res);
 }
 
 
@@ -21455,12 +21455,12 @@ static void m68k_op_move_32_al_a(void)
 	uint res = AY;
 	uint ea = EA_AL_32();
 
-	m68ki_write_32(ea, res);
-
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_C = CFLAG_CLEAR;
+
+	m68ki_write_32(ea, res);
 }
 
 
@@ -34966,7 +34966,7 @@ static const opcode_handler_struct m68k_opcode_handler_table[] =
 	{m68k_op_addq_8_di           , 0xf1f8, 0x5028, { 16,  16,   9,   9,   9}},
 	{m68k_op_addq_8_ix           , 0xf1f8, 0x5030, { 18,  18,  11,  11,  11}},
 	{m68k_op_addq_16_d           , 0xf1f8, 0x5040, {  4,   4,   2,   2,   2}},
-	{m68k_op_addq_16_a           , 0xf1f8, 0x5048, {  4,   4,   2,   2,   2}},
+	{m68k_op_addq_16_a           , 0xf1f8, 0x5048, {  8,   4,   2,   2,   2}},
 	{m68k_op_addq_16_ai          , 0xf1f8, 0x5050, { 12,  12,   8,   8,   8}},
 	{m68k_op_addq_16_pi          , 0xf1f8, 0x5058, { 12,  12,   8,   8,   8}},
 	{m68k_op_addq_16_pd          , 0xf1f8, 0x5060, { 14,  14,   9,   9,   9}},
@@ -103675,7 +103675,7 @@ const unsigned char m68ki_static_cycles[NUM_CPU_TYPES][0x10000] = {
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
-		  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,
+		  4,  4,  4,  4,  4,  4,  4,  4,  8,  8,  8,  8,  8,  8,  8,  8,
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
@@ -103707,7 +103707,7 @@ const unsigned char m68ki_static_cycles[NUM_CPU_TYPES][0x10000] = {
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
-		  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,
+		  4,  4,  4,  4,  4,  4,  4,  4,  8,  8,  8,  8,  8,  8,  8,  8,
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
@@ -103739,7 +103739,7 @@ const unsigned char m68ki_static_cycles[NUM_CPU_TYPES][0x10000] = {
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
-		  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,
+		  4,  4,  4,  4,  4,  4,  4,  4,  8,  8,  8,  8,  8,  8,  8,  8,
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
@@ -103771,7 +103771,7 @@ const unsigned char m68ki_static_cycles[NUM_CPU_TYPES][0x10000] = {
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
-		  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,
+		  4,  4,  4,  4,  4,  4,  4,  4,  8,  8,  8,  8,  8,  8,  8,  8,
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
@@ -103803,7 +103803,7 @@ const unsigned char m68ki_static_cycles[NUM_CPU_TYPES][0x10000] = {
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
-		  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,
+		  4,  4,  4,  4,  4,  4,  4,  4,  8,  8,  8,  8,  8,  8,  8,  8,
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
@@ -103835,7 +103835,7 @@ const unsigned char m68ki_static_cycles[NUM_CPU_TYPES][0x10000] = {
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
-		  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,
+		  4,  4,  4,  4,  4,  4,  4,  4,  8,  8,  8,  8,  8,  8,  8,  8,
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
@@ -103867,7 +103867,7 @@ const unsigned char m68ki_static_cycles[NUM_CPU_TYPES][0x10000] = {
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
-		  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,
+		  4,  4,  4,  4,  4,  4,  4,  4,  8,  8,  8,  8,  8,  8,  8,  8,
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
@@ -103899,7 +103899,7 @@ const unsigned char m68ki_static_cycles[NUM_CPU_TYPES][0x10000] = {
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,
-		  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,
+		  4,  4,  4,  4,  4,  4,  4,  4,  8,  8,  8,  8,  8,  8,  8,  8,
 		 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
 		 14, 14, 14, 14, 14, 14, 14, 14, 16, 16, 16, 16, 16, 16, 16, 16,
 		 18, 18, 18, 18, 18, 18, 18, 18, 16, 20,  0,  0,  0,  0,  0,  0,

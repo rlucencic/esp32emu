@@ -52,6 +52,9 @@
 #if defined(CONFIG_M68K_BUS_SLOTS) && !defined(M68K_BUS_SLOTS)
 #define M68K_BUS_SLOTS
 #endif
+#if defined(CONFIG_M68K_FAULT_ADDRESS) && !defined(M68K_FAULT_ADDRESS)
+#define M68K_FAULT_ADDRESS
+#endif
 #if defined(CONFIG_M68K_DIVIDE_TIMING) && !defined(M68K_DIVIDE_TIMING)
 #define M68K_DIVIDE_TIMING
 #endif

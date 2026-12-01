@@ -60,6 +60,30 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
   `sub.w #$40,d3` the same as Hatari; the Amiga's 96-game collection 92
   the same, 4 with small timing shifts (a scroll position, a fade step);
   its replays pass; the QL and the Mac Plus boot.
+- ADDQ.W #n,An (`m68k_in.c`'s table, 2026-11-30): 8 cycles on the 68000,
+  as SUBQ.W #n,An and the 68000's manual have it; the fork had 4. Found
+  by an ST demo's music player that fits a line to the cycle (esp32ste's
+  `tools/cpuprobe.py`: Hatari's 8). Checked on the other 68000s: the
+  Amiga's 96-game collection 86 the same, 10 with small timing shifts (an
+  animation's or a scroller's phase, a stage reached at another frame;
+  pictures looked at), its 4 replays pass; the QL and the Mac Plus boot.
+- MOVE sets its flags before its write (`m68k_in.c`, its 37 handlers that
+  write, 2026-11-30): a bus error on the write stacks the new flags in
+  the frame's SR, as a 68000 does (and Hatari's cycle-exact core); the
+  fork set them after, and a write that faulted left the old ones.
+  Without a fault nothing changes. ULM's protection checksums the frame.
+- `M68K_FAULT_ADDRESS` (`CONFIG_M68K_FAULT_ADDRESS`, off unless a project
+  sets it, the ST does; 2026-11-30): a bus error's group 0 frame holds
+  the access's whole 32-bit address, the top byte its 24-bit bus leaves
+  off. The machine's callbacks get the address masked, so each data
+  access notes it (`m68ki_note_address()`, a store), and
+  `m68k_bus_error()` takes its top byte (an instruction fetch's bus error
+  still the masked one). The 68000's frame's status word has the
+  instruction register's upper 11 bits, and a trapping instruction
+  (TRAP, TRAPV, CHK, a divide by zero) keeps its trace exception, taken
+  after the trap's (`m68kcpu.h`, the same day). `test_bus_error_write`
+  checks the frame (`make -C components/musashi/test run-st` with the
+  address's top byte).
 - `m68k_set_cpu_type()` (in `m68kcpu.c`): the fork's
   `assert(cpu_type == M68K_FIXED_CPU_TYPE)` compared the public CPU type
   with the internal bit mask (true by chance for the 68000 only); removed.

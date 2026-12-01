@@ -15,9 +15,10 @@ run-prefetch:
 run-020:
 	$(MAKE) BUILD=build/020 CFLAGS="$(CFLAGS) -DM68K_68020" run
 
-# the Atari ST's timing: whole 4-cycle bus slots, the divisions' real time
+# the Atari ST's: whole 4-cycle bus slots, the divisions' real time, the
+# bus error frame's whole address
 run-st:
-	$(MAKE) BUILD=build/st CFLAGS="$(CFLAGS) -DM68K_BUS_SLOTS -DM68K_DIVIDE_TIMING" run
+	$(MAKE) BUILD=build/st CFLAGS="$(CFLAGS) -DM68K_BUS_SLOTS -DM68K_DIVIDE_TIMING -DM68K_FAULT_ADDRESS" run
 	$(MAKE) BUILD=build/div CFLAGS="$(CFLAGS) -DM68K_DIVIDE_TIMING" run
 
 # the machine's own loop (M68K_HOST_LOOP), the 68000's checks and the 68020's

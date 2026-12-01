@@ -80,6 +80,9 @@ int  m68ki_initial_cycles M68K_STATE_ATTR;
 int  m68ki_remaining_cycles M68K_STATE_ATTR = 0;     /* Number of clocks remaining */
 uint m68ki_tracing M68K_STATE_ATTR = 0;
 uint m68ki_address_space M68K_STATE_ATTR;
+#ifdef M68K_FAULT_ADDRESS
+uint m68ki_fault_address M68K_STATE_ATTR;    /* the last data access's whole address */
+#endif
 
 #ifdef M68K_HOST_LOOP
 /* (for the machine's own loop: m68kconf.h) */
@@ -1251,7 +1254,11 @@ void m68k_pulse_bus_error(void)
 void m68k_bus_error(unsigned int address, int write)
 {
 #if M68K_BUS_ERR_ENABLE
+#ifdef M68K_FAULT_ADDRESS
+	m68ki_aerr_address = (m68ki_fault_address & ~CPU_ADDRESS_MASK) | ADDRESS_68K(address);
+#else
 	m68ki_aerr_address = ADDRESS_68K(address);
+#endif
 	m68ki_aerr_write_mode = write ? MODE_WRITE : MODE_READ;
 	m68ki_aerr_fc = FLAG_S | FUNCTION_CODE_USER_DATA;
 	m68ki_exception_bus_error();

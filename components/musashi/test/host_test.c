@@ -41,13 +41,22 @@ unsigned int m68k_read_memory_32(unsigned int a)
 }
 unsigned int m68k_read_disassembler_16(unsigned int a) { return a < RAM_SIZE ? rd16(a) : 0; }
 unsigned int m68k_read_disassembler_32(unsigned int a) { return a < RAM_SIZE ? rd32(a) : 0; }
-void m68k_write_memory_8(unsigned int a, unsigned int v) { if (a < RAM_SIZE) ram[a] = v; }
+void m68k_write_memory_8(unsigned int a, unsigned int v)
+{
+    if (a >= BERR_BASE && a < BERR_BASE + 0x1000) m68k_bus_error(a, 1);
+    if (a < RAM_SIZE) ram[a] = v;
+}
 void m68k_write_memory_16(unsigned int a, unsigned int v)
 {
     if (a == IO_TIMESLICE) { m68k_end_timeslice(); return; }
+    if (a >= BERR_BASE && a < BERR_BASE + 0x1000) m68k_bus_error(a, 1);
     if (a < RAM_SIZE) wr16(a, v);
 }
-void m68k_write_memory_32(unsigned int a, unsigned int v) { if (a < RAM_SIZE) wr32(a, v); }
+void m68k_write_memory_32(unsigned int a, unsigned int v)
+{
+    if (a >= BERR_BASE && a < BERR_BASE + 0x1000) m68k_bus_error(a, 1);
+    if (a < RAM_SIZE) wr32(a, v);
+}
 
 /* The machine hooks (m68kconf.h): not used here */
 int m68k_host_illegal(int opcode)
@@ -134,6 +143,18 @@ static void test_cycles_and_timeslice(void)
     CHECK(reg(M68K_REG_PC) == 0x1000 + 100 * 2 + 8, "PC %06x", reg(M68K_REG_PC));
 }
 
+/* ADDQ.W to an address register: 8 cycles on the 68000, as SUBQ.W (the
+ * fork's table had 4) */
+static void test_addq_an_cycles(void)
+{
+    unsigned short code[200];
+    for (int i = 0; i < 200; i++) code[i] = 0x5248;      /* ADDQ.W #1,A0 */
+    load(code, 200);
+    m68k_set_reg(M68K_REG_A0, 0);
+    m68k_execute(800);
+    CHECK(reg(M68K_REG_A0) == 100, "addq.w #1,a0: %u in 800 cycles, expected 100 (8 each)", reg(M68K_REG_A0));
+}
+
 static void test_bus_error(void)
 {
     const unsigned short code[] = { 0x3039, 0x00FF, 0x8000, 0x4E71 };  /* MOVE.W $FF8000.L,D0 */
@@ -147,6 +168,31 @@ static void test_bus_error(void)
     CHECK(rd32(sp + 2) == BERR_BASE, "bus error: access address %08x", rd32(sp + 2));
     CHECK(rd16(sp + 6) == 0x3039, "bus error: IR %04x", rd16(sp + 6));
     CHECK(rd16(sp + 8) == 0x2700, "bus error: SR %04x", rd16(sp + 8));
+}
+
+/* A write's bus error: MOVE sets its flags before the write, as a 68000
+ * does (the frame's SR has them); with M68K_FAULT_ADDRESS the frame's
+ * access address keeps its top byte (ULM's protection checksums both) */
+static void test_bus_error_write(void)
+{
+    const unsigned short code[] = {
+        0x49F9, 0x20FF, 0x8000,         /* LEA $20FF8000.L,A4 */
+        0x72FF, 0x7000,                 /* MOVEQ #-1,D1; MOVEQ #0,D0 (Z) */
+        0x1941, 0x0010,                 /* MOVE.B D1,$10(A4): N */
+        0x4E71 };
+    load(code, 8);
+    m68k_execute(1000);
+
+    unsigned int sp = reg(M68K_REG_SP);
+    CHECK(reg(M68K_REG_PC) == 0x604, "write bus error: PC %06x, expected handler", reg(M68K_REG_PC));
+    CHECK((rd16(sp) & 0x17) == 0x05, "write bus error: status %04x, expected write + supervisor data", rd16(sp));
+#ifdef M68K_FAULT_ADDRESS
+    CHECK(rd32(sp + 2) == 0x20FF8010, "write bus error: access address %08x, expected the top byte", rd32(sp + 2));
+#else
+    CHECK(rd32(sp + 2) == 0x00FF8010, "write bus error: access address %08x", rd32(sp + 2));
+#endif
+    CHECK(rd16(sp + 6) == 0x1941, "write bus error: IR %04x", rd16(sp + 6));
+    CHECK(rd16(sp + 8) == 0x2708, "write bus error: SR %04x, expected MOVE's flags (N)", rd16(sp + 8));
 }
 
 static void test_address_error(void)
@@ -384,7 +430,9 @@ int main(void)
 
     test_trace(0);
     test_cycles_and_timeslice();
+    test_addq_an_cycles();
     test_bus_error();
+    test_bus_error_write();
     test_address_error();
     test_interrupts();
     test_interrupt_cycles();
