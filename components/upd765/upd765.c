@@ -97,9 +97,11 @@ static struct {
     bool nd;                    /* SPECIFY: non-DMA */
     bool int_line;
 
-    /* The command running */
+    /* The command running: the unit it names (its status bits), the drive
+     * that answers (the same but on the later PCWs: pcw_units)
+     */
     uint8_t op;
-    int drive, side;
+    int unit, drive, side;
     uint8_t c, h, r, n, eot, dtl;
     bool mt, sk;
     uint8_t st0, st1, st2;
@@ -396,10 +398,10 @@ bool upd765_disk_write_protected(int drive)
     return drive >= 0 && drive < UPD765_DRIVES && s_disk[drive] && s_disk[drive]->wp;
 }
 
-bool upd765_disk_create(const char *path, int cyls, int sectors, uint8_t first_id,
-                        const uint8_t *first_sector)
+bool upd765_disk_create_sides(const char *path, int cyls, int heads, int sectors, uint8_t first_id,
+                              const uint8_t *first_sector)
 {
-    if (cyls < 1 || cyls > MAX_CYL || sectors < 1 || sectors > MAX_SECTORS) {
+    if (cyls < 1 || cyls > MAX_CYL || heads < 1 || heads > 2 || sectors < 1 || sectors > MAX_SECTORS) {
         return false;
     }
     disk_t *d = dsk_calloc(1, sizeof(disk_t));
@@ -408,31 +410,39 @@ bool upd765_disk_create(const char *path, int cyls, int sectors, uint8_t first_i
     }
     snprintf(d->path, sizeof(d->path), "%s", path);
     d->cyls = cyls;
-    d->sides = 1;
+    d->sides = heads;
     bool ok = true;
     for (int c = 0; c < cyls && ok; c++) {
-        track_t *t = &d->trk[c][0];
-        t->present = true;
-        t->n = 2;
-        t->nsec = sectors;
-        t->gap3 = 0x4E;
-        t->filler = 0xE5;
-        t->size = sectors * 512;
-        t->data = dsk_malloc(t->size);
-        ok = t->data != NULL;
-        if (ok) {
-            memset(t->data, 0xE5, t->size);
-            if (c == 0 && first_sector) {
-                memcpy(t->data, first_sector, 512);
+        for (int h = 0; h < heads && ok; h++) {
+            track_t *t = &d->trk[c][h];
+            t->present = true;
+            t->n = 2;
+            t->nsec = sectors;
+            t->gap3 = 0x4E;
+            t->filler = 0xE5;
+            t->size = sectors * 512;
+            t->data = dsk_malloc(t->size);
+            ok = t->data != NULL;
+            if (ok) {
+                memset(t->data, 0xE5, t->size);
+                if (c == 0 && h == 0 && first_sector) {
+                    memcpy(t->data, first_sector, 512);
+                }
             }
-        }
-        for (int i = 0; i < sectors; i++) {
-            t->sec[i] = (sector_t){ .c = c, .h = 0, .r = first_id + i, .n = 2, .len = 512, .off = i * 512 };
+            for (int i = 0; i < sectors; i++) {
+                t->sec[i] = (sector_t){ .c = c, .h = h, .r = first_id + i, .n = 2, .len = 512, .off = i * 512 };
+            }
         }
     }
     ok = ok && write_image(d);
     free_disk(d);
     return ok;
+}
+
+bool upd765_disk_create(const char *path, int cyls, int sectors, uint8_t first_id,
+                        const uint8_t *first_sector)
+{
+    return upd765_disk_create_sides(path, cyls, 1, sectors, first_id, first_sector);
 }
 
 static const track_t *disk_track(int drive, int cyl, int head)
@@ -526,7 +536,7 @@ static void idle(void)
 
 static uint8_t st0_base(void)
 {
-    return (f.side << 2) | f.drive;
+    return (f.side << 2) | f.unit;
 }
 
 /* Read/write/format results: ST0 ST1 ST2 C H R N */
@@ -930,7 +940,8 @@ static void format_done(void)
 
 static void execute(void)
 {
-    f.drive = f.cmd[1] & (w.four_units ? 3 : 1);
+    f.unit = f.cmd[1] & (w.four_units || w.pcw_units ? 3 : 1);
+    f.drive = w.pcw_units && f.unit >= 2 ? (f.unit == 2 ? 1 : 0) : f.unit;
     f.side = (f.cmd[1] >> 2) & 1;
     switch (f.op) {
     case 0x03:                          /* SPECIFY */
@@ -939,14 +950,17 @@ static void execute(void)
         break;
     case 0x04: {                        /* SENSE DRIVE STATUS */
         disk_t *d = disk();
-        uint8_t st3 = st0_base() | 0x20;
-        st3 |= f.pcn[f.drive] == 0 ? 0x10 : 0;
+        uint8_t st3 = st0_base();
+        bool ready = d != NULL && (!w.ready_motor || f.motor);
+        bool track0 = f.pcn[f.drive] == 0 && (!((w.motor_track0 >> f.drive) & 1) || f.motor);
+        if (w.pcw_units && f.unit == 2) {
+            ready = true;               /* the later PCWs' unit 2 */
+        }
+        st3 |= ready ? 0x20 : 0;
+        st3 |= track0 ? 0x10 : 0;
         st3 |= (d == NULL || d->wp) ? 0x40 : 0;
         st3 |= w.multitrack && d && d->sides > 1 ? 0x08 : 0;    /* (the PC's drives: two sides) */
         st3 |= (w.wide_drives >> f.drive) & 1 ? 0x08 : 0;      /* a two-sided drive */
-        if (d == NULL) {
-            st3 &= ~0x20;
-        }
         f.res[0] = st3;
         result(1);
         break;
@@ -961,9 +975,9 @@ static void execute(void)
          * ready (their line tied high), the units it doesn't have fail
          */
         if (!w.four_units) {
-            f.seek_st0[f.drive] = 0x20 | f.drive | (disk() ? 0 : 0x48);
+            f.seek_st0[f.drive] = 0x20 | f.unit | (disk() ? 0 : 0x48);
         } else {
-            f.seek_st0[f.drive] = 0x20 | f.drive | (f.drive < UPD765_DRIVES ? 0 : 0x50);
+            f.seek_st0[f.drive] = 0x20 | f.unit | (f.drive < UPD765_DRIVES ? 0 : 0x50);
         }
         f.seek_pending[f.drive] = true;
         if (w.seek) {

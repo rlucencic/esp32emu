@@ -53,6 +53,9 @@ void upd765_disk_flush(void);
  */
 bool upd765_disk_create(const char *path, int cyls, int sectors, uint8_t first_id,
                         const uint8_t *first_sector);
+/* The same with one or two sides (the PCW's 720 KB disks) */
+bool upd765_disk_create_sides(const char *path, int cyls, int heads, int sectors, uint8_t first_id,
+                              const uint8_t *first_sector);
 
 /* What's on a disk, for the machine to look at (its free space), like the
  * other disk calls not while it runs. A track's sector IDs (R) in the
@@ -89,6 +92,15 @@ typedef struct {
      * cylinders, as a 40-track disc does (the software steps twice)
      */
     uint8_t wide_drives;
+    /* The PCW's drive lines: ready only while the motor turns (LocoScript
+     * waits for "not ready" after stopping the motors); bit n: drive n's
+     * track 0 signal only while it turns too (a 3.5" drive: the 9256's);
+     * and the later PCWs' unit decoding (9256, 9512+, 10): unit 2 is drive
+     * 1 and always ready, unit 3 both drives (here drive 0)
+     */
+    bool ready_motor;
+    uint8_t motor_track0;
+    bool pcw_units;
 } upd765_wiring_t;
 
 void upd765_wire(const upd765_wiring_t *wiring);
