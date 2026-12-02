@@ -113,6 +113,8 @@ static struct {
     uint8_t fmt[4 * MAX_SECTORS];
     int fmt_len;
     bool at_eot;                /* ended with "end of cylinder", result unread */
+    bool moving_on;             /* looking for the next sector after one went through */
+    bool at_no_next;            /* that found none ("no data"), result unread */
 } f;
 
 /* ---- Images ---- */
@@ -691,6 +693,7 @@ static void next_sector(void)
             f.sec = find_sector(f.trk);
             if (f.sec == NULL) {
                 rw_error(0x40, f.st1 | 0x04, f.st2);    /* no data */
+                f.at_no_next = f.moving_on;
                 return;
             }
         }
@@ -795,8 +798,15 @@ static void sector_done(void)
         end_of_cylinder();
         return;
     }
+    /* A real chip looks for the next sector while the disc turns: a
+     * terminal count set just after the last byte still ends the command
+     * normally (upd765_tc()), as copy protections that put one sector on a
+     * track of its own expect (Tomahawk on the PCW)
+     */
     f.r++;
+    f.moving_on = true;
     next_sector();
+    f.moving_on = false;
 }
 
 /* DMA: the sectors' bytes through it, until the terminal count, the
@@ -1096,6 +1106,11 @@ void upd765_tc(void)
         f.res[1] &= ~0x80;          /* not "end of cylinder" */
         f.at_eot = false;
     }
+    if (f.phase == PH_RESULT && f.res_pos == 0 && f.at_no_next) {
+        f.res[0] &= ~0xC0;          /* a normal end, the next R in the result */
+        f.res[1] &= ~0x04;          /* not "no data" */
+        f.at_no_next = false;
+    }
 }
 
 uint8_t upd765_read(void)
@@ -1125,6 +1140,7 @@ void upd765_write(uint8_t v)
     switch (f.phase) {
     case PH_IDLE:
         f.at_eot = false;
+        f.at_no_next = false;
         f.op = v & 0x1F;
         f.cmd[0] = v;
         f.cmd_pos = 1;
