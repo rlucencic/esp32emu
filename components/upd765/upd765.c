@@ -69,6 +69,7 @@ typedef struct {
     uint8_t id_index;
     uint32_t weak;
     const upd765_raw_t *raw;    /* the machine's raw image (tracks without data here) */
+    const sector_t *speedlock;  /* Speedlock +3's weak sector, stored once */
 } disk_t;
 
 #define UNITS           4       /* unit numbers in commands (the CPC's: 0, 1) */
@@ -183,6 +184,33 @@ static bool parse_track(track_t *t, const uint8_t *p, uint32_t block_size, bool 
     return true;
 }
 
+/* Speedlock +3 (Ocean's +3 disks of 1987-88: Batman The Caped Crusader,
+ * Robocop): track 0's sector 2 has a bad CRC and weak bits in its second
+ * half, which read differently each time; the loader reads it again and
+ * again and hangs if it never changes. Images read without the weak bits
+ * (one copy of the sector: CPDRead's) get them back: a disk naming the
+ * protection on track 0, sector 2 there with a data CRC error, stored
+ * once, reads with its bytes from 256 on new each time.
+ */
+static void find_speedlock(disk_t *d)
+{
+    static const char sig[] = "SPEEDLOCK +3 DISC PROTECTION";
+    const track_t *t = &d->trk[0][0];
+    if (!t->present || t->data == NULL || t->size < sizeof(sig)) {
+        return;
+    }
+    bool named = false;
+    for (uint32_t i = 0; i + sizeof(sig) - 1 <= t->size && !named; i++) {
+        named = memcmp(t->data + i, sig, sizeof(sig) - 1) == 0;
+    }
+    for (int i = 0; named && i < t->nsec; i++) {
+        const sector_t *s = &t->sec[i];
+        if (s->r == 2 && (s->st1 & 0x20) && (s->st2 & 0x20) && s->len == sector_size(s->n) && s->len > 256) {
+            d->speedlock = s;
+        }
+    }
+}
+
 static disk_t *load_image(const char *path)
 {
     FILE *fp = fopen(path, "rb");
@@ -237,6 +265,7 @@ static disk_t *load_image(const char *path)
         free_disk(d);
         return NULL;
     }
+    find_speedlock(d);
     snprintf(d->path, sizeof(d->path), "%s", path);
     return d;
 }
@@ -746,6 +775,18 @@ static void next_sector(void)
         s_stat.writes[f.drive]++;
     } else {
         sector_window(f.sec, &f.xfer, &f.xfer_len);
+        if (f.sec == disk()->speedlock && f.xfer_len <= (int)sizeof(s_sector)) {
+            /* its weak half new each time (xorshift: runs repeat) */
+            static uint32_t seed = 0x2545F491u;
+            memcpy(s_sector, f.xfer, f.xfer_len);
+            for (int i = 256; i < f.xfer_len; i++) {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                s_sector[i] = (uint8_t)seed;
+            }
+            f.xfer = s_sector;
+        }
         f.phase = PH_EXEC_READ;
         f.msr = 0xF0;
         s_stat.reads[f.drive]++;
