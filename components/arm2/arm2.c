@@ -126,10 +126,15 @@ static inline void write_psr(arm2_t *c, uint32_t v)
 
 static INLINE void refresh(const arm2_t *c, run_t *r)
 {
-#if EMUDBG_ENABLED
-    r->page = (c->pending || c->dbg_map) ? ~0u : c->code_page;
+#ifdef ARM2_PREFETCH
+    bool kept = c->prefetched_n != 0;
 #else
-    r->page = c->pending ? ~0u : c->code_page;
+    bool kept = false;
+#endif
+#if EMUDBG_ENABLED
+    r->page = (c->pending || c->dbg_map || kept) ? ~0u : c->code_page;
+#else
+    r->page = (c->pending || kept) ? ~0u : c->code_page;
 #endif
 }
 
@@ -307,11 +312,64 @@ static INLINE uint32_t read_byte(arm2_t *c, run_t *r, uint32_t addr, uint32_t bi
     return bus_read(c, r, addr, true, abort) & 0xFF;
 }
 
+#ifdef ARM2_PREFETCH
+/* A store over one of the next two instructions (r->pc, r->pc + 4), which
+ * the ARM2 has fetched already: its old word kept to run (the first store's,
+ * if more come), the next fetches the slow way (see `prefetched()`)
+ */
+static INLINE void prefetch_store(arm2_t *c, run_t *r, uint32_t addr, const uint32_t *word)
+{
+    uint32_t w = addr & ~3u;
+    if (LIKELY(w - r->pc > 4)) {
+        return;
+    }
+    for (int i = 0; i < c->prefetched_n; i++) {
+        if (c->prefetched_addr[i] == w) {
+            return;
+        }
+    }
+    if (c->prefetched_n < 2) {
+        c->prefetched_addr[c->prefetched_n] = w;
+        c->prefetched_op[c->prefetched_n] = *word;
+        c->prefetched_n++;
+    }
+    r->page = ~0u;
+}
+
+/* The instruction at pc: a kept one if the pipeline had it, else op; the
+ * kept ones the pipeline no longer holds (a branch, an exception: it
+ * refills) dropped
+ */
+static uint32_t prefetched(arm2_t *c, uint32_t pc, uint32_t op)
+{
+    int n = 0;
+    uint32_t addr[2], kept[2];
+    for (int i = 0; i < c->prefetched_n; i++) {
+        if (c->prefetched_addr[i] == pc) {
+            op = c->prefetched_op[i];
+        } else if (c->prefetched_addr[i] == pc + 4) {
+            addr[n] = c->prefetched_addr[i];
+            kept[n++] = c->prefetched_op[i];
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        c->prefetched_addr[i] = addr[i];
+        c->prefetched_op[i] = kept[i];
+    }
+    c->prefetched_n = (uint8_t)n;
+    return op;
+}
+#define PREFETCH_STORE(c, r, addr, p)   prefetch_store(c, r, addr, (const uint32_t *)(p))
+#else
+#define PREFETCH_STORE(c, r, addr, p)   do { } while (0)
+#endif
+
 static INLINE void write_word(arm2_t *c, run_t *r, uint32_t addr, uint32_t v, uint32_t bit, int n, bool *abort)
 {
     uintptr_t e = c->page[addr >> ARM2_PAGE_SHIFT];
     r->left -= n;
     if (LIKELY(e & bit)) {
+        PREFETCH_STORE(c, r, addr, (e & ~(uintptr_t)0xFFF) + (addr & 0xFFC));
         *(uint32_t *)((e & ~(uintptr_t)0xFFF) + (addr & 0xFFC)) = v;
         if (e & ARM2_WATCH) {
             c->watch_hit = true;
@@ -326,6 +384,7 @@ static INLINE void write_byte(arm2_t *c, run_t *r, uint32_t addr, uint32_t v, ui
     uintptr_t e = c->page[addr >> ARM2_PAGE_SHIFT];
     r->left -= 2;
     if (LIKELY(e & bit)) {
+        PREFETCH_STORE(c, r, addr, (e & ~(uintptr_t)0xFFF) + (addr & 0xFFC));
         *(uint8_t *)((e & ~(uintptr_t)0xFFF) + (addr & 0xFFF)) = (uint8_t)v;
         if (e & ARM2_WATCH) {
             c->watch_hit = true;
@@ -1053,6 +1112,11 @@ slow:
             goto next;
         }
     }
+#ifdef ARM2_PREFETCH
+    if (c->prefetched_n) {
+        op = prefetched(c, pc, op);
+    }
+#endif
     refresh(c, r);
     HOST_HOOK();
     DEBUG_CHECK();
@@ -1216,5 +1280,6 @@ void arm2_reset(arm2_t *c)
     c->r[14] = r14;
     c->pc = 0;
     c->code_page = ~0u;
+    c->prefetched_n = 0;
     update_pending(c);
 }

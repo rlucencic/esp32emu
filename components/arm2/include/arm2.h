@@ -121,6 +121,13 @@ struct arm2 {
     uint8_t slow_s, slow_n;         /* ticks of slow pages' sequential, non-sequential cycles */
     uintptr_t rd_bit, wr_bit;       /* the table's bits for this mode's reads and writes */
     bool watch_hit;                 /* a write to an ARM2_WATCH page (the machine clears it) */
+    /* ARM2_PREFETCH (a build option): the next two instructions are fetched
+     * before an instruction runs, as the ARM2's pipeline has them; a store
+     * over one of them leaves the old one to run (self-modifying code that
+     * counts on it: Elite's protection). Their addresses and words.
+     */
+    uint8_t prefetched_n;
+    uint32_t prefetched_addr[2], prefetched_op[2];
 
     /* Time */
     int32_t left;                   /* ticks left in this arm2_run(): up to date in the bus
