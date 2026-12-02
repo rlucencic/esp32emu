@@ -71,7 +71,7 @@ typedef struct {
     uint8_t iff1, iff2, im;
     uint8_t halted;
     uint8_t ei_delay;                   /* EI just executed: no interrupt yet */
-    volatile uint8_t int_line;          /* /INT asserted */
+    volatile uint8_t int_line;          /* /INT asserted (bit 0); Z80_NMI_PENDING */
     /* Contention: the machine's clock at the start of the instruction (an
      * index into z80_contention), and wait states its I/O adds to it
      */
@@ -106,6 +106,14 @@ typedef struct {
 } z80_bus_t;
 
 void z80_set_bus(const z80_bus_t *bus);
+
+/* The NMI: z80_nmi() for each falling edge of /NMI; taken before the next
+ * instruction (the Amstrad PCW's disk transfers). It waits in int_line as
+ * Z80_NMI_PENDING, so the per-instruction test costs the machines without
+ * one nothing: a machine that calls it keeps that bit when it sets /INT.
+ */
+#define Z80_NMI_PENDING     0x02
+void z80_nmi(void);
 
 #if Z80_CONTENTION
 /* Wait states by machine time (NULL: none), and which banks wait */

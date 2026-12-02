@@ -108,6 +108,7 @@ static const uint8_t t_main[256] = {
 #define T_HALTED        TI(1, 4)
 #define T_INT_IM2       TI(7, 19)
 #define T_INT           TI(5, 13)       /* IM 1, and IM 0 with RST 38 */
+#define T_NMI           TI(3, 11)
 #define T_PREFIX        TI(1, 4)        /* a DD/FD that does nothing */
 #define T_CB_R          TI(2, 8)
 #define T_CB_BIT_HL     TI(3, 12)
@@ -190,7 +191,7 @@ void z80_reset(void)
         init_tables();
         tables = true;
     }
-    uint8_t line = z80.int_line;
+    uint8_t line = z80.int_line & ~Z80_NMI_PENDING;
     memset(&z80, 0, sizeof(z80));
     z80.int_line = line;
     AF = 0xFFFF;
@@ -486,6 +487,27 @@ static void daa(void)
 }
 
 /* ---- Interrupts ---- */
+
+/* The NMI: to 0066h, IFF1 off (IFF2 keeps it for RETN), out of a HALT */
+static int nmi(void)
+{
+    z80.int_line &= ~Z80_NMI_PENDING;
+    z80.halted = 0;
+    z80.iff1 = 0;
+    inc_r();
+#if Z80_CONTENTION
+    s_tc = 5;           /* the opcode fetch cycle, then the pushes */
+#endif
+    push(PC);
+    PC = 0x66;
+    WZ = PC;
+    return T_NMI;
+}
+
+void z80_nmi(void)
+{
+    z80.int_line |= Z80_NMI_PENDING;
+}
 
 static int interrupt(void)
 {
@@ -943,8 +965,13 @@ void z80_host_hook(void);       /* host build: tracing */
 
 static inline int execute(void)
 {
-    if (z80.int_line && z80.iff1 && !z80.ei_delay) {
-        return interrupt();
+    if (z80.int_line) {
+        if (__builtin_expect(z80.int_line & Z80_NMI_PENDING, 0)) {
+            return nmi();
+        }
+        if (z80.iff1 && !z80.ei_delay) {
+            return interrupt();
+        }
     }
     z80.ei_delay = 0;
     if (z80.halted) {

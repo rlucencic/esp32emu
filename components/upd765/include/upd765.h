@@ -30,6 +30,16 @@ void upd765_write(uint8_t v);
 void upd765_motor(bool on);
 void upd765_frame(void);
 
+/* The terminal count line, for a machine that drives it in non-DMA mode
+ * (the Amstrad PCW, through port F8; the CPC and the +3 leave it
+ * unconnected and never call this): a read or write in its execution
+ * phase ends normally after the sector being moved, or before the next
+ * one when none of its bytes has moved yet; one that has just ended at
+ * EOT with "end of cylinder" (its result not read yet) ends normally, the
+ * TC having come within the last sector's CRC bytes.
+ */
+void upd765_tc(void);
+
 bool upd765_disk_insert(int drive, const char *path);
 void upd765_disk_eject(int drive);
 const char *upd765_disk_path(int drive);        /* NULL when empty */
@@ -69,6 +79,16 @@ typedef struct {
     void (*seek)(int drive);        /* a step pulse (the PC's disk change line clears) */
     bool four_units;                /* both unit selects decoded: drives 2, 3 never ready */
     bool multitrack;                /* MT: a read or write goes on to head 1 */
+    /* Non-DMA: INT from the execution phase's first byte to the result
+     * (the chip's request for each byte, here all of them ready at once):
+     * the PCW moves a sector in the NMI that raises
+     */
+    bool exec_int;
+    /* Bit n: drive n has 80 cylinders and two sides (the PCW 8512's B:,
+     * a 3" CF2DD): a 40-track image (up to 43) lies on its even
+     * cylinders, as a 40-track disc does (the software steps twice)
+     */
+    uint8_t wide_drives;
 } upd765_wiring_t;
 
 void upd765_wire(const upd765_wiring_t *wiring);

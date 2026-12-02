@@ -110,6 +110,7 @@ static struct {
     int track_index;            /* READ TRACK: sectors done */
     uint8_t fmt[4 * MAX_SECTORS];
     int fmt_len;
+    bool at_eot;                /* ended with "end of cylinder", result unread */
 } f;
 
 /* ---- Images ---- */
@@ -568,19 +569,39 @@ static bool dma_on(void)
     return w.dma && !f.nd;
 }
 
+/* Non-DMA with exec_int: INT as the execution phase begins */
+static void exec_int(void)
+{
+    if (w.exec_int && (f.phase == PH_EXEC_READ || f.phase == PH_EXEC_WRITE)) {
+        set_int(true);
+    }
+}
+
 static void light(void)
 {
     s_stat.light = f.drive;
     s_light_frames = 15;
 }
 
+/* The image's track under the head: on a wide drive a 40-track image
+ * (up to 43) lies on the even cylinders, as a 40-track disc does
+ */
+static int image_cyl(const disk_t *d)
+{
+    int cyl = f.pcn[f.drive];
+    if (((w.wide_drives >> f.drive) & 1) && d->cyls <= 43) {
+        cyl >>= 1;
+    }
+    return cyl;
+}
+
 static track_t *current_track(void)
 {
     disk_t *d = disk();
-    if (d == NULL || f.pcn[f.drive] >= d->cyls || f.side >= d->sides) {
+    if (d == NULL || image_cyl(d) >= d->cyls || f.side >= d->sides) {
         return NULL;
     }
-    track_t *t = &d->trk[f.pcn[f.drive]][f.side];
+    track_t *t = &d->trk[image_cyl(d)][f.side];
     return t->present ? t : NULL;
 }
 
@@ -620,6 +641,7 @@ static void end_of_cylinder(void)
         f.h ^= 1;
     }
     rw_result();
+    f.at_eot = true;
 }
 
 /* The terminal count after a sector: a normal end, the next sector's ID
@@ -825,13 +847,15 @@ static void start_rw(void)
     next_sector();
     if (dma_on()) {
         dma_sectors();
+    } else {
+        exec_int();
     }
 }
 
 static void format_done(void)
 {
     disk_t *d = disk();
-    int cyl = f.pcn[f.drive];
+    int cyl = image_cyl(d);
     int nsec = f.fmt_len / 4;
     if (d->raw) {
         /* The layout stays: each 512-byte sector it has is filled */
@@ -919,6 +943,7 @@ static void execute(void)
         st3 |= f.pcn[f.drive] == 0 ? 0x10 : 0;
         st3 |= (d == NULL || d->wp) ? 0x40 : 0;
         st3 |= w.multitrack && d && d->sides > 1 ? 0x08 : 0;    /* (the PC's drives: two sides) */
+        st3 |= (w.wide_drives >> f.drive) & 1 ? 0x08 : 0;      /* a two-sided drive */
         if (d == NULL) {
             st3 &= ~0x20;
         }
@@ -1008,6 +1033,8 @@ static void execute(void)
                     } else {
                         rw_error(0x40, 0x10, 0);        /* overrun */
                     }
+                } else {
+                    exec_int();
                 }
             }
         }
@@ -1022,6 +1049,39 @@ static void execute(void)
 uint8_t upd765_status(void)
 {
     return f.msr;
+}
+
+void upd765_tc(void)
+{
+    if ((f.phase == PH_EXEC_READ || f.phase == PH_EXEC_WRITE) && f.op != 0x0D) {
+        if (f.xfer_pos == 0) {
+            /* none of this sector moved: the result names it (the last
+             * one moved's R + 1, as the datasheet's table has it)
+             */
+            f.st0 = st0_base();
+            rw_result();
+            return;
+        }
+        if (f.phase == PH_EXEC_WRITE) {
+            /* the rest of the sector as zeros, as the chip writes it */
+            memset(f.xfer + f.xfer_pos, 0, f.xfer_len - f.xfer_pos);
+            if (disk()->raw) {
+                if (!disk()->raw->write(f.drive, f.sec->c, f.sec->h, f.sec->r, s_sector)) {
+                    rw_error(0x40, f.st1 | 0x20, f.st2);
+                    return;
+                }
+            } else {
+                f.trk->dirty = true;
+            }
+        }
+        terminal_count();
+        return;
+    }
+    if (f.phase == PH_RESULT && f.res_pos == 0 && f.at_eot) {
+        f.res[0] &= ~0xC0;          /* a normal end */
+        f.res[1] &= ~0x80;          /* not "end of cylinder" */
+        f.at_eot = false;
+    }
 }
 
 uint8_t upd765_read(void)
@@ -1050,6 +1110,7 @@ void upd765_write(uint8_t v)
 {
     switch (f.phase) {
     case PH_IDLE:
+        f.at_eot = false;
         f.op = v & 0x1F;
         f.cmd[0] = v;
         f.cmd_pos = 1;
