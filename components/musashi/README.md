@@ -169,7 +169,10 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
   the table. The ST's desktop 40-41.6 -> 45.2 frames a second; the host
   tests' `run-packed` (fails with a cycle off in the packed path), the
   ST's 145 Pasti titles, the Mac Plus's and the QL's boot pictures the
-  same with and without it.
+  same with and without it. Tried and not kept (2026-12-02): a 16-bit
+  index an opcode (128 KB) into the 1968 distinct words (8 KB), half the
+  table: the ST's desktop 41.6 frames a second against 45.2 in the same
+  session, the second load waiting on the first.
 - `m68k_set_cpu_type()` (in `m68kcpu.c`): the fork's
   `assert(cpu_type == M68K_FIXED_CPU_TYPE)` compared the public CPU type
   with the internal bit mask (true by chance for the 68000 only); removed.
