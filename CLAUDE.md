@@ -922,7 +922,8 @@ esp32cpc, esp32zx, esp32cbm and esp32pc (its topics added 2026-10-21: the boards
 plus ibm-pc, x86, 8088, 80286, ms-dos, dos, vga, adlib, sound-blaster) are at GitHub's limit of 20: a new topic
 replaces one (for the Tab5: embedded, floppy-controller, musashi, ble-hid,
 floppy-disk, tape-emulation, cp-m, vic-ii and 1571 went; esp32emu's risc-v
-for atari-8bit, esp32-p4 says it). Its About text names the runtime's parts
+for atari-8bit, esp32-p4 says it; its color-computer for amstrad-pcw,
+2026-12-02, the user's choice). Its About text names the runtime's parts
 and the cores.
 
 ## README screenshots
