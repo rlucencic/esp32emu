@@ -81,8 +81,6 @@
   .card h3 button { margin: 0; padding: 2px 10px; font-size: 13px; text-transform: none; letter-spacing: 0; }
   .bar { height: 6px; border-radius: 3px; background: var(--row); margin-top: 4px; overflow: hidden; }
   .bar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .4s; }
-  .bar i.warn { background: var(--warn); }
-  .bar i.bad { background: var(--bad); }
   .drive { display: grid; grid-template-columns: 14px auto 1fr auto; gap: 2px 8px; align-items: baseline; padding: 6px 0; }
   .drive + .drive { border-top: 1px solid var(--bg); }
   .led { width: 10px; height: 10px; border-radius: 50%; background: #2c3546; align-self: start; margin-top: 7px; }
@@ -168,8 +166,24 @@ window.registerPacker = p => { packer = p; };
 
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const kv = rows => rows.filter(Boolean).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
-const bar = (pct, warn = 75, bad = 90) =>
-  `<div class="bar"><i class="${pct >= bad ? "bad" : pct >= warn ? "warn" : ""}" style="width:${Math.min(100, pct)}%"></i></div>`;
+// The bars judge their values: the page's green (--ok) where a value is
+// good, through yellow and orange to its red (--bad) where it is bad (hue,
+// saturation and lightness from one to the other). Only the upload's
+// progress bar keeps the accent colour
+const frac = pct => Math.max(0, Math.min(1, pct / 100));
+const judged = (pct, good) => {
+  const t = Math.max(0, Math.min(1, good));
+  const hsl = `hsl(${(8 + 143 * t).toFixed(0)} ${(75 - 25 * t).toFixed(0)}% ${(60 - 7 * t).toFixed(0)}%)`;
+  return `<div class="bar"><i style="width:${frac(pct) * 100}%;background:${hsl}"></i></div>`;
+};
+// A fill, more is worse: load, used RAM or space (the drives, PSRAM, the SD
+// card, every row's bar: the machines send Free RAM as the part used). By
+// the square: half full still yellow-green, 75% yellow, 90% orange-red
+const bar = pct => judged(pct, 1 - frac(pct) ** 2);
+// A level, more is better: speed (green from 100% up), a battery. By the
+// square: a straight line looked green down to ~65%; this way 80% is
+// yellow-green, 50% orange
+const levelBar = pct => judged(pct, frac(pct) ** 2);
 
 /* The board's battery as its setup screen shows it: the icon filled to the
  * level (red, orange, green), a bolt while it charges
@@ -552,7 +566,7 @@ function showStatus(s) {
   $("reset").disabled = !started;
   $("machine").innerHTML = kv([
     ...(m.rows || []).map(([k, v, pct]) => [esc(k), v + (pct !== undefined ? bar(pct) : "")]),
-    started && m.state === "running" && ["Speed", `${m.speed}% <span class="dim">(${m.fps.toFixed(1)} of ${m.hz} frames/s)</span>${bar(m.speed, 101, 101)}`],
+    started && m.state === "running" && ["Speed", `${m.speed}% <span class="dim">(${m.fps.toFixed(1)} of ${m.hz} frames/s)</span>${levelBar(m.speed)}`],
     started && ["Running for", duration(m.session)],
     !started && ["System", '<span class="dim">not started yet</span>'],
     m.message && ["Problem", `<span class="msg">${esc(m.message)}</span>`],
@@ -591,10 +605,10 @@ function showStatus(s) {
     b.wifi.ip && ["Address", `${b.wifi.ip}`],
     ["Up for", duration(b.uptime)],
     ["Core 0", `${b.load[0]}% busy <span class="dim">(screen, WiFi, Bluetooth)</span>${bar(b.load[0])}`],
-    ["Core 1", `${b.load[1]}% busy <span class="dim">(${esc(info.short_name)} emulation)</span>${bar(b.load[1], 101, 101)}`],
+    ["Core 1", `${b.load[1]}% busy <span class="dim">(${esc(info.short_name)} emulation)</span>${bar(b.load[1])}`],
     b.temperature !== null && ["Chip", `${b.temperature.toFixed(0)} °C`],
     ["Internal RAM", `${kb(b.internal_free)} free <span class="dim">(lowest ${kb(b.internal_min)}, largest block ${kb(b.internal_largest)})</span>`],
-    ["PSRAM", `${mb(b.psram_free)} free of ${mb(b.psram_total)}${bar(100 - b.psram_free * 100 / b.psram_total, 101, 101)}`],
+    ["PSRAM", `${mb(b.psram_free)} free of ${mb(b.psram_total)}${bar(100 - b.psram_free * 100 / b.psram_total)}`],
     b.sd_total && ["SD card", `${size(b.sd_free)} free of ${size(b.sd_total)}${bar(100 - b.sd_free * 100 / b.sd_total)}`],
     b.battery && ["Battery", battery(b.battery)],
   ]);
@@ -604,7 +618,7 @@ function showStatus(s) {
   if (s.bluetooth) $("bluetooth").innerHTML = s.bluetooth.length ? s.bluetooth.map(dev =>
     `<div class="dev"><span>${kinds[dev.kind] || ""} ${esc(dev.name)}<br>` +
     `<span class="dim">${dev.connected ? "connected" : "not connected"}</span></span>` +
-    `<span class="batt">${dev.battery !== null ? "battery " + dev.battery + "%" + bar(dev.battery, 101, 101) : ""}</span></div>`
+    `<span class="batt">${dev.battery !== null ? "battery " + dev.battery + "%" + levelBar(dev.battery) : ""}</span></div>`
   ).join("") : '<span class="dim">No keyboard or mouse paired. Pair them on the setup screen.</span>';
 
   previous = s;

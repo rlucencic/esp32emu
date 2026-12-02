@@ -64,10 +64,23 @@ components a project requires get built: MINIMAL_BUILD).
 
 - **MaTouch** (`/dev/cu.usbmodem1101`): `idf.py build`, `sdkconfig`, `build/`.
   Every MaTouch project has `CONFIG_EMU_SPEAKER` on (2026-11-16, the user's
-  choice: they connect the board's USB-to-UART port): once a machine starts,
+  choice: they connect the board's USB-to-UART port; the C64's defaults
+  since 2026-12-02, when seven projects' `build/sdkconfig` on the Linux PC
+  still had it off: an existing sdkconfig keeps its values). The speaker
+  costs internal RAM: the C64 (BLE controller's code in flash) and the MSX
+  (16 KB instruction cache) were down to 68 and 40 bytes during an upload
+  (`../esp32cbm`, `../esp32msx`). Once a machine starts,
   the console and flashing are on that port (`/dev/cu.wchusbserial*`,
   921600 baud), the native USB port is gone; at the setup screen the console
-  is still on native USB.
+  is still on native USB. The ST, PC and IIgs take
+  `boards/matouch_120mhz/sdkconfig.defaults` after their own (2026-12-02):
+  flash and PSRAM at 120 MHz (the flash's High Performance Mode through a
+  DC-aware bootloader; ESP-IDF calls it experimental), 2.8 KB less internal
+  RAM. The ST's desktop 63% -> 80%, the IIgs's boot dip 73% -> 90% and
+  core 1 72% -> 66% at its desktop, the PC's boot core 1 ~83% -> ~79%. The
+  Mac showed no gain and stays at 80 MHz with the others (100% with time
+  to spare). An existing `build/sdkconfig` keeps what it has: set the
+  file's values in it, or delete it.
 - **Tab5** (`/dev/cu.usbmodem3101`, ESP32-P4 rev v1.0, ILI9881C + GT911
   version): `idf.py -B build-tab5 -DIDF_TARGET=esp32p4
   -DSDKCONFIG=$PWD/build-tab5/sdkconfig build` (and `-p PORT flash`); its
@@ -254,7 +267,7 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
 | `components/emu/include/emu/emu.h` | The machine interface (`emu_machine_t`) and runtime API |
 | `components/emu/emu.c` | Boot order, emulation task (core 1), presenter (its drawing in internal RAM on the S3, `PRESENT_HOT`: from flash/PSRAM it took the shared instruction cache from core 1's emulation, 3-6% of the PC's Wolfenstein 3D), stats, temperature, supervisor (touch: setup corner and machine touches; the main task shows the setup screen for it), pausing |
 | `components/emu/setup_ui.c` | LVGL setup screen (status, WiFi, password, Bluetooth, pairing, drives, images) |
-| `components/emu/web.c` + `web/index.html` | Web server and the page (one page for all machines: it reads `/api/info`) |
+| `components/emu/web.c` + `web/index.html` | Web server and the page (one page for all machines, the sdl* ones built in too: it reads `/api/info`). Its bars judge their values (`judged()`, 2026-12-02): the page's green where good, through yellow and orange to its red where bad. Fills (`bar()`: the cores' load, PSRAM, the SD card, the drives' space, every row's bar; the machines send Free RAM as the part used) redden as they fill (by the square: half full yellow-green, 90% orange-red); levels (`levelBar()`: speed, green from 100% up; a Bluetooth device's battery) as they fall (80% yellow-green, 50% orange). The upload's progress bar keeps the accent colour |
 | `components/emu/disks.c` | Disk image folder, drives, NVS memory of inserted disks, blank disks |
 | `components/emu/console.c` | Serial console (`include/emu/console.h` lists the commands), with `p [samples] [core]`: a 20 kHz sampling profiler of a core (1 the emulation, 0 the presenter, WiFi, ...); its buffer only as large as asked, from PSRAM or else internal RAM (a running Atari ST leaves the MaTouch ~200 KB of PSRAM: the old fixed 128 KB failed, `no samples`) |
 | `components/emu/ble_hid.c` | BLE HID host: pairing, reconnecting, reports -> HID usages |
@@ -267,6 +280,7 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
 | `idf6/esp_lcd/`, `idf6/fatfs/` | The same two for ESP-IDF 6 (6.1.1's, the same changes: `FF_FS_EXFAT` 1 and the guards in `ffconf.h`; the resync check in `lcd_rgb_panel_try_restart_transmission()`). See "ESP-IDF 6.1" |
 | `components.cmake` | A project's `EXTRA_COMPONENT_DIRS`, included before ESP-IDF's `project.cmake`: `components/`, or with ESP-IDF 6 its folders but `esp_lcd` and `fatfs`, plus `idf6/` |
 | `boards/m5stack_tab5/sdkconfig.defaults` | The Tab5's settings (PSRAM, esp_hosted SDIO pins, NimBLE over VHCI, fonts, speaker on) |
+| `boards/matouch_120mhz/sdkconfig.defaults` | The MaTouch's flash and PSRAM at 120 MHz (the flash's High Performance Mode, a DC-aware bootloader), taken by the projects PSRAM holds back: the ST, PC, IIgs |
 | `components/emu/json.c` | Small JSON builder for the web API |
 | `tools/emu_console.py` | Console client (run with the IDF venv's Python, `-I`); `profile ELF [N [TOP [CORE]]]` runs `p` and names the hottest functions (the ROM's too, from the chip's ROM ELF; a static name in several files gets its file) |
 | `tools/sd_folders.ps1` | An SD card's shared folders (until 2026-11-17: `roms`, `floppies`, `disks`, `atari`) into each machine's own (`<folder>/roms` for its cartridges and the ROMs that override the built-in ones, the cartridges from `cbm`, `coco`, `cpc`, `msx` there too; the Macs share `mac`), as rpi5emu's `tools/data_folders.sh` does the Pi's data folder. `-DryRun` only says. Runs on Linux too (`pwsh` 7.6, a .NET global tool on the PC: `dotnet tool install --global PowerShell --version 7.6.10`; 7.7.0's Linux package is missing on NuGet): checked 2026-11-18 on a made-up card with a file for every rule, nested folders right, a name already there kept |
