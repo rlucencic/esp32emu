@@ -286,6 +286,7 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
 | `boards/matouch_120mhz/sdkconfig.defaults` | The MaTouch's flash and PSRAM at 120 MHz (the flash's High Performance Mode, a DC-aware bootloader), taken by the projects PSRAM holds back: the ST, PC, IIgs |
 | `components/emu/json.c` | Small JSON builder for the web API |
 | `tools/emu_console.py` | Console client (run with the IDF venv's Python, `-I`); `profile ELF [N [TOP [CORE]]]` runs `p` and names the hottest functions (the ROM's too, from the chip's ROM ELF; a static name in several files gets its file) |
+| `tools/disk_api_check.py` | The web API's disk operations on a board in whatever state it is (`--state setup\|running\|paused`): `/api/info`, `/api/status`, `/api/disks` parse and agree, an empty drive's eject and a missing name's insert (409 while paused), `--new` every blank size `/api/info` offers (made, listed, deleted), `--unavailable` sizes refused with its reason, `--upload-mb N` an upload (by curl) under polling every 0.2 s, downloaded back and compared; it deletes only what it made |
 | `tools/sd_folders.ps1` | An SD card's shared folders (until 2026-11-17: `roms`, `floppies`, `disks`, `atari`) into each machine's own (`<folder>/roms` for its cartridges and the ROMs that override the built-in ones, the cartridges from `cbm`, `coco`, `cpc`, `msx` there too; the Macs share `mac`), as rpi5emu's `tools/data_folders.sh` does the Pi's data folder. `-DryRun` only says. Runs on Linux too (`pwsh` 7.6, a .NET global tool on the PC: `dotnet tool install --global PowerShell --version 7.6.10`; 7.7.0's Linux package is missing on NuGet): checked 2026-11-18 on a made-up card with a file for every rule, nested folders right, a name already there kept |
 
 ## How a machine plugs in
@@ -434,7 +435,10 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
 - Disk changes from the setup screen, web page and console run inside
   `emu_paused()` (between frames). A machine that ejects a disk itself calls
   `disks_ejected(drive)` from the emulation task; NVS is written later from
-  the stats task.
+  the stats task. The setup screen's disk page reads the drives and
+  `takes_blank()` again once a second while it's shown (2026-12-03): the
+  web page's inserts and ejects before Start, or an ST's AHDI.IMG uploaded
+  or deleted, used to show only after leaving the page and coming back.
 - Web page script (optional): `web_script`..`web_script_end` (usually an
   `EMBED_FILES` file) is served as `/machine.js`; `/api/info` says
   `"script": true` and the page loads it before setting up the drop area.
@@ -1114,3 +1118,29 @@ tools/test_presenter_snapshots.py` for ASan/UBSan checks of the actual
 functions. All 24 project/board builds pass. Fresh MSX sprite
 baseline/candidate measurements use both fixes; old timings across the
 runtime change are not directly comparable. S3 runtime remains untested.
+
+## Disk API checks (2026-12-03, TODO 1)
+
+`tools/disk_api_check.py <board> [--state ...] [--new] [--unavailable
+BYTES ...] [--upload-mb N]` on both boards, every reply parsed:
+
+- The PC (Tab5): running with a 32 MB upload under polling (117 replies,
+  median 0.11 s, slowest 0.8 s), paused (the setup screen over the running
+  machine: drive changes 409, all nine blank sizes up to 128 MB made,
+  listed and deleted); the MaTouch before Start and running in OS/2 (a
+  4 MB upload at 0.16 MB/s, polls 0.10 s, slowest 1.3 s). An empty drive's
+  eject 200, a name not on the card 422.
+- The STE (Tab5): with the `ahdi` partition all four sizes (720 KB, 32,
+  128, 256 MB ACSI), before Start and running (an 8 MB upload under
+  polling); the partition erased and no `st/AHDI.IMG`: `/api/info` lists
+  the floppy alone with `create_unavailable`'s sentence, `/api/new` gives
+  409 and that sentence for each hard disk size, the floppy still made;
+  `roms/ahdi.img` uploaded as `AHDI.IMG`: every size at once, no restart.
+  The setup screen's disk page agrees (New greyed on ACSI 0/1 without a
+  source), and since the once-a-second refresh follows an AHDI.IMG deleted
+  or uploaded within 2 s, and web inserts and ejects, without leaving it.
+- Uploads run in their own task and the server answers meanwhile (curl in
+  another process: status in ~0.1 s during a 16 MB upload). The script's
+  first version uploaded from the polling process with `http.client` and
+  its polls waited for the whole upload (33.7 s): the client's doing, not
+  the board's; it uploads through curl now.

@@ -1314,6 +1314,7 @@ void emu_ui_run(uint16_t *fb, bool running, emu_ui_result_t *result)
     lv_screen_load(ui.status_screen);
 
     int64_t next_update = 0;
+    int updates = 0;
     while (!ui.done) {
         lv_timer_handler();
         if (esp_timer_get_time() >= next_update) {
@@ -1322,6 +1323,14 @@ void emu_ui_run(uint16_t *fb, bool running, emu_ui_result_t *result)
 #if CONFIG_EMU_BLE_HID
             update_bluetooth();
 #endif
+            /* The disk page once a second while it's shown: what the web
+             * page did meanwhile (inserts and ejects before Start, an ST's
+             * AHDI.IMG uploaded, which allows its blank hard disks) shows
+             * without leaving it and coming back
+             */
+            if (ui.disks != NULL && ++updates % 4 == 0 && lv_screen_active() == ui.disk_screen) {
+                update_disks();
+            }
             next_update = esp_timer_get_time() + 250000;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
