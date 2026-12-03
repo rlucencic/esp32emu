@@ -117,6 +117,13 @@ typedef struct {
 bool upd765_disk_attach(int drive, const upd765_raw_t *io, int cyls, int heads, int sectors, bool wp,
                         const char *path);
 
+/* Whether the controller can read the disk in a drive now (default, and
+ * after each insert: yes). No: the PC's data rate isn't the disk's, and a
+ * read, write or READ ID finds no IDs ("missing address mark"), as on a
+ * real one: how drivers tell a 720 KB disk from a 1.44 MB one
+ */
+void upd765_disk_readable(int drive, bool readable);
+
 typedef struct {
     int light;                      /* drive accessed in the last ~0.3 s, -1 none */
     uint32_t reads[UPD765_DRIVES];  /* sectors read and written */

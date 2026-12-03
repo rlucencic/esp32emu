@@ -70,6 +70,7 @@ typedef struct {
     uint32_t weak;
     const upd765_raw_t *raw;    /* the machine's raw image (tracks without data here) */
     const sector_t *speedlock;  /* Speedlock +3's weak sector, stored once */
+    bool unreadable;            /* its IDs not found now (upd765_disk_readable()) */
 } disk_t;
 
 #define UNITS           4       /* unit numbers in commands (the CPC's: 0, 1) */
@@ -639,7 +640,7 @@ static int image_cyl(const disk_t *d)
 static track_t *current_track(void)
 {
     disk_t *d = disk();
-    if (d == NULL || image_cyl(d) >= d->cyls || f.side >= d->sides) {
+    if (d == NULL || d->unreadable || image_cyl(d) >= d->cyls || f.side >= d->sides) {
         return NULL;
     }
     track_t *t = &d->trk[image_cyl(d)][f.side];
@@ -1250,6 +1251,13 @@ void upd765_reset(void)
 void upd765_wire(const upd765_wiring_t *wiring)
 {
     w = *wiring;
+}
+
+void upd765_disk_readable(int drive, bool readable)
+{
+    if (drive >= 0 && drive < UPD765_DRIVES && s_disk[drive]) {
+        s_disk[drive]->unreadable = !readable;
+    }
 }
 
 bool upd765_disk_attach(int drive, const upd765_raw_t *io, int cyls, int heads, int sectors, bool wp,
