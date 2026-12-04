@@ -2833,7 +2833,7 @@ static void set_cr0(x86_t *c, uint32_t v)
 
 /* ---- The instruction ---- */
 
-static NOINLINE void esc_fpu(x86_t *c, uint8_t op, const modrm_t *m)
+static NOINLINE void esc_fpu(x86_t *c, uint8_t op, const modrm_t *m, bool o32)
 {
     if (c->cr0 & (X86_CR0_EM | X86_CR0_TS)) {
         fault(c, 7);                /* the coprocessor isn't there, or its state is another task's */
@@ -2841,16 +2841,16 @@ static NOINLINE void esc_fpu(x86_t *c, uint8_t op, const modrm_t *m)
     if (!c->has_fpu) {
         return;
     }
-    uint8_t buf[94];
+    uint8_t buf[108];
     int rd = 0, wr = 0;
     if (m->mod != 3) {
-        x87_operand(op, m->reg, &rd, &wr);
+        x87_operand(&c->fpu, op, m->reg, o32, &rd, &wr);
         for (int i = 0; i < rd || i < wr; i++) {
             buf[i] = rd8(c, m->seg, m->off + i);
         }
     }
     bool error = c->fpu.error;
-    c->clk += x87_exec(c, op, m->mod, m->reg, m->rm, buf, (uint16_t)m->off, c->seg[m->seg].sel);
+    c->clk += x87_exec(c, op, m->mod, m->reg, m->rm, buf, m->off, c->seg[m->seg].sel, o32);
     for (int i = 0; i < wr; i++) {
         wr8(c, m->seg, m->off + i, buf[i]);
     }
@@ -3623,7 +3623,7 @@ dispatch:
         }
         decode(c, q, &m, so, a32);
         sync(c, q);
-        esc_fpu(c, op, &m);
+        esc_fpu(c, op, &m, o32);
         break;
     case 0xE0: case 0xE1: case 0xE2: {              /* LOOPNZ LOOPZ LOOP */
         if (lock) {
@@ -4459,7 +4459,7 @@ void x386_reset(x86_t *c)
     c->eip = 0xFFF0;
     c->eflags = 0x0002;
     c->lf_op = 0;
-    c->cr0 = 0x7FFFFFE0 | X86_CR0_ET;
+    c->cr0 = 0x7FFFFFE0 | (c->has_fpu ? X86_CR0_ET : 0);    /* ET: the 387 found on ERROR# */
     c->cr2 = c->cr3 = 0;
     memset(c->dr, 0, sizeof(c->dr));
     c->dr[6] = 0xFFFF0FF0;

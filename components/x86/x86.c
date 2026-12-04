@@ -2843,13 +2843,13 @@ static NOINLINE void esc_fpu(x86_t *c, uint8_t op, const modrm_t *m, const bool 
     uint8_t buf[94];
     int rd = 0, wr = 0;
     if (m->mod != 3) {
-        x87_operand(op, m->reg, &rd, &wr);
+        x87_operand(&c->fpu, op, m->reg, false, &rd, &wr);
         for (int i = 0; i < rd || i < wr; i++) {
             buf[i] = rd8(c, m->seg, (uint16_t)(m->off + i));
         }
     }
     bool error = c->fpu.error;
-    c->clk += x87_exec(c, op, m->mod, m->reg, m->rm, buf, m->off, c->seg[m->seg].sel);
+    c->clk += x87_exec(c, op, m->mod, m->reg, m->rm, buf, m->off, c->seg[m->seg].sel, false);
     for (int i = 0; i < wr; i++) {
         wr8(c, m->seg, (uint16_t)(m->off + i), buf[i]);
     }
@@ -3990,7 +3990,7 @@ void x86_reset(x86_t *c)
 {
     if (c->has_fpu) {
         bool error = c->fpu.error;
-        x87_reset(&c->fpu, c->model < X86_80286);       /* (RESET reaches it too) */
+        x87_reset(&c->fpu, c->model);       /* (RESET reaches it too) */
         if (error && c->bus.fpu_error) {
             c->bus.fpu_error(c->bus.ctx, false);
         }
@@ -4041,7 +4041,10 @@ void x86_reset(x86_t *c)
 void x86_set_fpu(x86_t *c, bool present)
 {
     c->has_fpu = present;
-    x87_reset(&c->fpu, c->model < X86_80286);
+    x87_reset(&c->fpu, c->model);
+    if (c->model >= X86_80386) {
+        c->cr0 = (c->cr0 & ~X86_CR0_ET) | (present ? X86_CR0_ET : 0);  /* (as a reset would find it) */
+    }
 }
 
 void x86_set_wait(x86_t *c, int waits)

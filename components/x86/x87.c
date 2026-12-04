@@ -1,7 +1,13 @@
 /*
- * The coprocessor: the 8087 and the 80287 (see x86.h). x86.c decodes an ESC
- * instruction, moves its memory operand's bytes (x87_operand() says how
- * many each way) and calls x87_exec().
+ * The coprocessor: the 8087, the 80287 and the 387 (see x86.h). x86.c and
+ * x386.c decode an ESC instruction, move its memory operand's bytes
+ * (x87_operand() says how many each way) and call x87_exec().
+ *
+ * The 387's own: FSIN, FCOS, FSINCOS, FPREM1, FUCOM(P)(P) (an unordered
+ * compare: IE for signalling NaNs only), affine infinity whatever the
+ * control word's IC, the environment's layout by the CPU's mode (real and
+ * V86, else protected; FSETPM does nothing) and the operand size (14 or 28
+ * bytes, FSAVE 94 or 108), 32-bit instruction and operand offsets.
  *
  * Values are 80-bit (x87_reg_t). What only moves bits works on them as they
  * are. FADD, FSUB, FMUL, FDIV and FSQRT work on the 64-bit mantissas with
@@ -45,6 +51,12 @@ static bool sign_of(f80 a)
 static bool is_nan(f80 a)
 {
     return exp_of(a) == 0x7FFF && (a.m << 1) != 0;
+}
+
+/* A NaN with its quiet bit (62) clear */
+static bool is_snan(f80 a)
+{
+    return is_nan(a) && !(a.m & 0x4000000000000000ull);
 }
 
 static bool is_inf(f80 a)
@@ -635,15 +647,19 @@ static bool divide(x87_t *f, f80 a, f80 b, f80 *r)
     return true;
 }
 
-/* C3 C2 C0 for a against b: greater 000, less 001, equal 100, unordered 111 */
-static uint16_t compare(x87_t *f, f80 a, f80 b)
+/* C3 C2 C0 for a against b: greater 000, less 001, equal 100, unordered
+ * 111; quiet (the 387's FUCOM): IE for a signalling NaN only
+ */
+static uint16_t compare(x87_t *f, f80 a, f80 b, bool quiet)
 {
     if (is_nan(a) || is_nan(b)) {
-        raise(f, IE);
+        if (!quiet || is_snan(a) || is_snan(b)) {
+            raise(f, IE);
+        }
         return C3 | C2 | C0;
     }
     if (is_inf(a) || is_inf(b)) {
-        if (!(f->cw & 0x1000)) {
+        if (!(f->cw & 0x1000) && !f->i387) {
             /* projective closure (the 8087's and 287's default): one
              * unsigned infinity, which only equals itself
              */
@@ -917,18 +933,40 @@ static uint16_t full_tags(const x87_t *f)
     return tw;
 }
 
-static void store_env(const x87_t *f, uint8_t *p)
+/* The environment: 14 bytes, or the 387's 28 with 32-bit operands (each
+ * word in a doubleword, its top half FFFFh as stored). Protected mode's
+ * keeps the selectors and offsets, real mode's linear addresses (20 bits,
+ * or 32 in the 28-byte layout: bits 31-16 in the next word's bits 12-27)
+ */
+static void store_env(const x87_t *f, uint8_t *p, bool pm, bool o32)
 {
+    uint32_t ip = ((uint32_t)f->ip_seg << 4) + f->ip_off, dp = ((uint32_t)f->dp_seg << 4) + f->dp_off;
+    if (o32) {
+        put_le(p, 0xFFFF0000u | f->cw, 4);
+        put_le(p + 4, 0xFFFF0000u | f->sw, 4);
+        put_le(p + 8, 0xFFFF0000u | full_tags(f), 4);
+        if (pm) {
+            put_le(p + 12, f->ip_off, 4);
+            put_le(p + 16, f->ip_seg | (uint32_t)(f->opcode & 0x7FF) << 16, 4);
+            put_le(p + 20, f->dp_off, 4);
+            put_le(p + 24, 0xFFFF0000u | f->dp_seg, 4);
+        } else {
+            put_le(p + 12, 0xFFFF0000u | (ip & 0xFFFF), 4);
+            put_le(p + 16, (ip >> 16) << 12 | (f->opcode & 0x7FF), 4);
+            put_le(p + 20, 0xFFFF0000u | (dp & 0xFFFF), 4);
+            put_le(p + 24, (dp >> 16) << 12, 4);
+        }
+        return;
+    }
     put_le(p, f->cw, 2);
     put_le(p + 2, f->sw, 2);
     put_le(p + 4, full_tags(f), 2);
-    if (f->pm) {
-        put_le(p + 6, f->ip_off, 2);
+    if (pm) {
+        put_le(p + 6, f->ip_off & 0xFFFF, 2);
         put_le(p + 8, f->ip_seg, 2);
-        put_le(p + 10, f->dp_off, 2);
+        put_le(p + 10, f->dp_off & 0xFFFF, 2);
         put_le(p + 12, f->dp_seg, 2);
     } else {
-        uint32_t ip = ((uint32_t)f->ip_seg << 4) + f->ip_off, dp = ((uint32_t)f->dp_seg << 4) + f->dp_off;
         put_le(p + 6, ip & 0xFFFF, 2);
         put_le(p + 8, (ip >> 16 & 15) << 12 | (f->opcode & 0x7FF), 2);
         put_le(p + 10, dp & 0xFFFF, 2);
@@ -936,24 +974,29 @@ static void store_env(const x87_t *f, uint8_t *p)
     }
 }
 
-static void load_env(x87_t *f, const uint8_t *p)
+static void load_env(x87_t *f, const uint8_t *p, bool pm, bool o32)
 {
+    int w = o32 ? 4 : 2;            /* a field's size */
     f->cw = (uint16_t)le(p, 2);
-    f->sw = (uint16_t)le(p + 2, 2);
-    f->tw = (uint16_t)le(p + 4, 2);
-    if (f->pm) {
-        f->ip_off = (uint16_t)le(p + 6, 2);
-        f->ip_seg = (uint16_t)le(p + 8, 2);
-        f->dp_off = (uint16_t)le(p + 10, 2);
-        f->dp_seg = (uint16_t)le(p + 12, 2);
+    f->sw = (uint16_t)le(p + w, 2);
+    f->tw = (uint16_t)le(p + 2 * w, 2);
+    if (pm) {
+        f->ip_off = (uint32_t)le(p + 3 * w, w);
+        f->ip_seg = (uint16_t)le(p + 4 * w, 2);
+        f->dp_off = (uint32_t)le(p + 5 * w, w);
+        f->dp_seg = (uint16_t)le(p + 6 * w, 2);
+        if (o32) {
+            f->opcode = (uint16_t)(le(p + 16, 4) >> 16 & 0x7FF);
+        }
     } else {
-        uint32_t w = (uint32_t)le(p + 8, 2), ip = (uint32_t)le(p + 6, 2) | (w >> 12) << 16;
-        uint32_t dp = (uint32_t)le(p + 10, 2) | (uint32_t)(le(p + 12, 2) >> 12) << 16;
+        uint32_t mask = o32 ? 0xFFFF : 0xF;         /* the high part's bits */
+        uint32_t x = (uint32_t)le(p + 4 * w, w), ip = (uint32_t)le(p + 3 * w, 2) | (x >> 12 & mask) << 16;
+        uint32_t dp = (uint32_t)le(p + 5 * w, 2) | ((uint32_t)le(p + 6 * w, w) >> 12 & mask) << 16;
         f->ip_seg = (uint16_t)(ip >> 4 & 0xF000);
-        f->ip_off = (uint16_t)(ip - ((uint32_t)f->ip_seg << 4));
-        f->opcode = (uint16_t)(w & 0x7FF);
+        f->ip_off = ip - ((uint32_t)f->ip_seg << 4);
+        f->opcode = (uint16_t)(x & 0x7FF);
         f->dp_seg = (uint16_t)(dp >> 4 & 0xF000);
-        f->dp_off = (uint16_t)(dp - ((uint32_t)f->dp_seg << 4));
+        f->dp_off = dp - ((uint32_t)f->dp_seg << 4);
     }
     recheck(f);
 }
@@ -969,14 +1012,15 @@ void x87_init(x87_t *f)
     f->error = false;
 }
 
-void x87_reset(x87_t *f, bool i8087)
+void x87_reset(x87_t *f, x86_model_t model)
 {
     memset(f, 0, sizeof(*f));
-    f->i8087 = i8087;
+    f->i8087 = model < X86_80286;
+    f->i387 = model >= X86_80386;
     x87_init(f);
 }
 
-void x87_operand(uint8_t op, uint8_t reg, int *read, int *write)
+void x87_operand(const x87_t *f, uint8_t op, uint8_t reg, bool o32, int *read, int *write)
 {
     static const int8_t sizes[8][8] = {
         /* + read, - written */
@@ -990,6 +1034,9 @@ void x87_operand(uint8_t op, uint8_t reg, int *read, int *write)
         { 2, 0, -2, -2, 10, 8, -10, -8 },       /* DF: FILD, -, FIST, FISTP m16, FBLD, FILD m64, FBSTP, FISTP m64 */
     };
     int n = sizes[op & 7][reg & 7];
+    if (o32 && f->i387 && (n == 14 || n == -14 || n == 94 || n == -94)) {
+        n += n > 0 ? 14 : -14;      /* the 32-bit environment */
+    }
     *read = n > 0 ? n : 0;
     *write = n < 0 ? -n : 0;
 }
@@ -1007,7 +1054,7 @@ static void arith(x87_t *f, int kind, int d, f80 v, bool pop_after)
     case OP_MUL: ok = mul(f, a, v, &r); break;
     case OP_COM:
     case OP_COMP:
-        set_cc(f, compare(f, a, v));
+        set_cc(f, compare(f, a, v, false));
         if (kind == OP_COMP || pop_after) {
             pop(f);
         }
@@ -1023,6 +1070,123 @@ static void arith(x87_t *f, int kind, int d, f80 v, bool pop_after)
             pop(f);
         }
     }
+}
+
+/* FPREM: the partial remainder of ST / ST(1), the quotient truncated;
+ * FPREM1 (ieee, the 387's): IEEE's, the quotient to the nearest (ties to
+ * even). The quotient's low bits in C0 (Q2), C3 (Q1), C1 (Q0); C2 set for
+ * a partial remainder (the exponents 64 or more apart: reduced by 32-63)
+ */
+static int prem(x87_t *f, bool ieee)
+{
+    f80 a, b;
+    if (!get(f, 0, &a) || !get(f, 1, &b)) {
+        return 125;
+    }
+    if (is_nan(a) || is_nan(b)) {
+        put(f, 0, nan_of(f, a, b));
+        return 125;
+    }
+    if (is_inf(a) || is_zero(b)) {
+        if (!raise(f, IE)) {
+            put(f, 0, F_INDEFINITE);
+        }
+        return 125;
+    }
+    int ea, eb;
+    uint64_t ma, mb;
+    if (is_inf(b) || !normal(a, &ea, &ma)) {
+        set_cc(f, 0);               /* zero, or below an infinity: as it is */
+        return 125;
+    }
+    normal(b, &eb, &mb);
+    int d = ea - eb;
+    if (d < 0) {
+        /* below |ST(1)|: as it is, but FPREM1's quotient is 1 above half of it
+         * (|ST(1)| - |ST| = (2 mb - ma) units of ST, the sign turned round)
+         */
+        if (ieee && d == -1 && ma > mb) {
+            put(f, 0, from_int(f, !sign_of(a), mb - (ma - mb), ea - 63));
+            set_cc(f, C1);
+        } else {
+            set_cc(f, 0);
+        }
+        return 125;
+    }
+    /* long division, a quotient bit at a time */
+    bool partial = d >= 64;
+    int steps = partial ? 32 + d % 32 : d;
+    uint64_t rem = ma, q = 0;
+    for (int i = 0; i <= steps; i++) {
+        bool carry = false;
+        if (i) {
+            carry = rem >> 63;
+            rem <<= 1;
+        }
+        q <<= 1;
+        if (carry || rem >= mb) {
+            rem -= mb;
+            q |= 1;
+        }
+    }
+    bool neg = sign_of(a);
+    if (ieee && !partial && (rem > mb - rem || (rem == mb - rem && (q & 1)))) {
+        rem = mb - rem;             /* (the same units as mb's here) */
+        q++;
+        neg = !neg;
+    }
+    int re = ea - steps;            /* the remainder's units: 2^(re - 63) */
+    put(f, 0, rem ? from_int(f, neg, rem, re - 63) : zero(neg));
+    set_cc(f, partial ? C2 : (uint16_t)((q & 4 ? C0 : 0) | (q & 2 ? C3 : 0) | (q & 1 ? C1 : 0)));
+    return 125;
+}
+
+/* The 387's FSIN, FCOS and FSINCOS (ST the sine, the cosine pushed): from
+ * 2^63 on out of range (C2 set, ST as it is)
+ */
+static int trig(x87_t *f, uint8_t rm_byte)
+{
+    f80 a;
+    bool both = rm_byte == 0xFB;
+    if (!get(f, 0, &a)) {
+        return 250;
+    }
+    if (is_nan(a) || is_inf(a)) {
+        f80 r = is_nan(a) ? nan_of(f, a, a) : F_INDEFINITE;
+        if (is_inf(a) && raise(f, IE)) {
+            return 250;
+        }
+        f->sw &= ~C2;
+        put(f, 0, r);
+        if (both) {
+            push(f, r);
+        }
+        return 250;
+    }
+    if (exp_of(a) >= BIAS + 63) {
+        f->sw |= C2;
+        return 250;
+    }
+    f->sw &= ~C2;
+    if (is_zero(a)) {
+        if (both || rm_byte == 0xFF) {
+            if (both) {
+                push(f, F_ONE);     /* sin(0) = 0 as it is, cos(0) = 1, exact */
+            } else {
+                put(f, 0, F_ONE);
+            }
+        }
+        return 250;
+    }
+    double x = to_double(a);
+    if (both) {
+        put(f, 0, from_double(f, sin(x)));
+        push(f, from_double(f, cos(x)));
+    } else {
+        put(f, 0, from_double(f, rm_byte == 0xFE ? sin(x) : cos(x)));
+    }
+    raise(f, PE);
+    return both ? 300 : 250;
 }
 
 /* D9 E0-FF: the constants and functions */
@@ -1042,7 +1206,7 @@ static int d9_function(x87_t *f, uint8_t rm_byte)
         return 15;
     case 0xE4:                      /* FTST */
         if (get(f, 0, &a)) {
-            set_cc(f, compare(f, a, F_ZERO));
+            set_cc(f, compare(f, a, F_ZERO, false));
         } else {
             set_cc(f, C3 | C2 | C0);
         }
@@ -1160,57 +1324,14 @@ static int d9_function(x87_t *f, uint8_t rm_byte)
     case 0xF7:                      /* FINCSTP */
         set_top(f, TOP_OF(f) + 1);
         return 10;
-    case 0xF8: {                    /* FPREM: the partial remainder of ST / ST(1) */
-        if (!get(f, 0, &a) || !get(f, 1, &b)) {
-            return 125;
-        }
-        if (is_nan(a) || is_nan(b)) {
-            put(f, 0, nan_of(f, a, b));
-            return 125;
-        }
-        if (is_inf(a) || is_zero(b)) {
-            if (!raise(f, IE)) {
-                put(f, 0, F_INDEFINITE);
-            }
-            return 125;
-        }
-        int ea, eb;
-        uint64_t ma, mb;
-        if (is_inf(b) || !normal(a, &ea, &ma)) {
-            set_cc(f, 0);           /* zero, or below an infinity: as it is */
-            return 125;
-        }
-        normal(b, &eb, &mb);
-        int d = ea - eb;
-        if (d < 0) {
-            set_cc(f, 0);
-            return 125;
-        }
-        /* long division, a quotient bit at a time; at most 63 bits for a
-         * partial remainder (C2: more to do)
-         */
-        bool partial = d >= 64;
-        int steps = partial ? 32 + d % 32 : d;
-        uint64_t rem = ma, q = 0;
-        for (int i = 0; i <= steps; i++) {
-            bool carry = false;
-            if (i) {
-                carry = rem >> 63;
-                rem <<= 1;
-            }
-            q <<= 1;
-            if (carry || rem >= mb) {
-                rem -= mb;
-                q |= 1;
-            }
-        }
-        int re = ea - steps;        /* the remainder's units: 2^(re - 63) */
-        f80 rr = rem ? from_int(f, sign_of(a), rem, re - 63) : zero(sign_of(a));
-        put(f, 0, rr);
-        uint16_t cc = partial ? C2 : (uint16_t)(((q >> 2) & 1 ? C0 : 0) | ((q >> 1) & 1 ? C1 : 0) | (q & 1 ? C3 : 0));
-        set_cc(f, cc);
-        return 125;
-    }
+    case 0xF8:                      /* FPREM */
+        return prem(f, false);
+    case 0xF5:                      /* FPREM1 (the 387's) */
+        return f->i387 ? prem(f, true) : 3;
+    case 0xFB:                      /* FSINCOS, FSIN, FCOS (the 387's) */
+    case 0xFE:
+    case 0xFF:
+        return f->i387 ? trig(f, rm_byte) : 3;
     case 0xFA:                      /* FSQRT */
         if (get(f, 0, &a)) {
             if (is_nan(a)) {
@@ -1304,11 +1425,35 @@ static int d9_function(x87_t *f, uint8_t rm_byte)
     }
 }
 
-int x87_exec(x86_t *c, uint8_t op, uint8_t mod, uint8_t reg, uint8_t rm, uint8_t *mem, uint16_t dp_off,
-             uint16_t dp_seg)
+/* The environment's layout: the 387's by the CPU's mode (V86 real mode's),
+ * the 287's by FSETPM
+ */
+static bool env_pm(x86_t *c)
+{
+    if (!c->fpu.i387) {
+        return c->fpu.pm;
+    }
+    return (c->cr0 & X86_CR0_PE) && !(x86_get_eflags(c) & X86_VM);
+}
+
+/* The 387's FUCOM ST(i), FUCOMP, FUCOMPP (ST(1)): pops after it */
+static void ucom(x87_t *f, int i, int pops)
+{
+    f80 a, b;
+    if (get(f, 0, &a) && get(f, i, &b)) {
+        set_cc(f, compare(f, a, b, true));
+        while (pops-- > 0) {
+            pop(f);
+        }
+    }
+}
+
+int x87_exec(x86_t *c, uint8_t op, uint8_t mod, uint8_t reg, uint8_t rm, uint8_t *mem, uint32_t dp_off,
+             uint16_t dp_seg, bool o32)
 {
     x87_t *f = &c->fpu;
-    const bool i8087 = c->model < X86_80286;
+    const bool i8087 = f->i8087;
+    const int regs = o32 && f->i387 ? 28 : 14;      /* FSAVE's registers from */
     uint8_t rm_byte = (uint8_t)(0xC0 | reg << 3 | rm);
     int g = op & 7;
     f80 v, a;
@@ -1318,7 +1463,7 @@ int x87_exec(x86_t *c, uint8_t op, uint8_t mod, uint8_t reg, uint8_t rm, uint8_t
     bool control = (g == 1 && mod != 3 && reg >= 4) || (g == 3 && mod == 3 && reg == 4) ||
                    (g == 5 && mod != 3 && reg >= 4) || (g == 7 && mod == 3 && reg == 4);
     if (!control) {
-        f->ip_off = c->ip0;
+        f->ip_off = f->i387 ? c->eip0 : c->ip0;
         f->ip_seg = c->seg[X86_CS].sel;
         f->opcode = (uint16_t)(g << 8 | (mod << 6 | reg << 3 | rm));
         if (mod != 3) {
@@ -1404,8 +1549,8 @@ int x87_exec(x86_t *c, uint8_t op, uint8_t mod, uint8_t reg, uint8_t rm, uint8_t
             case 0xE3:              /* FINIT */
                 x87_init(f);
                 return 5;
-            case 0xE4:              /* FSETPM (the 287's) */
-                if (!i8087) {
+            case 0xE4:              /* FSETPM (the 287's; the 387 goes by the CPU's mode) */
+                if (!i8087 && !f->i387) {
                     f->pm = true;
                 }
                 return 5;
@@ -1418,7 +1563,7 @@ int x87_exec(x86_t *c, uint8_t op, uint8_t mod, uint8_t reg, uint8_t rm, uint8_t
                 set_tag(f, phys(f, rm), TAG_EMPTY);
                 return 11;
             case 1:                 /* (an FXCH alias) */
-                return x87_exec(c, 0xD9, 3, 1, rm, mem, 0, 0);
+                return x87_exec(c, 0xD9, 3, 1, rm, mem, 0, 0, false);
             case 2:                 /* FST ST(i) */
             case 3:                 /* FSTP ST(i) */
                 if (get(f, 0, &v)) {
@@ -1428,6 +1573,13 @@ int x87_exec(x86_t *c, uint8_t op, uint8_t mod, uint8_t reg, uint8_t rm, uint8_t
                     }
                 }
                 return 18;
+            case 4:                 /* FUCOM ST(i) (the 387's) */
+            case 5:                 /* FUCOMP */
+                if (f->i387) {
+                    ucom(f, rm, reg - 4);
+                    return 24;
+                }
+                return 3;
             default:
                 return 3;
             }
@@ -1442,14 +1594,20 @@ int x87_exec(x86_t *c, uint8_t op, uint8_t mod, uint8_t reg, uint8_t rm, uint8_t
                 return 11;
             }
             if (reg == 1) {
-                return x87_exec(c, 0xD9, 3, 1, rm, mem, 0, 0);
+                return x87_exec(c, 0xD9, 3, 1, rm, mem, 0, 0, false);
             }
             if (reg == 2 || reg == 3) {
-                return x87_exec(c, 0xD9, 3, 3, rm, mem, 0, 0);
+                return x87_exec(c, 0xD9, 3, 3, rm, mem, 0, 0, false);
+            }
+            return 3;
+        case 2:
+            if (rm_byte == 0xE9 && f->i387) {
+                ucom(f, 1, 2);      /* FUCOMPP */
+                return 26;
             }
             return 3;
         default:
-            return 3;               /* (DA: the 387's FUCOMPP) */
+            return 3;
         }
     }
 
@@ -1486,14 +1644,14 @@ int x87_exec(x86_t *c, uint8_t op, uint8_t mod, uint8_t reg, uint8_t rm, uint8_t
             }
             return 85;
         case 4:                     /* FLDENV */
-            load_env(f, mem);
+            load_env(f, mem, env_pm(c), regs == 28);
             return 45;
         case 5:                     /* FLDCW */
             f->cw = (uint16_t)le(mem, 2);
             recheck(f);
             return 10;
         case 6:                     /* FSTENV: then everything masked */
-            store_env(f, mem);
+            store_env(f, mem, env_pm(c), regs == 28);
             f->cw |= 0x3F;
             return 45;
         case 7:                     /* FSTCW */
@@ -1548,15 +1706,15 @@ int x87_exec(x86_t *c, uint8_t op, uint8_t mod, uint8_t reg, uint8_t rm, uint8_t
             }
             return 105;
         case 4:                     /* FRSTOR */
-            load_env(f, mem);
+            load_env(f, mem, env_pm(c), regs == 28);
             for (int i = 0; i < 8; i++) {
-                f->st[phys(f, i)] = load80(mem + 14 + 10 * i);
+                f->st[phys(f, i)] = load80(mem + regs + 10 * i);
             }
             return 210;
         case 6:                     /* FSAVE: then FINIT */
-            store_env(f, mem);
+            store_env(f, mem, env_pm(c), regs == 28);
             for (int i = 0; i < 8; i++) {
-                store80(mem + 14 + 10 * i, f->st[phys(f, i)]);
+                store80(mem + regs + 10 * i, f->st[phys(f, i)]);
             }
             x87_init(f);
             return 210;

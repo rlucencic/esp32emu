@@ -166,9 +166,10 @@ typedef struct {
 typedef struct {
     x87_reg_t st[8];                /* the physical registers: ST(i) is st[(TOP + i) & 7] */
     uint16_t cw, sw, tw;            /* control, status (TOP in bits 11-13), tags (2 bits each) */
-    uint16_t ip_off, ip_seg, opcode;    /* the last instruction's (FSTENV, FSAVE) */
-    uint16_t dp_off, dp_seg;            /* and its operand's */
-    bool i8087;                     /* the 8087 (its interrupt mask, FENI, FDISI), else the 287 */
+    uint32_t ip_off, dp_off;        /* the last instruction's and its operand's (FSTENV, FSAVE) */
+    uint16_t ip_seg, dp_seg, opcode;
+    bool i8087;                     /* the 8087 (its interrupt mask, FENI, FDISI) */
+    bool i387;                      /* the 387 (the 386's), else the 287 */
     bool pm;                        /* FSETPM (the 287): the protected-mode environment */
     bool error;                     /* an unmasked exception: the chip's ERROR (INT) line */
 } x87_t;
