@@ -1045,7 +1045,7 @@ static void supervisor_task(void *arg)
 
 /* ---- Boot ---- */
 
-static void log_reset_reason(void)
+const char *emu_reset_reason(void)
 {
     static const char *const names[] = {
         [ESP_RST_UNKNOWN] = "unknown",
@@ -1067,7 +1067,12 @@ static void log_reset_reason(void)
     };
     unsigned reason = esp_reset_reason();
     const char *name = reason < sizeof(names) / sizeof(names[0]) ? names[reason] : NULL;
-    ESP_LOGI(TAG, "reset reason: %s (%u)", name ? name : "unknown", reason);
+    return name ? name : "unknown";
+}
+
+static void log_reset_reason(void)
+{
+    ESP_LOGI(TAG, "reset reason: %s (%u)", emu_reset_reason(), (unsigned)esp_reset_reason());
 }
 
 static void hid_key(uint8_t usage, bool pressed)

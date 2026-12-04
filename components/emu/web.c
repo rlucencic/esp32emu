@@ -356,6 +356,11 @@ static esp_err_t status_get(httpd_req_t *req)
     emu_json_int(&j, "internal_free", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     emu_json_int(&j, "internal_min", heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     emu_json_int(&j, "internal_largest", heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    /* The part DMA reaches (the S3's SD driver, WiFi's buffers, I2S) */
+    emu_json_int(&j, "dma_free", heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+    emu_json_int(&j, "dma_min", heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+    emu_json_int(&j, "dma_largest", heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+    emu_json_str(&j, "reset_reason", emu_reset_reason());
     emu_json_int(&j, "psram_free", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     emu_json_int(&j, "psram_total", heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
     emu_json_array(&j, "load");

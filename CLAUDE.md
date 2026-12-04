@@ -287,6 +287,7 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
 | `components/emu/json.c` | Small JSON builder for the web API |
 | `tools/emu_console.py` | Console client (run with the IDF venv's Python, `-I`); `profile ELF [N [TOP [CORE]]]` runs `p` and names the hottest functions (the ROM's too, from the chip's ROM ELF; a static name in several files gets its file) |
 | `tools/disk_api_check.py` | The web API's disk operations on a board in whatever state it is (`--state setup\|running\|paused`): `/api/info`, `/api/status`, `/api/disks` parse and agree, an empty drive's eject and a missing name's insert (409 while paused), `--new` every blank size `/api/info` offers (made, listed, deleted), `--unavailable` sizes refused with its reason, `--upload-mb N` an upload (by curl) under polling every 0.2 s, downloaded back and compared; it deletes only what it made |
+| `tools/sd_soak.py` | SD reliability under load: `--boots N` restarts of a board (the MaTouch by opening its UART, the Tab5 by esptool's watchdog reset), each with the machine started (`--start`), console lines typed (`--type`, the console's T: a disk-heavy loop) and for `--minutes` uploads of `--upload-mb` random bytes downloaded back and compared, `/api/status` every second (the internal and DMA heap's lows, the uptime: a drop is an unexpected restart); `--stop` lines after; a JSON line a boot (`--log`) and a table |
 | `tools/sd_folders.ps1` | An SD card's shared folders (until 2026-11-17: `roms`, `floppies`, `disks`, `atari`) into each machine's own (`<folder>/roms` for its cartridges and the ROMs that override the built-in ones, the cartridges from `cbm`, `coco`, `cpc`, `msx` there too; the Macs share `mac`), as rpi5emu's `tools/data_folders.sh` does the Pi's data folder. `-DryRun` only says. Runs on Linux too (`pwsh` 7.6, a .NET global tool on the PC: `dotnet tool install --global PowerShell --version 7.6.10`; 7.7.0's Linux package is missing on NuGet): checked 2026-11-18 on a made-up card with a file for every rule, nested folders right, a name already there kept |
 
 ## How a machine plugs in
@@ -1144,3 +1145,31 @@ BYTES ...] [--upload-mb N]` on both boards, every reply parsed:
   first version uploaded from the polling process with `http.client` and
   its polls waited for the whole upload (33.7 s): the client's doing, not
   the board's; it uploads through curl now.
+
+## SD under memory pressure (2026-12-04, TODO 1)
+
+`/api/status`'s board has `dma_free`, `dma_min`, `dma_largest` (internal
+RAM DMA reaches: the S3's SD driver, WiFi, I2S) and `reset_reason`; the
+web page shows them (DMA RAM, "last restart"). `tools/sd_soak.py` with the
+PC on a copy of the MS-DOS 6.22 disk, a batch loop typed into it (`xcopy
+c:\dos c:\zzl\ /y`, `deltree /y c:\zzl`, `goto a`), the speaker on
+(silence: the I2S task running, no guest sound), uploads under polling:
+
+| | boots | restarts | transfers | DMA free, polled low | DMA min | internal min |
+|---|---|---|---|---|---|---|
+| MaTouch, 2 MB transfers | 5 (power-on) | 0 | 53 ok | 19-267 B | 12 B | 5.2-7.2 KB |
+| Tab5, 8 MB transfers | 3 (watchdog) | 0 | 36 ok | 2.0-2.2 KB | 28-80 B | 80-128 B |
+| MaTouch, no transfers | 1 | 0 | - | 8.2 KB | 5.4 KB | 13 KB |
+| Tab5, no transfers | 1 | 0 | - | 39.7 KB | 300 B | 32.7 KB |
+
+Nothing failed: every transfer came back the same (MaTouch 0.16 MB/s up,
+0.16-0.19 down; Tab5 0.57 up, 1.3 down), every status poll answered, no
+restart; the MaTouch's SD driver kept working on its mount-time aligned
+buffer with 12 bytes of DMA RAM left. But the web transfers, not the
+card, take that RAM to nothing on both boards (the guest's disk loop
+alone leaves 8 KB on the MaTouch, ~40 KB on the Tab5 between polls; its
+300 B minimum fell between polls, unexplained): any other DMA allocation
+then (a WiFi buffer, a new I2S or SD buffer) would fail. The MaTouch's
+WiFi may take 32 dynamic RX buffers of ~1.6 KB from it
+(`CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM`; TCP window 16 KB); the Tab5's
+TCP window is 65535 (ESP-Hosted over SDIO). Not traced yet: TODO 1.
