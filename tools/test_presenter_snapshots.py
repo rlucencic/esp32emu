@@ -32,8 +32,14 @@ HEAD = r"""
 #define pdTRUE 1
 #define LCD_STRIP_ROWS 8
 #define LCD_STRIP_COLS 32
+#define LCD_STRIP_BUFFERS 2
 static int strips_on;               /* the Tab5's way, or the MaTouch's */
 #define LCD_STRIPS strips_on
+static bool s_started = true;       /* the machine runs: a second strip is tried */
+static size_t dma_free;             /* internal DMA RAM: room for that strip or not */
+static size_t heap_caps_get_free_size(int caps) { return dma_free; }
+static const char *TAG = "emu";
+#define ESP_LOGI(tag, ...) ((void)(tag))
 #if BUDGET_TEST
 #define PRESENT_ROWS_PER_S 4        /* the first round's rows: 1-4 s */
 #endif
@@ -87,8 +93,10 @@ static void *heap_caps_aligned_calloc(size_t align, size_t n, size_t size, int c
     return heap_caps_calloc(n, size, caps);
 }
 static int emu_view_width(void) { return cfg.view_w; }
+static void strips_drain(void);
 static void delay(int unused)
 {
+    strips_drain();                 /* (time passes: the PPA turns what it has) */
     if (++frame > frames_max) longjmp(done, 1);
     reads = 0;
     apply_schedule();
@@ -130,13 +138,46 @@ static void lcd_flush(int first, int end)
         memcpy(panel + y * BOARD_LCD_H_RES, copy + y * BOARD_LCD_H_RES, BOARD_LCD_H_RES * sizeof(uint16_t));
     }
 }
+/* The PPA turns a strip some time after lcd_put_strip() returns, in order,
+ * at most LCD_STRIP_BUFFERS queued (a put waits for room): each strip's
+ * pixels kept as they were put, and checked unchanged when it is turned (the
+ * presenter must lcd_strips_wait() before writing into one again) */
+static struct {
+    const uint16_t *pixels;
+    int x, w, y, n;
+    uint16_t was[LCD_STRIP_ROWS * BOARD_LCD_H_RES];
+} queued[LCD_STRIP_BUFFERS];
+static int n_queued, strips_waited;
+static void strip_turn(void)
+{
+    assert(n_queued > 0);
+    const uint16_t *pixels = queued[0].pixels;
+    int x = queued[0].x, w = queued[0].w, y = queued[0].y, n = queued[0].n;
+    assert(!memcmp(pixels, queued[0].was, n * w * sizeof(uint16_t)));
+    for (int k = 0; k < n; k++) {
+        memcpy(panel + (y + k) * BOARD_LCD_H_RES + x, pixels + k * w, w * sizeof(uint16_t));
+    }
+    memmove(&queued[0], &queued[1], (--n_queued) * sizeof(queued[0]));
+}
+static void strips_drain(void)
+{
+    while (n_queued > 0) strip_turn();
+}
+static void lcd_strips_wait(int n)
+{
+    if (n_queued > n) strips_waited++;
+    while (n_queued > n) strip_turn();
+}
 static void lcd_put_strip(const uint16_t *pixels, int x, int w, int y, int n)
 {
     assert(x % LCD_STRIP_COLS == 0 && w % LCD_STRIP_COLS == 0 && x + w <= BOARD_LCD_H_RES);
     assert(y % LCD_STRIP_ROWS == 0 && n % LCD_STRIP_ROWS == 0 && y + n <= VIEW_H);
-    for (int k = 0; k < n; k++) {
-        memcpy(panel + (y + k) * BOARD_LCD_H_RES + x, pixels + k * w, w * sizeof(uint16_t));
-    }
+    assert(n <= LCD_STRIP_ROWS);
+    if (n_queued == LCD_STRIP_BUFFERS) strip_turn();
+    queued[n_queued].pixels = pixels;
+    queued[n_queued].x = x, queued[n_queued].w = w, queued[n_queued].y = y, queued[n_queued].n = n;
+    memcpy(queued[n_queued].was, pixels, n * w * sizeof(uint16_t));
+    n_queued++;
     strips_put++;
 }
 static struct {
@@ -156,16 +197,19 @@ static void run(int adversarial, uint16_t *result, int strips)
     memset(version, 0, sizeof(version));
     memset(hidden, 0, sizeof(hidden));
     dynamic = adversarial;
-    strips_on = strips;
+    strips_on = strips != 0;
+    dma_free = strips == 2 ? 1 << 20 : 0;   /* 2: room for the second strip */
+    n_queued = 0;
     emu_screen_t was = cfg;
     memset(copy, 0, sizeof(copy));
     memset(panel, 0x55, sizeof(panel));     /* (the presenter's own clear blackens it) */
     if (!setjmp(done)) present_task(copy);
+    strips_drain();
     for (int i = 0; i < allocated; i++) free(allocs[i]);
     memcpy(result, panel, sizeof(panel));
     cfg = was;
 }
-/* A schedule with the line keys (into the framebuffer or by strips)
+/* A schedule with the line keys (into the framebuffer or by one or two strips)
  * against the same without them, into the framebuffer
  */
 static void keyed(int s, int frames, bool expect_same, uint16_t *reference, uint16_t *candidate,
@@ -200,14 +244,14 @@ int main(void)
 #if BUDGET_TEST
                     /* A change while the budget waits shows once it's spent:
                      * not before (the first round's 4-16 rows: 25-100 frames) */
-                    for (int strips = 0; strips < 2; strips++) {
+                    for (int strips = 0; strips < 3; strips++) {
                         keyed(4, 20, false, reference, adversarial, bytes, strips);
                         keyed(4, 110, true, reference, adversarial, bytes, strips);
                         cases += 2;
                     }
 #else
                     /* Every picture against the framebuffer's, unkeyed */
-                    for (int strips = 0; strips < 2; strips++) {
+                    for (int strips = 0; strips < 3; strips++) {
                         frames_max = 3;
                         run(0, reference, 0);
                         run(1, adversarial, strips);
@@ -229,8 +273,9 @@ int main(void)
             }
         }
     }
-    assert(strips_put > 0);
-    printf("PASS %u actual-presenter adversarial snapshot cases (budget %d)\n", cases, BUDGET_TEST);
+    assert(strips_put > 0 && strips_waited > 0);
+    printf("PASS %u actual-presenter adversarial snapshot cases (budget %d; %d strips, %d waits)\n",
+           cases, BUDGET_TEST, strips_put, strips_waited);
     free(reference);
     free(adversarial);
 }
@@ -247,7 +292,8 @@ def main():
         exe = Path(temp) / "presenter"
         path.write_text(code)
         # The usual budget and one that makes rounds wait; each case into
-        # the framebuffer (the MaTouch's way) and by strips (the Tab5's)
+        # the framebuffer (the MaTouch's way) and by one or two strips (the
+        # Tab5's: the second once the machine runs, with room for it)
         for budget in (0, 1):
             subprocess.run(shlex.split(os.environ.get("CC", "cc")) +
                            ["-O2", "-g", "-fsanitize=address,undefined",

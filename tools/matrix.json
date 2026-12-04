@@ -1,0 +1,55 @@
+{
+  "about": "tools/build_matrix.py: the projects that build on esp32emu, the revisions to build them at (build_matrix.py pin), their boards, the host tests of theirs that need no ROMs; the sets and the variants' sdkconfig lines. See CLAUDE.md, Build matrix.",
+  "idf": "5.5.6",
+  "pinned": "2026-12-04",
+  "projects": {
+    "esp32ami": {"rev": "84056d4bee6350aba4d17ed7e526543bbf0d2886", "boards": ["tab5"], "host": "make -C components/amiga/host test"},
+    "esp32arc": {"rev": "79e25dc562e5976df3c961949c52f7db1edf298c", "boards": ["tab5"]},
+    "esp32mac2": {"rev": "45a033f2ee6ad6ca74af11f6073cf8d082566a0e", "boards": ["tab5"]},
+    "esp32mac3": {"rev": "ab2afefae40db0336d12a79b12edff9f1abd7fe0", "boards": ["tab5"]},
+    "esp32cbm": {"rev": "ea894472e6f6c87c877943561728a653698ce39f", "boards": ["matouch", "tab5"]},
+    "esp32coco": {"rev": "1494082f11eff23778dd3b1e42cd4912ca989f77", "boards": ["matouch", "tab5"]},
+    "esp32coupe": {"rev": "3f635991e2af84e34d7c270911a10d98c5a4c6ae", "boards": ["matouch", "tab5"]},
+    "esp32cpc": {"rev": "e319a158079986d43869b45d9b948c0310738b49", "boards": ["matouch", "tab5"]},
+    "esp32electron": {"rev": "57163e8ead0901cee8b3cb92526756ab38286fcf", "boards": ["matouch", "tab5"]},
+    "esp32gs": {"rev": "f97d037e2406bd540ec1c9fa46e4b9c9df347985", "boards": ["matouch", "tab5"]},
+    "esp32mac": {"rev": "01009d9a2500b6e63034961842372cf223a29026", "boards": ["matouch", "tab5"]},
+    "esp32msx": {"rev": "8481637e458481d5bd5090f752b92c08a77f89ba", "boards": ["matouch", "tab5"]},
+    "esp32oric": {"rev": "20ae8dd22bb4a65edf31c4bedc3a459ba3a889d1", "boards": ["matouch", "tab5"]},
+    "esp32pc": {"rev": "b4fd43a84cd0f04db2d89b617659e476cdadb15d", "boards": ["matouch", "tab5"]},
+    "esp32pcw": {"rev": "f18a940ab7537e1ddefe434c12be57d55bbc100f", "boards": ["matouch", "tab5"]},
+    "esp32ql": {"rev": "997766c46f4af7522f46d49d0eba0e59b0186396", "boards": ["matouch", "tab5"]},
+    "esp32ste": {"rev": "e1ca69ff0274882dc51ac4ce9f42a9329afe0b74", "boards": ["matouch", "tab5"]},
+    "esp32xl": {"rev": "458c65d3c78609ee00f6ff5d4cbc75020742d076", "boards": ["matouch", "tab5"]},
+    "esp32zx": {"rev": "e7fe9007820c4d0e159cfe57d2b3fa39173feb3e", "boards": ["matouch", "tab5"]}
+  },
+  "sets": {
+    "smoke": [
+      "esp32pc:matouch",
+      "esp32ami:tab5"
+    ],
+    "variants": [
+      "esp32pc:matouch:heaptrace",
+      "esp32pc:tab5:heaptrace"
+    ]
+  },
+  "variants": {
+    "heaptrace": {
+      "matouch": [
+        "CONFIG_HEAP_TRACING_STANDALONE=y",
+        "CONFIG_HEAP_TRACE_HASH_MAP=y",
+        "CONFIG_HEAP_TRACE_HASH_MAP_IN_EXT_RAM=y",
+        "CONFIG_HEAP_TRACING_STACK_DEPTH=10"
+      ],
+      "tab5": [
+        "CONFIG_HEAP_TRACING_STANDALONE=y",
+        "CONFIG_HEAP_TRACE_HASH_MAP=y",
+        "CONFIG_HEAP_TRACE_HASH_MAP_IN_EXT_RAM=y",
+        "CONFIG_HEAP_TRACING_STACK_DEPTH=10",
+        "CONFIG_ESP_SYSTEM_USE_FRAME_POINTER=y",
+        "CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y",
+        "CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y"
+      ]
+    }
+  }
+}

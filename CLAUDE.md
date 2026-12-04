@@ -60,8 +60,11 @@ Archimedes the ARM2 core, the PC the x86 core; the CPC and the +3 share the uPD7
 and the uPD765.
 
 Changes here affect every emulator: build all of them after any change, the
-eleven on both boards and the four for the Tab5 only (26 builds; only the
+fifteen on both boards and the four for the Tab5 only (34 builds; only the
 components a project requires get built: MINIMAL_BUILD).
+`tools/build_matrix.py run --set all` builds them from fresh checkouts at
+the revisions `tools/matrix.json` pins, with the host tests ("Build
+matrix").
 
 ## The two boards
 
@@ -290,6 +293,8 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
 | `tools/disk_api_check.py` | The web API's disk operations on a board in whatever state it is (`--state setup\|running\|paused`): `/api/info`, `/api/status`, `/api/disks` parse and agree, an empty drive's eject and a missing name's insert (409 while paused), `--new` every blank size `/api/info` offers (made, listed, deleted), `--unavailable` sizes refused with its reason, `--upload-mb N` an upload (by curl) under polling every 0.2 s, downloaded back and compared; it deletes only what it made |
 | `tools/sd_soak.py` | SD reliability under load: `--boots N` restarts of a board (the MaTouch by opening its UART, the Tab5 by esptool's watchdog reset), each with the machine started (`--start`), console lines typed (`--type`, the console's T: a disk-heavy loop) and for `--minutes` uploads of `--upload-mb` random bytes downloaded back and compared, `/api/status` every second (the internal and DMA heap's lows, the uptime: a drop is an unexpected restart); `--before` console lines just before the transfers (e.g. `h 1`), `--stop` lines after; a JSON line a boot (`--log`), a table, `--console FILE` everything the console printed |
 | `tools/heap_decode.py` | The console's `h` output (`HEAPGRP` lines) with the callers named through addr2line: `heap_decode.py CONSOLE.txt ELF ADDR2LINE` |
+| `tools/build_matrix.py`, `tools/matrix.json` | The build matrix ("Build matrix"): `pin` records each sibling's HEAD in `matrix.json`; `run --set smoke\|variants\|all\|NAME:BOARD[:VARIANT],...` clones the projects at their pinned revisions beside esp32emu (`--emu tree`, the working tree through a symlink, or a revision) in `build/matrix/<date-time>`, builds each from a fresh sdkconfig (a variant's lines seeded first), runs the ROM-free host tests, writes `report.md` |
+| `tools/test_presenter_snapshots.py`, `tools/test_tab5_flush.py` | The presenter's own code from `emu.c` and `lcd_tab5.c` under ASan/UBSan with the board mocked ("Display regression checks"); the snapshot test's panel turns strips later, as the PPA does, and checks none is written while queued |
 | `tools/sd_folders.ps1` | An SD card's shared folders (until 2026-11-17: `roms`, `floppies`, `disks`, `atari`) into each machine's own (`<folder>/roms` for its cartridges and the ROMs that override the built-in ones, the cartridges from `cbm`, `coco`, `cpc`, `msx` there too; the Macs share `mac`), as rpi5emu's `tools/data_folders.sh` does the Pi's data folder. `-DryRun` only says. Runs on Linux too (`pwsh` 7.6, a .NET global tool on the PC: `dotnet tool install --global PowerShell --version 7.6.10`; 7.7.0's Linux package is missing on NuGet): checked 2026-11-18 on a made-up card with a file for every rule, nested folders right, a name already there kept |
 
 ## How a machine plugs in
@@ -1269,3 +1274,50 @@ otherwise), `CONFIG_HEAP_TRACING_STACK_DEPTH=10`; the Tab5's also
 `CONFIG_ESP_SYSTEM_USE_FRAME_POINTER` (RISC-V's call stacks), the
 bootloader's log level at WARN (it outgrew its 24 KB) and
 `CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH` (internal RAM overflowed at link).
+
+## Build matrix (2026-12-04, TODO 1)
+
+`tools/build_matrix.py` and `tools/matrix.json`: the projects built on
+esp32emu at revisions written down, from fresh checkouts, so a build
+doesn't depend on a project's working tree, its local sdkconfig or a stale
+build folder.
+
+- **`matrix.json`**: each project's revision (`build_matrix.py pin` takes
+  every sibling's HEAD; it refuses one with uncommitted changes or a commit
+  its origin hasn't got, unless `--force`), its boards (the four Tab5-only
+  ones: the Amiga, the Archimedes, the Mac II and the Classic II), a host
+  test of its own that needs no ROMs (esp32ami's `make -C
+  components/amiga/host test`), the ESP-IDF version (5.5.6: a run in
+  another refuses), the sets and the variants. Sets: `smoke` (esp32pc on
+  the MaTouch, esp32ami on the Tab5: one machine per board), `variants`
+  (configurations a measurement needs: `heaptrace`, esp32pc on both boards,
+  so `heap_watch.c` keeps compiling), `all` (every project on each of its
+  boards, then the variants: 36 builds); or items by name.
+- **`run`**: in `build/matrix/<date-time>` (ignored by git), esp32emu
+  beside the projects as `--emu` says: `tree` (this working tree through a
+  symlink, uncommitted changes and all: the check before committing a
+  shared change) or a revision (a clone). Each project is cloned from
+  `../<name>` when that has the revision, else from the origin beside
+  esp32emu's, and checked out detached. Then esp32emu's host tests (the
+  list in the script: diskspace, emudbg, Musashi's six configurations,
+  ARM2's and the 6809's cases, the 6502's opcodes, the 65C816's interrupts
+  and run/step diff, the two presenter tests; the Z80's and x86's suites
+  and Klaus Dormann's 6502 test need downloaded files and aren't in it),
+  then the projects' own, then the builds: `idf.py -B build-<board>
+  -DIDF_TARGET=... -DSDKCONFIG=...` into a new folder, the sdkconfig from
+  the project's defaults (a variant's lines written into it first, and
+  checked still there afterwards), `--ccache` with `CCACHE_BASEDIR` the
+  work folder. A build folder is deleted once it built (`--keep` keeps
+  them); the logs stay. `report.md` and `results.json`: each item's
+  result, seconds, the app's size and its partition's free share.
+
+The first run (the working tree, the host tests, the smoke set and both
+variants): 14 of 14, the builds 90-106 s each on this PC (esp32pc's app
+2051 KB, 75% of its partition free; esp32ami's 3032 KB, 63%), esp32ami's
+host tests 171 s. It found the presenter snapshot test no longer compiling
+(`emu.c`'s second strip, its RAM check and log since 2026-11-28): its mock
+panel has them now, turns a strip only later as the PPA does (a put waits
+for room, `lcd_strips_wait()` turns the oldest) and checks a queued
+strip's pixels unchanged when turned; each case runs into the framebuffer,
+by one strip and by two. A presenter that reused a strip without waiting
+fails it at once (tried on a copy of `emu.c`).

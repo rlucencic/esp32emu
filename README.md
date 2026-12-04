@@ -33,6 +33,7 @@ the build target picks it (`esp32s3` the MaTouch, `esp32p4` the Tab5).
 | `components/esp_lcd` | ESP-IDF 5.5.6's LCD drivers with one fix in the RGB panel's (the MaTouch): after refill interrupts were held off (a flash write, a busy core), the picture could stay shifted by 10 lines with artefacts until a restart; now it's back in step at the next frame |
 | `boards/m5stack_tab5/sdkconfig.defaults` | The Tab5's settings, loaded after a project's own when it builds for `esp32p4` |
 | `tools/emu_console.py` | Console client: log, screenshots of the machine or the whole LCD, commands, a profile of the emulation (hottest functions) |
+| `tools/build_matrix.py` | The build matrix: every project built on this runtime, from fresh checkouts at the revisions `tools/matrix.json` pins, for each of its boards, and the host tests that need no ROM images (`python3 tools/build_matrix.py run --set smoke\|all` in ESP-IDF's environment; `pin` records the projects' current revisions) |
 | `tools/sd_folders.ps1` | An SD card from before 2026-11-18 into the machines' own folders: `tools/sd_folders.ps1 [-DryRun] E:\` (PowerShell 7, the card in a reader) moves the shared `roms`, `floppies`, `disks` and `atari` folders' files (ROMs by name, cartridges and images by type, size and the Amiga's `RDSK` mark) and the cartridges in `cbm`, `coco`, `cpc` and `msx` into their `roms`, overwriting nothing, listing what it can't place |
 
 ## Using it
