@@ -372,6 +372,25 @@ static INLINE void mem_wr32(x86_t *c, uint32_t lin, uint32_t v)
 
 /* ---- Memory: segments ---- */
 
+/* Real mode checks a segment's limits only, not its access rights (a code
+ * descriptor left in a cache by protected mode is written through in real
+ * mode: HIMEM.SYS writes through CS after its trip to protected mode)
+ */
+static inline bool no_read(const x86_t *c, const x86_seg_t *g)
+{
+    return PE(c) && exec_only(g);
+}
+
+static inline uint32_t write_lo(const x86_t *c, const x86_seg_t *g)
+{
+    return PE(c) ? g->wlo : g->rlo;
+}
+
+static inline uint32_t write_hi(const x86_t *c, const x86_seg_t *g)
+{
+    return PE(c) ? g->whi : g->rhi;
+}
+
 /* A segment's direct window: from offset 0 as far as its pages are one
  * piece of host memory that allows the access, cut to its limits (none
  * for an expand-down segment or an execute-only CS's reads)
@@ -383,8 +402,9 @@ static NOINLINE void seg_window(x86_t *c, x86_seg_t *g)
     uintptr_t e = c->page[(lin >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
     const uintptr_t host = (e & ~(uintptr_t)0xFFF) + (lin & 0xFFF);
     const uint32_t cap = g->rhi < 0x100000 ? g->rhi + 1 : 0x100000;    /* (1 MB at most) */
+    const uint32_t wlo = write_lo(c, g), whi = write_hi(c, g);
     uint32_t off = 0, rd = 0, wr = 0;
-    bool can_rd = g->rlo == 0 && !exec_only(g), can_wr = g->wlo == 0 && g->wlo <= g->whi;
+    bool can_rd = g->rlo == 0 && !no_read(c, g), can_wr = wlo == 0 && wlo <= whi;
     while (off < 0x100000 && (can_rd || can_wr)) {
         lin = (g->base + off) & c->addr_mask;
         e = c->page[(lin >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
@@ -402,13 +422,13 @@ static NOINLINE void seg_window(x86_t *c, x86_seg_t *g)
         }
     }
     g->host = host;
-    const uint32_t wcap = g->whi < 0x100000 ? g->whi + 1 : 0x100000;
+    const uint32_t wcap = whi < 0x100000 ? whi + 1 : 0x100000;
     g->rd_lim = rd < cap ? rd : cap;
     g->wr_lim = wr < wcap ? wr : wcap;
-    if (g->rlo != 0 || exec_only(g)) {
+    if (g->rlo != 0 || no_read(c, g)) {
         g->rd_lim = 0;
     }
-    if (g->wlo != 0 || g->wlo > g->whi) {
+    if (wlo != 0 || wlo > whi) {
         g->wr_lim = 0;
     }
 }
@@ -439,7 +459,7 @@ static NOINLINE uint32_t rd_slow(x86_t *c, int s, uint32_t off, int n)
             return v;
         }
     }
-    if (UNLIKELY(!inside(off, n, g->rlo, g->rhi) || exec_only(g))) {
+    if (UNLIKELY(!inside(off, n, g->rlo, g->rhi) || no_read(c, g))) {
         limit_fault(c, s);
     }
     uint32_t lin = g->base + off;
@@ -463,7 +483,7 @@ static NOINLINE void wr_slow(x86_t *c, int s, uint32_t off, uint32_t v, int n)
             return;
         }
     }
-    if (UNLIKELY(!inside(off, n, g->wlo, g->whi))) {
+    if (UNLIKELY(!inside(off, n, write_lo(c, g), write_hi(c, g)))) {
         limit_fault(c, s);
     }
     uint32_t lin = g->base + off;
@@ -765,14 +785,6 @@ static INLINE void load_seg(x86_t *c, int s, uint16_t sel)
      * "unreal" segments)
      */
     real_seg(c, s, sel);
-}
-
-/* Protected mode comes later: until then a segment load there faults */
-static NOINLINE void pm_load_seg(x86_t *c, int s, uint16_t sel)
-{
-    (void)s;
-    (void)sel;
-    fault(c, 13);
 }
 
 /* ---- ModR/M ---- */
@@ -1349,6 +1361,12 @@ static void out_w(x86_t *c, uint16_t port, uint32_t v, int w)
     }
 }
 
+/* IP past the instruction's bytes so far (before what reads EIP) */
+static INLINE void sync(x86_t *c, const code_t *q)
+{
+    c->eip = EIP(q);
+}
+
 /* ---- Control transfer ---- */
 
 static INLINE void set_ip(x86_t *c, uint32_t ip)
@@ -1374,26 +1392,960 @@ static INLINE void jump(x86_t *c, code_t *q, uint32_t ip)
     set_ip(c, ip);
 }
 
-static void far_jump(x86_t *c, code_t *q, uint16_t cs, uint32_t ip)
+/* ---- Protected mode ----
+ *
+ * As on the 286 (x86.c), out of the run loops: segment loads, far
+ * transfers, interrupts and task switches check everything before they
+ * change anything, but a task switch, whose faults after the new task's
+ * registers are in belong to it. Descriptors are the 386's (a 286's has
+ * bytes 6-7 zero: the same reading); gates and TSSs of both kinds, a gate's
+ * kind deciding the size of what it pushes.
+ */
+
+typedef struct {
+    uint32_t addr;                  /* where it is (linear) */
+    uint32_t lo, hi;                /* its two doublewords */
+} desc_t;
+
+#define SEL(sel)    ((uint16_t)((sel) & 0xFFFC))
+#define A_DPL(a)    (((a) >> 5) & 3)
+#define IOPL(c)     (((c)->eflags >> 12) & 3)
+
+/* System descriptor types (access & 1F) */
+enum {
+    T_TSS16 = 0x01, T_LDT = 0x02, T_TSS16_BUSY = 0x03, T_CALL16 = 0x04, T_TASK = 0x05,
+    T_INT16 = 0x06, T_TRAP16 = 0x07, T_TSS32 = 0x09, T_TSS32_BUSY = 0x0B, T_CALL32 = 0x0C,
+    T_INT32 = 0x0E, T_TRAP32 = 0x0F,
+};
+
+enum { SW_JMP, SW_CALL, SW_IRET, SW_INT };
+
+static inline uint8_t d_acc(const desc_t *d)
 {
-    if (!PE(c)) {
-        const x86_seg_t *g = &c->seg[CS];
-        if (UNLIKELY(ip > g->rhi || ip < g->rlo)) {
-            fault(c, 13);           /* (CS as it was in the frame) */
+    return (uint8_t)(d->hi >> 8);
+}
+
+static inline uint32_t d_base(const desc_t *d)
+{
+    return (d->lo >> 16) | ((d->hi & 0xFF) << 16) | (d->hi & 0xFF000000);
+}
+
+/* The limit in bytes (G: 4 KB units) */
+static inline uint32_t d_limit(const desc_t *d)
+{
+    uint32_t l = (d->lo & 0xFFFF) | (d->hi & 0x000F0000);
+    return (d->hi & 0x00800000) ? (l << 12) | 0xFFF : l;
+}
+
+static inline bool d_big(const desc_t *d)
+{
+    return (d->hi >> 22) & 1;
+}
+
+/* Gates: selector, offset (32 bits for the 386's), the 386's kind */
+static inline uint16_t g_sel(const desc_t *d)
+{
+    return (uint16_t)(d->lo >> 16);
+}
+
+static inline bool g_386(const desc_t *d)
+{
+    return (d_acc(d) & 0x08) != 0;
+}
+
+static inline uint32_t g_off(const desc_t *d)
+{
+    return (d->lo & 0xFFFF) | (g_386(d) ? (d->hi & 0xFFFF0000) : 0);
+}
+
+static void read_desc_at(x86_t *c, uint32_t addr, desc_t *d)
+{
+    d->addr = addr;
+    d->lo = mem_rd32(c, addr);
+    d->hi = mem_rd32(c, addr + 4);
+}
+
+/* The descriptor a selector names, false beyond its table (the GDT, or the
+ * LDT: none if LDTR is null)
+ */
+static bool read_desc(x86_t *c, uint16_t sel, desc_t *d)
+{
+    uint32_t base, limit;
+    if (sel & 4) {
+        if (c->ldtr.rlo > c->ldtr.rhi) {
+            return false;
+        }
+        base = c->ldtr.base;
+        limit = c->ldtr.rhi;
+    } else {
+        base = c->gdtr.base;
+        limit = c->gdtr.limit;
+    }
+    uint32_t i = sel & 0xFFF8u;
+    if (i + 7 > limit) {
+        return false;
+    }
+    read_desc_at(c, base + i, d);
+    return true;
+}
+
+static void null_seg(x86_seg_t *g, uint16_t sel)
+{
+    g->sel = sel;
+    g->base = 0;
+    g->rlo = g->wlo = 1;            /* (no offset: every access faults) */
+    g->rhi = g->whi = 0;
+    g->access = 0;
+    g->big = false;
+    seg_stale(g);
+}
+
+/* A segment register's limits from a descriptor (not marked accessed) */
+static void seg_from_desc(x86_seg_t *g, uint16_t sel, const desc_t *d)
+{
+    const uint8_t a = d_acc(d);
+    const uint32_t lim = d_limit(d);
+    g->sel = sel;
+    g->base = d_base(d);
+    g->access = a;
+    g->big = d_big(d);
+    if ((a & (A_CODE | A_DOWN)) == A_DOWN) {
+        /* expand-down: above the limit, up to 64 KB or 4 GB (B) */
+        const uint32_t top = g->big ? 0xFFFFFFFF : 0xFFFF;
+        if (lim >= top) {
+            g->rlo = 1;
+            g->rhi = 0;
+        } else {
+            g->rlo = lim + 1;
+            g->rhi = top;
+        }
+    } else {
+        g->rlo = 0;
+        g->rhi = lim;
+    }
+    if (!(a & A_CODE) && (a & A_RW)) {
+        g->wlo = g->rlo;
+        g->whi = g->rhi;
+    } else {
+        g->wlo = 1;
+        g->whi = 0;
+    }
+    seg_stale(g);
+}
+
+/* A segment register from its descriptor, marked accessed */
+static void set_seg(x86_t *c, x86_seg_t *g, uint16_t sel, desc_t *d)
+{
+    if (!(d->hi & 0x100)) {
+        d->hi |= 0x100;
+        mem_wr8(c, d->addr + 5, d_acc(d));
+    }
+    seg_from_desc(g, sel, d);
+}
+
+/* CS, at privilege level rpl (the new CPL) */
+static void set_cs(x86_t *c, uint16_t sel, desc_t *d, int rpl)
+{
+    set_seg(c, &c->seg[CS], (uint16_t)(SEL(sel) | rpl), d);
+    c->cpl = (uint8_t)rpl;
+    c->win_n = 0;
+    c->resync = true;
+}
+
+/* n items of `size` bytes pushed below sp (popped from it) inside g's
+ * limits, the stack's width (16 or 32 bits) wrapping the offsets
+ */
+static bool push_room(const x86_seg_t *g, uint32_t sp, int n, int size, uint32_t mask)
+{
+    for (int i = 1; i <= n; i++) {
+        if (!inside((sp - (uint32_t)(i * size)) & mask, size, g->wlo, g->whi)) {
+            return false;
         }
     }
-    load_seg(c, CS, cs);
+    return true;
+}
+
+static bool pop_room(const x86_seg_t *g, uint32_t sp, int n, int size, uint32_t mask)
+{
+    for (int i = 0; i < n; i++) {
+        if (!inside((sp + (uint32_t)(i * size)) & mask, size, g->rlo, g->rhi)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline uint32_t stack_rdw(x86_t *c, uint32_t off, int size)
+{
+    return size == 4 ? mem_rd32(c, c->seg[SS].base + off) : mem_rd16(c, c->seg[SS].base + off);
+}
+
+static inline void base_wrw(x86_t *c, uint32_t base, uint32_t off, uint32_t v, int size)
+{
+    if (size == 4) {
+        mem_wr32(c, base + off, v);
+    } else {
+        mem_wr16(c, base + off, (uint16_t)v);
+    }
+}
+
+/* A selector checked as the stack for privilege level `level` (vec: 10
+ * from a TSS, 13 on a return)
+ */
+static void check_stack(x86_t *c, uint16_t sel, int level, int vec, desc_t *d)
+{
+    if (SEL(sel) == 0) {
+        fault_err(c, vec, 0);
+    }
+    if (!read_desc(c, sel, d) || (sel & 3) != level || A_DPL(d_acc(d)) != level ||
+        (d_acc(d) & (A_SEG | A_CODE | A_RW)) != (A_SEG | A_RW)) {
+        fault_err(c, vec, SEL(sel));
+    }
+    if (!(d_acc(d) & A_PRESENT)) {
+        fault_err(c, 12, SEL(sel));
+    }
+}
+
+/* A code segment to transfer to (vec: 13, or 10 in a task switch) */
+static void code_desc(x86_t *c, uint16_t sel, desc_t *d, int vec)
+{
+    if (SEL(sel) == 0) {
+        fault_err(c, vec, 0);
+    }
+    if (!read_desc(c, sel, d) || (d_acc(d) & (A_SEG | A_CODE)) != (A_SEG | A_CODE)) {
+        fault_err(c, vec, SEL(sel));
+    }
+}
+
+static void present(x86_t *c, const desc_t *d, uint16_t sel)
+{
+    if (!(d_acc(d) & A_PRESENT)) {
+        fault_err(c, 11, SEL(sel));
+    }
+}
+
+/* MOV, POP, LDS... (and x86_load_seg()) in protected mode. CS: as a far
+ * JMP to a code segment would load it (the BIOS's INT 15h AH=89h).
+ */
+static NOINLINE void pm_load_seg(x86_t *c, int s, uint16_t sel)
+{
+    x86_seg_t *g = &c->seg[s];
+    const int rpl = sel & 3, cpl = c->cpl;
+    desc_t d;
+    if (SEL(sel) == 0) {
+        if (s == SS || s == CS) {
+            fault(c, 13);
+        }
+        null_seg(g, sel);
+        return;
+    }
+    if (!read_desc(c, sel, &d)) {
+        fault_err(c, 13, SEL(sel));
+    }
+    const uint8_t a = d_acc(&d);
+    const int dpl = A_DPL(a);
+    if (s == CS) {
+        if ((a & (A_SEG | A_CODE)) != (A_SEG | A_CODE) ||
+            ((a & A_CONFORM) ? dpl > cpl : (rpl > cpl || dpl != cpl))) {
+            fault_err(c, 13, SEL(sel));
+        }
+        present(c, &d, sel);
+        set_cs(c, sel, &d, cpl);
+        return;
+    }
+    if (s == SS) {
+        if (rpl != cpl || dpl != cpl || (a & (A_SEG | A_CODE | A_RW)) != (A_SEG | A_RW)) {
+            fault_err(c, 13, SEL(sel));
+        }
+        if (!(a & A_PRESENT)) {
+            fault_err(c, 12, SEL(sel));
+        }
+    } else {
+        /* data, or readable code; DPL at least CPL and RPL but for conforming code */
+        if (!(a & A_SEG) || (a & (A_CODE | A_RW)) == A_CODE ||
+            ((a & (A_CODE | A_CONFORM)) != (A_CODE | A_CONFORM) && (rpl > dpl || cpl > dpl))) {
+            fault_err(c, 13, SEL(sel));
+        }
+        present(c, &d, sel);
+    }
+    set_seg(c, g, sel, &d);
+    c->clk += 16;
+}
+
+/* x86_load_seg() between runs (the BIOS, the debugger): no faults */
+static void pm_quiet_load_seg(x86_t *c, int s, uint16_t sel)
+{
+    desc_t d;
+    if (SEL(sel) != 0 && read_desc(c, sel, &d) && (d_acc(&d) & A_SEG)) {
+        if (s == CS) {
+            set_cs(c, sel, &d, sel & 3);
+        } else {
+            set_seg(c, &c->seg[s], sel, &d);
+        }
+    } else {
+        null_seg(&c->seg[s], sel);
+    }
+}
+
+/* Returning to an outer level: data segments the new CPL may not use go */
+static void null_outer(x86_t *c, int s)
+{
+    x86_seg_t *g = &c->seg[s];
+    bool conforming = (g->access & (A_SEG | A_CODE | A_CONFORM)) == (A_SEG | A_CODE | A_CONFORM);
+    if (!conforming && A_DPL(g->access) < c->cpl) {
+        null_seg(g, 0);
+    }
+}
+
+/* EFLAGS from POPF and IRET in protected mode: IOPL only at CPL 0, IF only
+ * at CPL up to IOPL; `mask` the bits the operand has (VM: V86 mode isn't
+ * there yet)
+ */
+static void set_pm_flags(x86_t *c, uint32_t f, uint32_t mask, int cpl)
+{
+    if (cpl > 0) {
+        mask &= ~(uint32_t)X86_IOPL;
+    }
+    if (cpl > (int)IOPL(c)) {
+        mask &= ~(uint32_t)IF;
+    }
+    set_eflags(c, f, mask & ~(uint32_t)X86_VM);
+}
+
+/* The TSS's stack for privilege level `level` */
+static void tss_stack(x86_t *c, int level, uint16_t *ss, uint32_t *sp)
+{
+    const bool t32 = (c->tr.access & 0x08) != 0;
+    const uint32_t at = t32 ? 4 + level * 8u : 2 + level * 4u;
+    if (at + (t32 ? 5u : 3u) > c->tr.rhi || c->tr.rlo > c->tr.rhi) {
+        fault_err(c, 10, SEL(c->tr.sel));
+    }
+    if (t32) {
+        *sp = mem_rd32(c, c->tr.base + at);
+        *ss = mem_rd16(c, c->tr.base + at + 4);
+    } else {
+        *sp = mem_rd16(c, c->tr.base + at);
+        *ss = mem_rd16(c, c->tr.base + at + 2);
+    }
+}
+
+static void load_ldt(x86_t *c, uint16_t sel, int vec)
+{
+    if (SEL(sel) == 0) {
+        null_seg(&c->ldtr, sel);    /* no LDT */
+        return;
+    }
+    desc_t d;
+    if ((sel & 4) || !read_desc(c, sel, &d) || (d_acc(&d) & 0x1F) != T_LDT) {
+        fault_err(c, vec, SEL(sel));
+    }
+    if (!(d_acc(&d) & A_PRESENT)) {
+        fault_err(c, vec == 13 ? 11 : 10, SEL(sel));
+    }
+    c->ldtr.sel = sel;
+    c->ldtr.base = d_base(&d);
+    c->ldtr.rlo = 0;
+    c->ldtr.rhi = d_limit(&d);
+    c->ldtr.access = d_acc(&d);
+}
+
+static void set_tr(x86_t *c, uint16_t sel, const desc_t *d)
+{
+    c->tr.sel = sel;
+    c->tr.base = d_base(d);
+    c->tr.rlo = 0;
+    c->tr.rhi = d_limit(d);
+    c->tr.access = d_acc(d);
+}
+
+/* A data segment (ES DS FS GS) from a task switch's TSS */
+static void task_data_seg(x86_t *c, int s, uint16_t sel, int cpl)
+{
+    if (SEL(sel) == 0) {
+        null_seg(&c->seg[s], sel);
+        return;
+    }
+    desc_t d;
+    if (!read_desc(c, sel, &d) || !(d_acc(&d) & A_SEG) || (d_acc(&d) & (A_CODE | A_RW)) == A_CODE) {
+        fault_err(c, 10, SEL(sel));
+    }
+    const int dpl = A_DPL(d_acc(&d));
+    if ((d_acc(&d) & (A_CODE | A_CONFORM)) != (A_CODE | A_CONFORM) && ((sel & 3) > dpl || cpl > dpl)) {
+        fault_err(c, 10, SEL(sel));
+    }
+    present(c, &d, sel);
+    set_seg(c, &c->seg[s], sel, &d);
+}
+
+/* A task switch to the TSS sel describes (JMP, CALL, IRET, an interrupt):
+ * the state into the current TSS (EIP: c->eip), in its format, then the
+ * new one's, in its. Faults after the new registers are in are the new
+ * task's.
+ */
+static NOINLINE void task_switch(x86_t *c, uint16_t sel, desc_t *d, int kind)
+{
+    const int type = d_acc(d) & 0x1F;
+    const bool n32 = type == T_TSS32 || type == T_TSS32_BUSY;
+    const bool busy_ok = type == T_TSS16_BUSY || type == T_TSS32_BUSY;
+    const bool free_ok = type == T_TSS16 || type == T_TSS32;
+    if ((sel & 4) || (kind == SW_IRET ? !busy_ok : !free_ok)) {
+        fault_err(c, kind == SW_IRET ? 10 : 13, SEL(sel));
+    }
+    present(c, d, sel);
+    if (d_limit(d) < (n32 ? 0x67u : 0x2Bu)) {
+        fault_err(c, 10, SEL(sel));
+    }
+    const bool o32 = (c->tr.access & 0x08) != 0;
+    if (c->tr.rlo > c->tr.rhi || c->tr.rhi < (o32 ? 0x5Fu : 0x29u)) {
+        fault_err(c, 10, SEL(c->tr.sel));       /* the current TSS can't hold the state */
+    }
+    const uint32_t ob = c->tr.base, nb = d_base(d);
+    uint32_t fl = x386_get_eflags(c) & ~(uint32_t)X86_RF;
+    if (kind == SW_IRET) {
+        fl &= ~(uint32_t)X86_NT;
+    }
+    if (o32) {
+        mem_wr32(c, ob + 0x20, c->eip);
+        mem_wr32(c, ob + 0x24, fl);
+        for (int i = 0; i < 8; i++) {
+            mem_wr32(c, ob + 0x28 + 4u * i, R32(i));
+        }
+        for (int s = 0; s < 6; s++) {
+            mem_wr16(c, ob + 0x48 + 4u * s, c->seg[s].sel);
+        }
+    } else {
+        mem_wr16(c, ob + 0x0E, (uint16_t)c->eip);
+        mem_wr16(c, ob + 0x10, (uint16_t)fl);
+        for (int i = 0; i < 8; i++) {
+            mem_wr16(c, ob + 0x12 + 2u * i, R16(i));
+        }
+        for (int s = 0; s < 4; s++) {
+            mem_wr16(c, ob + 0x22 + 2u * s, c->seg[s].sel);
+        }
+    }
+    if (kind == SW_JMP || kind == SW_IRET) {
+        desc_t od;
+        if (read_desc(c, c->tr.sel, &od)) {
+            mem_wr8(c, od.addr + 5, (uint8_t)(d_acc(&od) & ~0x02));  /* not busy */
+        }
+    }
+    if (kind == SW_CALL || kind == SW_INT) {
+        mem_wr16(c, nb, c->tr.sel);                 /* the back link */
+    }
+    if (kind != SW_IRET) {
+        d->hi |= 0x0200;
+        mem_wr8(c, d->addr + 5, d_acc(d));          /* busy */
+    }
+    set_tr(c, sel, d);
+    c->cr0 |= X86_CR0_TS;
+
+    /* The new task */
+    uint32_t nfl, nip;
+    uint16_t sels[6] = { 0 }, ldt;
+    if (n32) {
+        c->cr3 = mem_rd32(c, nb + 0x1C);
+        nip = mem_rd32(c, nb + 0x20);
+        nfl = mem_rd32(c, nb + 0x24);
+        for (int i = 0; i < 8; i++) {
+            R32(i) = mem_rd32(c, nb + 0x28 + 4u * i);
+        }
+        for (int s = 0; s < 6; s++) {
+            sels[s] = mem_rd16(c, nb + 0x48 + 4u * s);
+        }
+        ldt = mem_rd16(c, nb + 0x60);
+    } else {
+        nip = mem_rd16(c, nb + 0x0E);
+        nfl = mem_rd16(c, nb + 0x10);
+        for (int i = 0; i < 8; i++) {
+            R16(i) = mem_rd16(c, nb + 0x12 + 2u * i);
+        }
+        for (int s = 0; s < 4; s++) {
+            sels[s] = mem_rd16(c, nb + 0x22 + 2u * s);
+        }
+        ldt = mem_rd16(c, nb + 0x2A);
+    }
+    if (kind == SW_CALL || kind == SW_INT) {
+        nfl |= X86_NT;
+    }
+    c->eflags = 0x0002;
+    set_eflags(c, nfl, (n32 ? 0x00017FD5u : 0x7FD5u));
+    set_ip(c, nip);
+    c->eip0 = c->eip;
+    c->esp0 = ESP;
+    for (int s = 0; s < 6; s++) {
+        c->seg[s].sel = sels[s];
+    }
+    load_ldt(c, ldt, 10);
+    desc_t cd;
+    code_desc(c, sels[CS], &cd, 10);
+    const int rpl = sels[CS] & 3, dpl = A_DPL(d_acc(&cd));
+    if ((d_acc(&cd) & A_CONFORM) ? dpl > rpl : dpl != rpl) {
+        fault_err(c, 10, SEL(sels[CS]));
+    }
+    present(c, &cd, sels[CS]);
+    set_cs(c, sels[CS], &cd, rpl);
+    desc_t sd;
+    check_stack(c, sels[SS], rpl, 10, &sd);
+    set_seg(c, &c->seg[SS], sels[SS], &sd);
+    task_data_seg(c, ES, sels[ES], rpl);
+    task_data_seg(c, DS, sels[DS], rpl);
+    task_data_seg(c, FS, sels[FS], rpl);
+    task_data_seg(c, GS, sels[GS], rpl);
+    if (c->eip > c->seg[CS].rhi) {
+        fault(c, 13);
+    }
+}
+
+/* A task gate's (or a TSS descriptor's) task, for JMP, CALL and interrupts */
+static void task_gate(x86_t *c, const desc_t *gate, int kind)
+{
+    uint16_t sel = g_sel(gate);
+    desc_t d;
+    if ((sel & 4) || !read_desc(c, sel, &d)) {
+        fault_err(c, 13, SEL(sel));
+    }
+    task_switch(c, sel, &d, kind);
+}
+
+/* JMP far and CALL far in protected mode: to a code segment, through a
+ * call gate, or to a task. `call`: CS and the return EIP (`ret`) pushed,
+ * in the operand's size (a gate's: its own).
+ */
+static NOINLINE void pm_far(x86_t *c, uint16_t sel, uint32_t off, bool call, uint32_t ret, bool o32)
+{
+    const int cpl = c->cpl, rpl = sel & 3;
+    desc_t d;
+    if (SEL(sel) == 0) {
+        fault(c, 13);
+    }
+    if (!read_desc(c, sel, &d)) {
+        fault_err(c, 13, SEL(sel));
+    }
+    const uint8_t a = d_acc(&d);
+    const int dpl = A_DPL(a);
+    x86_seg_t *ss = &c->seg[SS];
+    const uint32_t mask = sp_mask(c);
+    if (a & A_SEG) {
+        if (!(a & A_CODE) || ((a & A_CONFORM) ? dpl > cpl : (rpl > cpl || dpl != cpl))) {
+            fault_err(c, 13, SEL(sel));
+        }
+        present(c, &d, sel);
+        const int size = o32 ? 4 : 2;
+        if (call && !push_room(ss, sp_get(c), 2, size, mask)) {
+            fault(c, 12);
+        }
+        if (off > d_limit(&d)) {
+            fault(c, 13);
+        }
+        if (call) {
+            uint32_t sp = sp_get(c);
+            base_wrw(c, ss->base, (sp - size) & mask, c->seg[CS].sel, size);
+            base_wrw(c, ss->base, (sp - 2 * size) & mask, ret, size);
+            sp_set(c, (sp - 2 * size) & mask);
+        }
+        set_cs(c, sel, &d, cpl);
+        set_ip(c, off);
+        c->clk += call ? 34 : 27;
+        return;
+    }
+    const int type = a & 0x1F;
+    if (type != T_CALL16 && type != T_CALL32 && type != T_TASK && type != T_TSS16 && type != T_TSS32) {
+        fault_err(c, 13, SEL(sel));
+    }
+    if (dpl < cpl || dpl < rpl) {
+        fault_err(c, 13, SEL(sel));
+    }
+    present(c, &d, sel);
+    if (type == T_TASK || type == T_TSS16 || type == T_TSS32) {
+        c->eip = ret;
+        if (type == T_TASK) {
+            task_gate(c, &d, call ? SW_CALL : SW_JMP);
+        } else {
+            task_switch(c, sel, &d, call ? SW_CALL : SW_JMP);
+        }
+        c->clk += 300;
+        return;
+    }
+    /* The call gate's code segment */
+    const uint16_t tsel = g_sel(&d);
+    const uint32_t toff = g_off(&d);
+    const int size = g_386(&d) ? 4 : 2;
+    desc_t t;
+    code_desc(c, tsel, &t, 13);
+    const int tdpl = A_DPL(d_acc(&t));
+    const bool conforming = d_acc(&t) & A_CONFORM;
+    if (call ? tdpl > cpl : (conforming ? tdpl > cpl : tdpl != cpl)) {
+        fault_err(c, 13, SEL(tsel));
+    }
+    present(c, &t, tsel);
+    if (!call || conforming || tdpl == cpl) {
+        if (call && !push_room(ss, sp_get(c), 2, size, mask)) {
+            fault(c, 12);
+        }
+        if (toff > d_limit(&t)) {
+            fault(c, 13);
+        }
+        if (call) {
+            uint32_t sp = sp_get(c);
+            base_wrw(c, ss->base, (sp - size) & mask, c->seg[CS].sel, size);
+            base_wrw(c, ss->base, (sp - 2 * size) & mask, ret, size);
+            sp_set(c, (sp - 2 * size) & mask);
+        }
+        set_cs(c, tsel, &t, cpl);
+        set_ip(c, toff);
+        c->clk += call ? 52 : 45;
+        return;
+    }
+    /* To a more privileged level: its stack from the TSS, the parameters
+     * (the gate's count, in its units) copied over
+     */
+    uint16_t nss;
+    uint32_t nsp;
+    tss_stack(c, tdpl, &nss, &nsp);
+    desc_t sd;
+    check_stack(c, nss, tdpl, 10, &sd);
+    const int count = d.hi & 0x1F;
+    x86_seg_t ns;
+    seg_from_desc(&ns, nss, &sd);
+    const uint32_t nmask = ns.big ? 0xFFFFFFFF : 0xFFFF;
+    if (!push_room(&ns, nsp, 4 + count, size, nmask)) {
+        fault_err(c, 12, SEL(nss));
+    }
+    const uint32_t osp = sp_get(c);
+    if (!pop_room(ss, osp, count, size, mask)) {
+        fault(c, 12);
+    }
+    if (toff > d_limit(&t)) {
+        fault(c, 13);
+    }
+    uint32_t params[32];
+    for (int i = 0; i < count; i++) {
+        params[i] = stack_rdw(c, (osp + (uint32_t)(i * size)) & mask, size);
+    }
+    const uint16_t oss = ss->sel, ocs = c->seg[CS].sel;
+    const uint32_t nb = ns.base;
+    uint32_t p = nsp;
+    p = (p - size) & nmask; base_wrw(c, nb, p, oss, size);
+    p = (p - size) & nmask; base_wrw(c, nb, p, osp, size);
+    for (int i = count - 1; i >= 0; i--) {
+        p = (p - size) & nmask;
+        base_wrw(c, nb, p, params[i], size);
+    }
+    p = (p - size) & nmask; base_wrw(c, nb, p, ocs, size);
+    p = (p - size) & nmask; base_wrw(c, nb, p, ret, size);
+    set_seg(c, ss, nss, &sd);
+    sp_set(c, p);
+    set_cs(c, tsel, &t, tdpl);
+    set_ip(c, toff);
+    c->clk += 86 + 4 * count;
+}
+
+/* The return CS checked (RETF, IRET): its descriptor */
+static void return_cs(x86_t *c, uint16_t csel, desc_t *d)
+{
+    code_desc(c, csel, d, 13);
+    const int rpl = csel & 3, dpl = A_DPL(d_acc(d));
+    if (rpl < c->cpl || ((d_acc(d) & A_CONFORM) ? dpl > rpl : dpl != rpl)) {
+        fault_err(c, 13, SEL(csel));
+    }
+    present(c, d, csel);
+}
+
+/* RETF n and IRET in protected mode, in the operand's size */
+static NOINLINE void pm_return(x86_t *c, uint16_t imm, bool iret, bool o32)
+{
+    x86_seg_t *ss = &c->seg[SS];
+    if (iret && (c->eflags & X86_NT)) {
+        /* Back to the task that called this one */
+        uint16_t link = mem_rd16(c, c->tr.base);
+        desc_t d;
+        if ((link & 4) || !read_desc(c, link, &d)) {
+            fault_err(c, 10, SEL(link));
+        }
+        task_switch(c, link, &d, SW_IRET);
+        c->clk += 300;
+        return;
+    }
+    const int size = o32 ? 4 : 2, n = iret ? 3 : 2;
+    const uint32_t mask = sp_mask(c), sp = sp_get(c);
+    if (!pop_room(ss, sp, n, size, mask)) {
+        fault(c, 12);
+    }
+    uint32_t ip = stack_rdw(c, sp, size);
+    const uint16_t csel = (uint16_t)stack_rdw(c, (sp + size) & mask, size);
+    const uint32_t fl = iret ? stack_rdw(c, (sp + 2 * size) & mask, size) : 0;
+    desc_t d;
+    return_cs(c, csel, &d);
+    const int cpl = c->cpl, rpl = csel & 3;
+    const uint32_t fmask = o32 ? 0x00017FD5u : 0x7FD5u;
+    if (rpl == cpl) {
+        if (ip > d_limit(&d)) {
+            fault(c, 13);
+        }
+        sp_set(c, (sp + (uint32_t)(n * size) + imm) & mask);
+        set_cs(c, csel, &d, rpl);
+        set_ip(c, ip);
+        if (iret) {
+            set_pm_flags(c, fl, fmask, cpl);
+        }
+        c->clk += iret ? 38 : 32;
+        return;
+    }
+    /* To an outer level: its SS:ESP from the stack too */
+    const uint32_t at = (sp + (uint32_t)(n * size) + imm) & mask;
+    if (!pop_room(ss, at, 2, size, mask)) {
+        fault(c, 12);
+    }
+    const uint32_t nsp = stack_rdw(c, at, size);
+    const uint16_t nss = (uint16_t)stack_rdw(c, (at + size) & mask, size);
+    desc_t sd;
+    check_stack(c, nss, rpl, 13, &sd);
+    if (ip > d_limit(&d)) {
+        fault(c, 13);
+    }
+    if (iret) {
+        set_pm_flags(c, fl, fmask, cpl);
+    }
+    set_cs(c, csel, &d, rpl);
+    set_seg(c, ss, nss, &sd);
+    sp_set(c, ss->big ? nsp + (iret ? 0 : imm) : (uint16_t)(nsp + (iret ? 0 : imm)));
+    set_ip(c, ip);
+    null_outer(c, ES);
+    null_outer(c, DS);
+    null_outer(c, FS);
+    null_outer(c, GS);
+    c->clk += 68;
+}
+
+/* An interrupt in protected mode, through the IDT's gate: software ones
+ * (INT n, INT 3, INTO) check the gate's DPL; exceptions may push an error
+ * code. The return EIP is c->eip; what's pushed is the gate's size.
+ */
+static NOINLINE void pm_interrupt(x86_t *c, uint8_t n, bool soft, bool has_error, uint16_t error)
+{
+    const uint16_t idt_err = (uint16_t)(n * 8 + 2);
+    if (n * 8u + 7 > c->idtr.limit) {
+        fault_err(c, 13, idt_err);
+    }
+    desc_t g;
+    read_desc_at(c, c->idtr.base + n * 8u, &g);
+    const int type = d_acc(&g) & 0x1F, cpl = c->cpl;
+    if (type != T_TASK && type != T_INT16 && type != T_TRAP16 && type != T_INT32 && type != T_TRAP32) {
+        fault_err(c, 13, idt_err);
+    }
+    if (soft && A_DPL(d_acc(&g)) < cpl) {
+        fault_err(c, 13, idt_err);
+    }
+    if (!(d_acc(&g) & A_PRESENT)) {
+        fault_err(c, 11, idt_err);
+    }
+    if (type == T_TASK) {
+        task_gate(c, &g, SW_INT);
+        if (has_error) {
+            push(c, error, (c->tr.access & 0x08) != 0);
+        }
+        c->clk += 300;
+        return;
+    }
+    const uint16_t tsel = g_sel(&g);
+    const uint32_t toff = g_off(&g);
+    const int size = g_386(&g) ? 4 : 2;
+    desc_t t;
+    code_desc(c, tsel, &t, 13);
+    const int tdpl = A_DPL(d_acc(&t));
+    if (tdpl > cpl) {
+        fault_err(c, 13, SEL(tsel));
+    }
+    present(c, &t, tsel);
+    const uint32_t fl = x386_get_eflags(c);
+    const int items = 3 + (has_error ? 1 : 0);
+    x86_seg_t *ss = &c->seg[SS];
+    if ((d_acc(&t) & A_CONFORM) || tdpl == cpl) {
+        const uint32_t mask = sp_mask(c), sp = sp_get(c);
+        if (!push_room(ss, sp, items, size, mask)) {
+            fault(c, 12);
+        }
+        if (toff > d_limit(&t)) {
+            fault(c, 13);
+        }
+        uint32_t p = sp;
+        p = (p - size) & mask; base_wrw(c, ss->base, p, fl, size);
+        p = (p - size) & mask; base_wrw(c, ss->base, p, c->seg[CS].sel, size);
+        p = (p - size) & mask; base_wrw(c, ss->base, p, c->eip, size);
+        if (has_error) {
+            p = (p - size) & mask;
+            base_wrw(c, ss->base, p, error, size);
+        }
+        sp_set(c, p);
+        set_cs(c, tsel, &t, cpl);
+        c->clk += 59;
+    } else {
+        uint16_t nss;
+        uint32_t nsp;
+        tss_stack(c, tdpl, &nss, &nsp);
+        desc_t sd;
+        check_stack(c, nss, tdpl, 10, &sd);
+        x86_seg_t ns;
+        seg_from_desc(&ns, nss, &sd);
+        const uint32_t nmask = ns.big ? 0xFFFFFFFF : 0xFFFF;
+        if (!push_room(&ns, nsp, items + 2, size, nmask)) {
+            fault_err(c, 12, SEL(nss));
+        }
+        if (toff > d_limit(&t)) {
+            fault(c, 13);
+        }
+        const uint32_t nb = ns.base;
+        uint32_t p = nsp;
+        p = (p - size) & nmask; base_wrw(c, nb, p, ss->sel, size);
+        p = (p - size) & nmask; base_wrw(c, nb, p, ESP & sp_mask(c), size);
+        p = (p - size) & nmask; base_wrw(c, nb, p, fl, size);
+        p = (p - size) & nmask; base_wrw(c, nb, p, c->seg[CS].sel, size);
+        p = (p - size) & nmask; base_wrw(c, nb, p, c->eip, size);
+        if (has_error) {
+            p = (p - size) & nmask;
+            base_wrw(c, nb, p, error, size);
+        }
+        set_seg(c, ss, nss, &sd);
+        sp_set(c, p);
+        set_cs(c, tsel, &t, tdpl);
+        c->clk += 99;
+    }
+    c->eflags &= ~(uint32_t)(TF | X86_NT | X86_RF | X86_VM);
+    if (type == T_INT16 || type == T_INT32) {
+        c->eflags &= ~(uint32_t)IF;
+    }
+    set_ip(c, toff);
+}
+
+/* I/O in protected mode with CPL above IOPL: the 386 TSS's bitmap allows
+ * the port's bytes, or #GP
+ */
+static NOINLINE void io_check_slow(x86_t *c, uint16_t port, int bytes)
+{
+    const int type = c->tr.access & 0x1F;
+    if ((type != T_TSS32 && type != T_TSS32_BUSY) || c->tr.rhi < 0x67) {
+        fault(c, 13);
+    }
+    const uint32_t base = mem_rd16(c, c->tr.base + 0x66);
+    const uint32_t at = base + port / 8u;
+    if (at + 1 > c->tr.rhi) {
+        fault(c, 13);
+    }
+    const uint32_t bits = mem_rd16(c, c->tr.base + at);
+    if (bits & (((1u << bytes) - 1) << (port & 7))) {
+        fault(c, 13);
+    }
+}
+
+#define IO_CHECK(c, port, bytes) \
+    do { if (UNLIKELY(PE(c)) && (c)->cpl > IOPL(c)) io_check_slow(c, port, bytes); } while (0)
+
+/* CLI, STI: CPL up to IOPL */
+static INLINE void iopl_check(x86_t *c)
+{
+    if (UNLIKELY(PE(c)) && c->cpl > IOPL(c)) {
+        fault(c, 13);
+    }
+}
+
+/* The system instructions: CPL 0 in protected mode */
+static INLINE void cpl0(x86_t *c)
+{
+    if (UNLIKELY(PE(c)) && c->cpl != 0) {
+        fault(c, 13);
+    }
+}
+
+/* LAR, LSL, VERR, VERW: the descriptor if the selector may see it (ZF) */
+static bool visible(x86_t *c, uint16_t sel, desc_t *d, int which)
+{
+    if (SEL(sel) == 0 || !read_desc(c, sel, d)) {
+        return false;
+    }
+    const uint8_t a = d_acc(d);
+    if (a & A_SEG) {
+        bool conforming = (a & (A_CODE | A_CONFORM)) == (A_CODE | A_CONFORM);
+        if (!conforming && (A_DPL(a) < c->cpl || A_DPL(a) < (sel & 3))) {
+            return false;
+        }
+        switch (which) {
+        case 2: return !(a & A_CODE) || (a & A_RW);                 /* VERR */
+        case 3: return !(a & A_CODE) && (a & A_RW);                 /* VERW */
+        default: return true;
+        }
+    }
+    if (which >= 2 || A_DPL(a) < c->cpl || A_DPL(a) < (sel & 3)) {
+        return false;
+    }
+    switch (a & 0x1F) {
+    case T_TSS16: case T_LDT: case T_TSS16_BUSY: case T_TSS32: case T_TSS32_BUSY:
+        return true;                                                /* LAR, LSL */
+    case T_CALL16: case T_TASK: case T_CALL32:
+        return which == 0;                                          /* LAR */
+    default:
+        return false;
+    }
+}
+
+static void ltr(x86_t *c, uint16_t sel)
+{
+    desc_t d;
+    if (SEL(sel) == 0) {
+        fault(c, 13);
+    }
+    if ((sel & 4) || !read_desc(c, sel, &d) || ((d_acc(&d) & 0x1F) != T_TSS16 && (d_acc(&d) & 0x1F) != T_TSS32)) {
+        fault_err(c, 13, SEL(sel));
+    }
+    present(c, &d, sel);
+    d.hi |= 0x0200;                 /* busy */
+    mem_wr8(c, d.addr + 5, d_acc(&d));
+    set_tr(c, sel, &d);
+}
+
+/* Far transfers in either mode */
+static void far_jump(x86_t *c, code_t *q, uint16_t cs, uint32_t ip, bool o32)
+{
+    if (PE(c)) {
+        sync(c, q);
+        pm_far(c, cs, ip, false, c->eip, o32);
+        return;
+    }
+    const x86_seg_t *g = &c->seg[CS];
+    if (UNLIKELY(ip > g->rhi || ip < g->rlo)) {
+        fault(c, 13);               /* (CS as it was in the frame) */
+    }
+    real_seg(c, CS, cs);
     jump(c, q, ip);
 }
 
-/* Interrupt n, real mode: FLAGS, CS and IP (16 bits each) on the stack,
+static void far_call(x86_t *c, code_t *q, uint16_t cs, uint32_t ip, bool o32)
+{
+    sync(c, q);
+    if (PE(c)) {
+        pm_far(c, cs, ip, true, c->eip, o32);
+        return;
+    }
+    const x86_seg_t *g = &c->seg[CS];
+    if (UNLIKELY(ip > g->rhi || ip < g->rlo)) {
+        fault(c, 13);
+    }
+    const uint16_t ocs = c->seg[CS].sel;
+    const uint32_t oip = c->eip;
+    push(c, ocs, o32);
+    push(c, oip, o32);
+    real_seg(c, CS, cs);
+    jump(c, q, ip);
+}
+
+/* Interrupt n: real mode's FLAGS, CS and IP (16 bits each) on the stack,
  * IF, TF and RF off, the vector from IDTR's table (beyond its limit:
- * interrupt 8, and then a shutdown)
+ * interrupt 8, and then a shutdown); protected mode's through the IDT
  */
 static NOINLINE void interrupt(x86_t *c, uint8_t n)
 {
-    if (UNLIKELY(PE(c))) {
-        fault(c, 13);               /* (protected mode comes later) */
+    if (PE(c)) {
+        pm_interrupt(c, n, false, false, 0);
+        return;
     }
     if (c->in_run && n * 4u + 3 > c->idtr.limit) {
         fault(c, 8);
@@ -1409,15 +2361,19 @@ static NOINLINE void interrupt(x86_t *c, uint8_t n)
     set_ip(c, ip);
 }
 
-void x386_interrupt(x86_t *c, uint8_t n)
+/* INT n, INT 3, INTO: protected mode checks the gate's DPL */
+static NOINLINE void soft_interrupt(x86_t *c, uint8_t n)
 {
+    if (PE(c)) {
+        pm_interrupt(c, n, true, false, 0);
+        return;
+    }
     interrupt(c, n);
 }
 
-/* IP past the instruction's bytes so far (before what reads EIP) */
-static INLINE void sync(x86_t *c, const code_t *q)
+void x386_interrupt(x86_t *c, uint8_t n)
 {
-    c->eip = EIP(q);
+    interrupt(c, n);
 }
 
 /* ---- String instructions ---- */
@@ -1564,7 +2520,16 @@ static void bit_op(x86_t *c, const modrm_t *m, int op, uint32_t bit, bool imm, i
 static void set_cr0(x86_t *c, uint32_t v)
 {
     /* PE MP EM TS ET and PG; the reserved bits as they read */
+    const uint32_t was = c->cr0;
     c->cr0 = (c->cr0 & 0x7FFFFFE0) | (v & 0x8000001F);
+    if (!(c->cr0 & X86_CR0_PE)) {
+        c->cpl = 0;                 /* real mode again: the segments keep their caches */
+    }
+    if ((was ^ c->cr0) & X86_CR0_PE) {
+        for (int s = 0; s < 6; s++) {
+            seg_stale(&c->seg[s]);  /* (real mode: limits only) */
+        }
+    }
     c->win_n = 0;
     c->resync = true;
 }
@@ -1817,8 +2782,22 @@ dispatch:
         c->clk += 10;
         break;
     }
-    case 0x63:                                      /* ARPL: not in real mode */
-        undefined(c);
+    case 0x63: {                                    /* ARPL: protected mode */
+        if (!PE(c) || lock) {
+            undefined(c);
+        }
+        decode(c, q, &m, so, a32);
+        uint16_t d = (uint16_t)get_rm(c, &m, 1), sr = R16(m.reg);
+        materialize(c);
+        if ((d & 3) < (sr & 3)) {
+            set_rm(c, &m, (uint16_t)((d & ~3) | (sr & 3)), 1);
+            c->eflags |= ZF;
+        } else {
+            c->eflags &= ~(uint32_t)ZF;
+        }
+        c->clk += 20;
+        break;
+    }
     case 0x68:
         if (lock) {
             undefined(c);
@@ -1848,6 +2827,7 @@ dispatch:
         if (lock) {
             undefined(c);
         }
+        IO_CHECK(c, DX, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         string_op(c, op, rep, so, (op & 1) ? OW : 0, a32);
         break;
@@ -2029,12 +3009,7 @@ dispatch:
         }
         uint32_t ip = fetchw(c, q, o32);
         uint16_t cs = fetch16(c, q);
-        sync(c, q);
-        uint16_t ocs = c->seg[CS].sel;
-        uint32_t oip = c->eip;
-        push(c, ocs, o32);
-        push(c, oip, o32);
-        far_jump(c, q, cs, ip);
+        far_call(c, q, cs, ip, o32);
         c->clk += 17;
         break;
     }
@@ -2059,7 +3034,11 @@ dispatch:
             undefined(c);
         }
         v = pop(c, o32);
-        set_eflags(c, v, 0x7FD5);
+        if (PE(c)) {
+            set_pm_flags(c, v, 0x7FD5, c->cpl);
+        } else {
+            set_eflags(c, v, 0x7FD5);
+        }
         c->clk += 5;
         break;
     case 0x9E:                                      /* SAHF */
@@ -2221,10 +3200,16 @@ dispatch:
             undefined(c);
         }
         uint16_t n = op == 0xCA ? fetch16(c, q) : 0;
+        if (PE(c)) {
+            sync(c, q);
+            pm_return(c, n, false, o32);
+            c->clk += 18;
+            break;
+        }
         uint32_t sp = sp_get(c), sz = o32 ? 4 : 2;
         uint32_t ip = rdw(c, SS, sp, OW);
         uint16_t cs = (uint16_t)rdw(c, SS, (sp + sz) & sp_mask(c), OW);     /* (a doubleword's slot) */
-        far_jump(c, q, cs, o32 ? ip : ip & 0xFFFF);
+        far_jump(c, q, cs, o32 ? ip : ip & 0xFFFF, o32);
         sp_set(c, (sp + 2 * sz + n) & sp_mask(c));
         c->clk += 18;
         break;
@@ -2234,7 +3219,7 @@ dispatch:
             undefined(c);
         }
         sync(c, q);
-        interrupt(c, 3);
+        soft_interrupt(c, 3);
         c->clk += 33;
         break;
     case 0xCD: {
@@ -2243,7 +3228,7 @@ dispatch:
         }
         uint8_t n = fetch8(c, q);
         sync(c, q);
-        interrupt(c, n);
+        soft_interrupt(c, n);
         c->clk += 37;
         break;
     }
@@ -2253,7 +3238,7 @@ dispatch:
         }
         if (get_of(c)) {
             sync(c, q);
-            interrupt(c, 4);
+            soft_interrupt(c, 4);
             c->clk += 35;
         } else {
             c->clk += 3;
@@ -2263,6 +3248,12 @@ dispatch:
         if (lock) {
             undefined(c);
         }
+        if (PE(c)) {
+            sync(c, q);
+            pm_return(c, 0, true, o32);
+            c->clk += 22;
+            break;
+        }
         uint32_t sp = sp_get(c), sz = o32 ? 4 : 2;
         uint32_t ip = rdw(c, SS, sp, OW);
         uint16_t cs = (uint16_t)rdw(c, SS, (sp + sz) & sp_mask(c), OW);
@@ -2270,7 +3261,7 @@ dispatch:
         if (!o32) {
             ip &= 0xFFFF;
         }
-        far_jump(c, q, cs, ip);
+        far_jump(c, q, cs, ip, o32);
         sp_set(c, (sp + 3 * sz) & sp_mask(c));
         set_eflags(c, f, o32 ? 0x7FD5 | X86_RF : 0x7FD5);
         c->clk += 22;
@@ -2369,6 +3360,7 @@ dispatch:
             undefined(c);
         }
         uint8_t port = fetch8(c, q);
+        IO_CHECK(c, port, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         reg_set(c, 0, in_w(c, port, (op & 1) ? OW : 0), (op & 1) ? OW : 0);
         c->clk += 12;
@@ -2379,6 +3371,7 @@ dispatch:
             undefined(c);
         }
         uint8_t port = fetch8(c, q);
+        IO_CHECK(c, port, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         out_w(c, port, reg_get(c, 0, (op & 1) ? OW : 0), (op & 1) ? OW : 0);
         c->clk += 10;
@@ -2419,8 +3412,7 @@ dispatch:
         }
         uint32_t ip = fetchw(c, q, o32);
         uint16_t cs = fetch16(c, q);
-        sync(c, q);
-        far_jump(c, q, cs, ip);
+        far_jump(c, q, cs, ip, o32);
         c->clk += 12;
         break;
     }
@@ -2438,6 +3430,7 @@ dispatch:
         if (lock) {
             undefined(c);
         }
+        IO_CHECK(c, DX, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         reg_set(c, 0, in_w(c, DX, (op & 1) ? OW : 0), (op & 1) ? OW : 0);
         c->clk += 13;
@@ -2446,6 +3439,7 @@ dispatch:
         if (lock) {
             undefined(c);
         }
+        IO_CHECK(c, DX, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         out_w(c, DX, reg_get(c, 0, (op & 1) ? OW : 0), (op & 1) ? OW : 0);
         c->clk += 11;
@@ -2461,6 +3455,7 @@ dispatch:
         if (lock) {
             undefined(c);
         }
+        cpl0(c);
         c->halted = true;
         c->clk += 5;
         break;
@@ -2510,6 +3505,7 @@ dispatch:
         if (lock) {
             undefined(c);
         }
+        iopl_check(c);
         c->eflags &= ~(uint32_t)IF;
         c->clk += 3;
         break;
@@ -2517,6 +3513,7 @@ dispatch:
         if (lock) {
             undefined(c);
         }
+        iopl_check(c);
         if (!(c->eflags & IF)) {
             c->inhibit = true;
         }
@@ -2577,12 +3574,7 @@ dispatch:
             }
             uint32_t ip = rdw(c, m.seg, m.off, OW);
             uint16_t cs = rd16(c, m.seg, a32 ? m.off + (o32 ? 4 : 2) : (m.off + (o32 ? 4 : 2)) & 0xFFFF);
-            sync(c, q);
-            uint16_t ocs = c->seg[CS].sel;
-            uint32_t oip = c->eip;
-            push(c, ocs, o32);
-            push(c, oip, o32);
-            far_jump(c, q, cs, o32 ? ip : ip & 0xFFFF);
+            far_call(c, q, cs, o32 ? ip : ip & 0xFFFF, o32);
             c->clk += 22;
             break;
         }
@@ -2599,8 +3591,7 @@ dispatch:
             }
             uint32_t ip = rdw(c, m.seg, m.off, OW);
             uint16_t cs = rd16(c, m.seg, a32 ? m.off + (o32 ? 4 : 2) : (m.off + (o32 ? 4 : 2)) & 0xFFFF);
-            sync(c, q);
-            far_jump(c, q, cs, o32 ? ip : ip & 0xFFFF);
+            far_jump(c, q, cs, o32 ? ip : ip & 0xFFFF, o32);
             c->clk += 12;
             break;
         }
@@ -2634,8 +3625,37 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
         undefined(c);
     }
     switch (op) {
-    case 0x00:                                      /* group 6: not in real mode */
-        undefined(c);
+    case 0x00:                                      /* group 6: protected mode */
+        if (!PE(c)) {
+            undefined(c);
+        }
+        decode(c, q, &m, so, a32);
+        switch (m.reg) {
+        case 0:                                     /* SLDT */
+            set_rm(c, &m, c->ldtr.sel, m.mod == 3 ? OW : 1);
+            break;
+        case 1:                                     /* STR */
+            set_rm(c, &m, c->tr.sel, m.mod == 3 ? OW : 1);
+            break;
+        case 2:                                     /* LLDT */
+            cpl0(c);
+            load_ldt(c, (uint16_t)get_rm(c, &m, 1), 13);
+            break;
+        case 3:                                     /* LTR */
+            cpl0(c);
+            ltr(c, (uint16_t)get_rm(c, &m, 1));
+            break;
+        case 4: case 5: {                           /* VERR, VERW */
+            desc_t d;
+            bool ok = visible(c, (uint16_t)get_rm(c, &m, 1), &d, m.reg == 4 ? 2 : 3);
+            set_flag(c, ZF, ok);
+            break;
+        }
+        default:
+            undefined(c);
+        }
+        c->clk += 20;
+        break;
     case 0x01:                                      /* group 7 */
         decode(c, q, &m, so, a32);
         switch (m.reg) {
@@ -2655,6 +3675,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             if (m.mod == 3) {
                 undefined(c);
             }
+            cpl0(c);
             uint16_t limit = rd16(c, m.seg, m.off);
             uint32_t base = rd32(c, m.seg, a32 ? m.off + 2 : (m.off + 2) & 0xFFFF);
             if (!o32) {
@@ -2679,6 +3700,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             c->clk += 2;
             break;
         case 6: {                                   /* LMSW: PE can't be cleared by it */
+            cpl0(c);
             uint16_t w = (uint16_t)get_rm(c, &m, 1);
             set_cr0(c, (c->cr0 & ~0xEu) | (w & 0xF) | (c->cr0 & X86_CR0_PE));
             c->clk += 10;
@@ -2688,15 +3710,29 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             undefined(c);
         }
         break;
-    case 0x02: case 0x03:                           /* LAR, LSL: not in real mode */
-        undefined(c);
+    case 0x02: case 0x03: {                         /* LAR, LSL: protected mode */
+        if (!PE(c)) {
+            undefined(c);
+        }
+        decode(c, q, &m, so, a32);
+        desc_t d;
+        bool ok = visible(c, (uint16_t)get_rm(c, &m, 1), &d, op == 0x02 ? 0 : 1);
+        if (ok) {
+            reg_set(c, m.reg, op == 0x02 ? (d.hi & 0x00FFFF00) : d_limit(&d), OW);
+        }
+        set_flag(c, ZF, ok);
+        c->clk += 20;
+        break;
+    }
     case 0x06:                                      /* CLTS */
+        cpl0(c);
         c->cr0 &= ~(uint32_t)X86_CR0_TS;
         c->clk += 5;
         break;
     case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x26: {   /* MOV CRn/DRn/TRn */
         uint8_t b = fetch8(c, q);
         int reg = (b >> 3) & 7, rm = b & 7;      /* (the mod bits ignored: always registers) */
+        cpl0(c);
         switch (op) {
         case 0x20:
             switch (reg) {
@@ -2901,12 +3937,20 @@ static void deliver_fault(x86_t *c)
         }
         return;
     }
+    bool has_error = c->fault_has_error;
+    uint16_t error = c->fault_error;
     if (c->faulting == 1) {
         vector = 8;
+        has_error = PE(c);
+        error = 0;
     }
     c->faulting++;
     c->ext = true;
-    interrupt(c, (uint8_t)vector);
+    if (PE(c)) {
+        pm_interrupt(c, (uint8_t)vector, false, has_error, error);
+    } else {
+        interrupt(c, (uint8_t)vector);
+    }
     c->ext = false;
     c->faulting = 0;
 }
@@ -3048,6 +4092,10 @@ void x386_reset(x86_t *c)
 
 void x386_load_seg(x86_t *c, int s, uint16_t sel)
 {
+    if (PE(c) && !c->in_run) {
+        pm_quiet_load_seg(c, s, sel);
+        return;
+    }
     load_seg(c, s, sel);
 }
 
