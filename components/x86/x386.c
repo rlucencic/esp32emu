@@ -276,10 +276,24 @@ static NOINLINE void bus_wr8(x86_t *c, uint32_t lin, uint8_t v)
     c->bus.write(c->bus.ctx, lin, v);
 }
 
+/* A physical address's page table entry. The table covers 16 MB; past it
+ * (the 386DX's 32-bit bus) is the bus's, nothing on the AT, but for the
+ * top 64 KB of 4 GB, where its reset begins: the machine's 64 KB below
+ * 16 MB, its ROM's copy for the 286's reset
+ */
+static INLINE uintptr_t page_entry(const x86_t *c, uint32_t a)
+{
+    uint32_t i = a >> X86_PAGE_SHIFT;
+    if (LIKELY(i < X86_PAGES)) {
+        return c->page[i];
+    }
+    return a >= 0xFFFF0000u ? c->page[i & (X86_PAGES - 1)] : (uintptr_t)(X86_NO_READ | X86_NO_WRITE);
+}
+
 static INLINE uint8_t phys_rd8(x86_t *c, uint32_t lin)
 {
     lin &= c->addr_mask;
-    uintptr_t e = c->page[(lin >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
+    uintptr_t e = page_entry(c, lin);
     if (LIKELY(!(e & X86_NO_READ))) {
         return ((const uint8_t *)(e & ~(uintptr_t)0xFFF))[lin & 0xFFF];
     }
@@ -289,7 +303,7 @@ static INLINE uint8_t phys_rd8(x86_t *c, uint32_t lin)
 static INLINE void phys_wr8(x86_t *c, uint32_t lin, uint8_t v)
 {
     lin &= c->addr_mask;
-    uintptr_t e = c->page[(lin >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
+    uintptr_t e = page_entry(c, lin);
     if (LIKELY(!(e & X86_NO_WRITE))) {
         ((uint8_t *)(e & ~(uintptr_t)0xFFF))[lin & 0xFFF] = v;
         return;
@@ -317,7 +331,7 @@ static INLINE uint16_t phys_rd16(x86_t *c, uint32_t lin)
 {
     uint32_t a = lin & c->addr_mask;
     if (LIKELY((a & 0xFFF) <= 0xFFE)) {
-        uintptr_t e = c->page[(a >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
+        uintptr_t e = page_entry(c, a);
         if (LIKELY(!(e & X86_NO_READ))) {
             const uint8_t *p = (const uint8_t *)(e & ~(uintptr_t)0xFFF) + (a & 0xFFF);
             return (uint16_t)(p[0] | p[1] << 8);
@@ -330,7 +344,7 @@ static INLINE uint32_t phys_rd32(x86_t *c, uint32_t lin)
 {
     uint32_t a = lin & c->addr_mask;
     if (LIKELY((a & 0xFFF) <= 0xFFC)) {
-        uintptr_t e = c->page[(a >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
+        uintptr_t e = page_entry(c, a);
         if (LIKELY(!(e & X86_NO_READ))) {
             const uint8_t *p = (const uint8_t *)(e & ~(uintptr_t)0xFFF) + (a & 0xFFF);
             return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
@@ -343,7 +357,7 @@ static INLINE void phys_wr16(x86_t *c, uint32_t lin, uint16_t v)
 {
     uint32_t a = lin & c->addr_mask;
     if (LIKELY((a & 0xFFF) <= 0xFFE)) {
-        uintptr_t e = c->page[(a >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
+        uintptr_t e = page_entry(c, a);
         if (LIKELY(!(e & X86_NO_WRITE))) {
             uint8_t *p = (uint8_t *)(e & ~(uintptr_t)0xFFF) + (a & 0xFFF);
             p[0] = (uint8_t)v;
@@ -358,7 +372,7 @@ static INLINE void phys_wr32(x86_t *c, uint32_t lin, uint32_t v)
 {
     uint32_t a = lin & c->addr_mask;
     if (LIKELY((a & 0xFFF) <= 0xFFC)) {
-        uintptr_t e = c->page[(a >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
+        uintptr_t e = page_entry(c, a);
         if (LIKELY(!(e & X86_NO_WRITE))) {
             uint8_t *p = (uint8_t *)(e & ~(uintptr_t)0xFFF) + (a & 0xFFF);
             p[0] = (uint8_t)v;
@@ -570,7 +584,11 @@ static inline uint32_t write_hi(const x86_t *c, const x86_seg_t *g)
 
 /* A segment's direct window: from offset 0 as far as its pages are one
  * piece of host memory that allows the access, cut to its limits (none
- * for an expand-down segment or an execute-only CS's reads)
+ * for an expand-down segment or an execute-only CS's reads). The pages
+ * walked only as far as the limits reach (a real-mode segment's 64 KB:
+ * walking a megabyte of conventional memory's one piece at every far
+ * jump and interrupt took DOS's keyboard loop 61% of the host's time),
+ * the walk kept by base as the 286's are (c->windows)
  */
 static NOINLINE void seg_window(x86_t *c, x86_seg_t *g)
 {
@@ -579,31 +597,47 @@ static NOINLINE void seg_window(x86_t *c, x86_seg_t *g)
         g->rd_lim = g->wr_lim = 0;      /* (paging: every access through the TLB) */
         return;
     }
-    uint32_t lin = g->base & c->addr_mask;
-    uintptr_t e = c->page[(lin >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
-    const uintptr_t host = (e & ~(uintptr_t)0xFFF) + (lin & 0xFFF);
     const uint32_t cap = g->rhi < 0x100000 ? g->rhi + 1 : 0x100000;    /* (1 MB at most) */
     const uint32_t wlo = write_lo(c, g), whi = write_hi(c, g);
-    uint32_t off = 0, rd = 0, wr = 0;
-    bool can_rd = g->rlo == 0 && !no_read(c, g), can_wr = wlo == 0 && wlo <= whi;
-    while (off < 0x100000 && (can_rd || can_wr)) {
-        lin = (g->base + off) & c->addr_mask;
-        e = c->page[(lin >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
-        if ((e & ~(uintptr_t)0xFFF) + (lin & 0xFFF) != host + off) {
-            break;
-        }
-        off += 0x1000 - (lin & 0xFFF);
-        can_rd &= !(e & X86_NO_READ);
-        can_wr &= !(e & X86_NO_WRITE);
-        if (can_rd) {
-            rd = off;
-        }
-        if (can_wr) {
-            wr = off;
-        }
-    }
-    g->host = host;
     const uint32_t wcap = whi < 0x100000 ? whi + 1 : 0x100000;
+    const uint32_t need = cap > wcap ? cap : wcap;
+    x86_window_t *w = &c->windows[(g->base >> 4) & 63];
+    uint32_t rd, wr;
+    if (w->base == g->base && w->gen == c->window_gen &&
+        (w->span >= need || (w->rd_lim < w->span && w->wr_lim < w->span))) {
+        rd = w->rd_lim;
+        wr = w->wr_lim;
+    } else {
+        uint32_t lin = g->base & c->addr_mask;
+        uintptr_t e = page_entry(c, lin);
+        const uintptr_t host = (e & ~(uintptr_t)0xFFF) + (lin & 0xFFF);
+        uint32_t off = 0;
+        bool can_rd = true, can_wr = true;
+        rd = wr = 0;
+        while (off < need && (can_rd || can_wr)) {
+            lin = (g->base + off) & c->addr_mask;
+            e = page_entry(c, lin);
+            if ((e & ~(uintptr_t)0xFFF) + (lin & 0xFFF) != host + off) {
+                break;
+            }
+            off += 0x1000 - (lin & 0xFFF);
+            can_rd &= !(e & X86_NO_READ);
+            can_wr &= !(e & X86_NO_WRITE);
+            if (can_rd) {
+                rd = off;
+            }
+            if (can_wr) {
+                wr = off;
+            }
+        }
+        w->base = g->base;
+        w->gen = c->window_gen;
+        w->host = host;
+        w->rd_lim = rd;
+        w->wr_lim = wr;
+        w->span = need;
+    }
+    g->host = w->host;
     g->rd_lim = rd < cap ? rd : cap;
     g->wr_lim = wr < wcap ? wr : wcap;
     if (g->rlo != 0 || no_read(c, g)) {
@@ -626,9 +660,29 @@ static INLINE bool inside(uint32_t off, int n, uint32_t lo, uint32_t hi)
     return off >= lo && off <= hi && hi - off >= (uint32_t)(n - 1);
 }
 
+/* A data access's bus time: the instruction's clocks past Intel's (they
+ * count one aligned transfer without wait states), the transfers past one
+ * and the wait states (x86_set_dram(): the first transfer's by its DRAM
+ * page, the rest in it); the bus's time for the prefetch queue (busy)
+ */
+static INLINE void bus_time(x86_t *c, uint32_t lin, int w)
+{
+    const uint32_t page = lin >> c->dram_bits;
+    const int t = c->bus_xfers[w * 4 + (lin & 3)], hit = c->ws_hit;
+    int extra = 2 * (t - 1) + (page == c->dram_page ? hit : c->ws_miss) + (t - 1) * hit;
+    if (UNLIKELY(lin - c->slow_lo < c->slow_n)) {
+        extra += (w == 2 ? 2 : 1) * c->slow_clk;      /* (16-bit transfers there) */
+    }
+    c->dram_page = page;
+    c->clk += extra;
+    c->busy = (uint16_t)(c->busy + 2 + extra);
+}
+#define BUS(c, g, off, w)   bus_time(c, (g)->base + (off), w)
+
 static NOINLINE uint32_t rd_slow(x86_t *c, int s, uint32_t off, int n)
 {
     x86_seg_t *g = &c->seg[s];
+    BUS(c, g, off, n >> 1);
     if (g->stale) {
         seg_window(c, g);
         if (off < g->rd_lim && g->rd_lim - off >= (uint32_t)n) {
@@ -654,6 +708,7 @@ static NOINLINE uint32_t rd_slow(x86_t *c, int s, uint32_t off, int n)
 static NOINLINE void wr_slow(x86_t *c, int s, uint32_t off, uint32_t v, int n)
 {
     x86_seg_t *g = &c->seg[s];
+    BUS(c, g, off, n >> 1);
     if (g->stale) {
         seg_window(c, g);
         if (off < g->wr_lim && g->wr_lim - off >= (uint32_t)n) {
@@ -679,6 +734,7 @@ static INLINE uint8_t rd8(x86_t *c, int s, uint32_t off)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->rd_lim)) {
+        BUS(c, g, off, 0);
         return ((const uint8_t *)g->host)[off];
     }
     return (uint8_t)rd_slow(c, s, off, 1);
@@ -688,6 +744,7 @@ static INLINE uint16_t rd16(x86_t *c, int s, uint32_t off)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->rd_lim - 1 && g->rd_lim > 1)) {
+        BUS(c, g, off, 1);
         const uint8_t *p = (const uint8_t *)g->host + off;
         return (uint16_t)(p[0] | p[1] << 8);
     }
@@ -698,6 +755,7 @@ static INLINE uint32_t rd32(x86_t *c, int s, uint32_t off)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->rd_lim - 3 && g->rd_lim > 3)) {
+        BUS(c, g, off, 2);
         const uint8_t *p = (const uint8_t *)g->host + off;
         return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
     }
@@ -708,6 +766,7 @@ static INLINE void wr8(x86_t *c, int s, uint32_t off, uint8_t v)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->wr_lim)) {
+        BUS(c, g, off, 0);
         ((uint8_t *)g->host)[off] = v;
         return;
     }
@@ -718,6 +777,7 @@ static INLINE void wr16(x86_t *c, int s, uint32_t off, uint16_t v)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->wr_lim - 1 && g->wr_lim > 1)) {
+        BUS(c, g, off, 1);
         uint8_t *p = (uint8_t *)g->host + off;
         p[0] = (uint8_t)v;
         p[1] = (uint8_t)(v >> 8);
@@ -730,6 +790,7 @@ static INLINE void wr32(x86_t *c, int s, uint32_t off, uint32_t v)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->wr_lim - 3 && g->wr_lim > 3)) {
+        BUS(c, g, off, 2);
         uint8_t *p = (uint8_t *)g->host + off;
         p[0] = (uint8_t)v;
         p[1] = (uint8_t)(v >> 8);
@@ -863,7 +924,7 @@ static NOINLINE uint8_t fetch_slow(x86_t *c, uint32_t ip)
         lin = xlate(c, lin, false);         /* (a window of this page alone) */
     }
     lin &= c->addr_mask;
-    uintptr_t e = c->page[(lin >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
+    uintptr_t e = page_entry(c, lin);
     if (e & X86_NO_READ) {
         c->win_n = 0;
         c->fetch[0] = c->fetch[1] = (uintptr_t)ip + 1;
@@ -1311,6 +1372,36 @@ static NOINLINE void div_error(x86_t *c)
 }
 
 /* MUL IMUL DIV IDIV (group 3's /4-/7) on width w */
+/* A multiply's clocks (register forms; memory 3 more): the 386's early
+ * out, by the multiplier m's top bit: max(ceil(log2 |m|), 3) + 6, 9 for 0
+ * (Intel's 386 reference); signed for IMUL
+ */
+static uint32_t mul_clocks(uint32_t m, bool sign, int w)
+{
+    const int bits = w == 0 ? 8 : w == 1 ? 16 : 32;
+    if (bits < 32) {
+        m &= (1u << bits) - 1;
+        if (sign && (m >> (bits - 1))) {
+            m |= ~0u << bits;       /* (sign-extended) */
+        }
+    }
+    if (sign && (int32_t)m < 0) {
+        m = 0u - m;
+    }
+    if (m == 0) {
+        return 9;
+    }
+    int l = m == 1 ? 0 : 32 - __builtin_clz(m - 1);     /* ceil(log2 m) */
+    return (uint32_t)((l > 3 ? l : 3) + 6);
+}
+
+/* MUL, IMUL (early out), DIV, IDIV (fixed): byte, word, doubleword */
+static uint32_t muldiv_clocks(int op, uint32_t v, int w)
+{
+    static const uint8_t div[2][3] = { { 14, 22, 38 }, { 19, 27, 43 } };
+    return op < 6 ? mul_clocks(v, op == 5, w) : div[op == 7][w];
+}
+
 static void muldiv(x86_t *c, int op, uint32_t v, int w)
 {
     materialize(c);
@@ -1586,13 +1677,20 @@ static INLINE void set_ip(x86_t *c, uint32_t ip)
     c->resync = true;
 }
 
-/* A near jump: inside CS's limit, or #GP (EIP not changed) */
+/* A near jump: inside CS's limit, or #GP (EIP not changed). Intel's
+ * clocks for a transfer of control are n + m, m the next instruction's
+ * components (opcode bytes, ModR/M, SIB, the displacement, the immediate),
+ * which it decodes after the queue's refill: 2, a typical count
+ */
+#define M_NEXT  2
 static INLINE void jump(x86_t *c, code_t *q, uint32_t ip)
 {
     const x86_seg_t *g = &c->seg[CS];
     if (UNLIKELY(ip > g->rhi || ip < g->rlo)) {
         fault(c, 13);
     }
+    c->clk += M_NEXT;
+    c->flush = true;                /* (the queue starts again at the target) */
     if (LIKELY(ip - c->win_lo < c->win_n)) {
         q->base = c->win_base;
         q->p = q->base + ip;
@@ -2644,6 +2742,14 @@ static NOINLINE void interrupt(x86_t *c, uint8_t n)
     set_ip(c, ip);
 }
 
+/* An interrupt's clocks (Intel's INT n): real mode's own, a protected-mode
+ * gate's 59, from V86 mode 119 (read before it: the handler's mode differs)
+ */
+static uint32_t int_clk(const x86_t *c, uint32_t real)
+{
+    return !PE(c) ? real : VM86(c) ? 119 : 59;
+}
+
 /* INT n, INT 3, INTO: protected mode checks the gate's DPL */
 static NOINLINE void soft_interrupt(x86_t *c, uint8_t n)
 {
@@ -2684,6 +2790,17 @@ static inline bool interrupt_due(const x86_t *c)
  * run's time is up or an interrupt is due: then EIP back to the
  * instruction (its prefixes), which goes on from where it stopped.
  */
+/* An I/O instruction's clocks: real mode's, protected mode's with CPL at
+ * most IOPL, and with the bitmap deciding (V86 always)
+ */
+static uint32_t io_clk(const x86_t *c, uint32_t real, uint32_t pm, uint32_t trap)
+{
+    if (!PE(c)) {
+        return real;
+    }
+    return VM86(c) || c->cpl > ((c->eflags >> 12) & 3) ? trap : pm;
+}
+
 static NOINLINE void string_op(x86_t *c, uint8_t op, int rep, int so, int w, bool a32)
 {
     const int src = so >= 0 ? so : DS;
@@ -2696,6 +2813,28 @@ static NOINLINE void string_op(x86_t *c, uint8_t op, int rep, int so, int w, boo
 #define COUNT   (a32 ? ECX : (uint32_t)CX)
 #define COUNT_DEC do { if (a32) ECX--; else CX--; } while (0)
     (void)amask;
+    /* Intel's clocks: alone; repeated, a start and each round (MOVS CMPS
+     * STOS LODS SCAS INS OUTS)
+     */
+    static const uint8_t once[7] = { 7, 10, 4, 5, 7, 15, 14 }, start[7] = { 7, 5, 5, 5, 5, 13, 12 },
+                         round[7] = { 4, 9, 5, 6, 8, 6, 5 };
+    int k;
+    switch (op & 0xFE) {
+    case 0xA4: k = 0; break;
+    case 0xA6: k = 1; break;
+    case 0xAA: k = 2; break;
+    case 0xAC: k = 3; break;
+    case 0xAE: k = 4; break;
+    case 0x6C: k = 5; break;
+    default: k = 6; break;
+    }
+    uint32_t alone = once[k], each = round[k];
+    if (k >= 5) {                   /* INS, OUTS: as IN and OUT go */
+        alone = io_clk(c, once[k], once[k] - 6, once[k] + 14);
+    }
+    if (rep) {
+        c->clk += k >= 5 ? io_clk(c, start[k], start[k] - 6, start[k] + 14) : start[k];
+    }
     for (;;) {
         if (rep && COUNT == 0) {
             break;
@@ -2737,7 +2876,7 @@ static NOINLINE void string_op(x86_t *c, uint8_t op, int rep, int so, int w, boo
             SI_ADV;
             break;
         }
-        c->clk += 4;
+        c->clk += rep ? each : alone;
         if (!rep) {
             return;
         }
@@ -2938,7 +3077,7 @@ dispatch:
                 set_rm(c, &m, v, w);
             }
         }
-        c->clk += m.mod == 3 ? 2 : 7;
+        c->clk += m.mod == 3 ? 2 : (op & 2) ? 6 : aop == 7 ? 5 : 7;    /* (r, r/m 6; CMP r/m, r 5) */
         break;
     }
     ALU(4) ALU(5) {
@@ -2974,7 +3113,7 @@ dispatch:
         if (s == SS) {
             c->inhibit = true;
         }
-        c->clk += 7;
+        c->clk += PE(c) && !VM86(c) ? 21 : 7;
         break;
     }
     case 0x0F:
@@ -3117,7 +3256,7 @@ dispatch:
         uint32_t a = get_rm(c, &m, OW);
         uint32_t b = op == 0x6B ? (uint32_t)(int32_t)(int8_t)fetch8(c, q) : fetchw(c, q, o32);
         reg_set(c, m.reg, imul2(c, a, b, OW), OW);
-        c->clk += 12;
+        c->clk += mul_clocks(b, true, OW) + (m.mod != 3 ? 3 : 0);     /* (the immediate the multiplier) */
         break;
     }
     case 0x6C: case 0x6D: case 0x6E: case 0x6F:     /* INS, OUTS */
@@ -3162,7 +3301,7 @@ dispatch:
         if (m.reg != 7) {
             set_rm(c, &m, v, w);
         }
-        c->clk += m.mod == 3 ? 2 : 7;
+        c->clk += m.mod == 3 ? 2 : m.reg == 7 ? 5 : 7;
         break;
     }
     case 0x84: case 0x85: {                         /* TEST */
@@ -3172,7 +3311,7 @@ dispatch:
         const int w = (op & 1) ? OW : 0;
         decode(c, q, &m, so, a32);
         alu(c, 4, get_rm(c, &m, w), reg_get(c, m.reg, w), w);
-        c->clk += 2;
+        c->clk += m.mod == 3 ? 2 : 5;
         break;
     }
     case 0x86: case 0x87: {                         /* XCHG */
@@ -3182,7 +3321,7 @@ dispatch:
         v = get_rm(c, &m, w);
         set_rm(c, &m, reg_get(c, m.reg, w), w);
         reg_set(c, m.reg, v, w);
-        c->clk += 3;
+        c->clk += m.mod == 3 ? 3 : 5;
         break;
     }
     case 0x88: case 0x89: {                         /* MOV r/m, r */
@@ -3202,7 +3341,7 @@ dispatch:
         const int w = (op & 1) ? OW : 0;
         decode(c, q, &m, so, a32);
         reg_set(c, m.reg, get_rm(c, &m, w), w);
-        c->clk += 4;
+        c->clk += m.mod == 3 ? 2 : 4;
         break;
     }
     case 0x8C:                                      /* MOV r/m, sreg */
@@ -3243,7 +3382,7 @@ dispatch:
         if (m.reg == SS) {
             c->inhibit = true;
         }
-        c->clk += 2;
+        c->clk += (PE(c) && !VM86(c) ? 18 : 2) + (m.mod != 3);     /* (protected mode: the descriptor) */
         break;
     case 0x8F:                                      /* POP r/m */
         if (lock) {
@@ -3366,7 +3505,7 @@ dispatch:
         } else {
             reg_set(c, 0, rdw(c, ds, off, w), w);
         }
-        c->clk += 4;
+        c->clk += (op & 2) ? 2 : 4;
         break;
     }
     case 0xA4: case 0xA5: case 0xA6: case 0xA7:
@@ -3409,7 +3548,7 @@ dispatch:
         unsigned n = op < 0xD0 ? fetch8(c, q) : op < 0xD2 ? 1 : R8(1);
         v = get_rm(c, &m, w);
         set_rm(c, &m, shift(c, m.reg, v, n, w), w);
-        c->clk += 3;
+        c->clk += m.reg == 2 || m.reg == 3 ? (m.mod == 3 ? 9 : 10) : (m.mod == 3 ? 3 : 7);  /* (RCL, RCR) */
         break;
     }
     case 0xC2: case 0xC3: {                         /* RET near */
@@ -3439,7 +3578,7 @@ dispatch:
         uint16_t sel = rd16(c, m.seg, a32 ? m.off + (o32 ? 4 : 2) : (m.off + (o32 ? 4 : 2)) & 0xFFFF);
         load_seg(c, op == 0xC4 ? ES : DS, sel);
         reg_set(c, m.reg, v, OW);
-        c->clk += 7;
+        c->clk += PE(c) && !VM86(c) ? 22 : 7;
         break;
     }
     case 0xC6: case 0xC7: {                         /* MOV r/m, imm */
@@ -3480,7 +3619,7 @@ dispatch:
         /* (the last write's faults first: nothing changed before them) */
         reg_set(c, 5, frame, OW);
         sp_set(c, sp);
-        c->clk += 10;
+        c->clk += level == 0 ? 10 : level == 1 ? 12 : 15 + 4 * (level - 1);
         break;
     }
     case 0xC9: {                                    /* LEAVE */
@@ -3518,8 +3657,9 @@ dispatch:
             undefined(c);
         }
         sync(c, q);
+        v = int_clk(c, 33);
         soft_interrupt(c, 3);
-        c->clk += 33;
+        c->clk += v;
         break;
     case 0xCD: {
         if (lock) {
@@ -3528,8 +3668,9 @@ dispatch:
         uint8_t n = fetch8(c, q);
         v86_iopl(c);
         sync(c, q);
+        v = int_clk(c, 37);
         soft_interrupt(c, n);
-        c->clk += 37;
+        c->clk += v;
         break;
     }
     case 0xCE:
@@ -3538,8 +3679,9 @@ dispatch:
         }
         if (get_of(c)) {
             sync(c, q);
+            v = int_clk(c, 35);
             soft_interrupt(c, 4);
-            c->clk += 35;
+            c->clk += v;
         } else {
             c->clk += 3;
         }
@@ -3668,7 +3810,7 @@ dispatch:
         IO_CHECK(c, port, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         reg_set(c, 0, in_w(c, port, (op & 1) ? OW : 0), (op & 1) ? OW : 0);
-        c->clk += 12;
+        c->clk += io_clk(c, 12, 6, 26);
         break;
     }
     case 0xE6: case 0xE7: {                         /* OUT imm */
@@ -3679,7 +3821,7 @@ dispatch:
         IO_CHECK(c, port, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         out_w(c, port, reg_get(c, 0, (op & 1) ? OW : 0), (op & 1) ? OW : 0);
-        c->clk += 10;
+        c->clk += io_clk(c, 10, 4, 24);
         break;
     }
     case 0xE8: {                                    /* CALL near */
@@ -3738,7 +3880,7 @@ dispatch:
         IO_CHECK(c, DX, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         reg_set(c, 0, in_w(c, DX, (op & 1) ? OW : 0), (op & 1) ? OW : 0);
-        c->clk += 13;
+        c->clk += io_clk(c, 13, 7, 27);
         break;
     case 0xEE: case 0xEF:                           /* OUT DX */
         if (lock) {
@@ -3747,7 +3889,7 @@ dispatch:
         IO_CHECK(c, DX, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         out_w(c, DX, reg_get(c, 0, (op & 1) ? OW : 0), (op & 1) ? OW : 0);
-        c->clk += 11;
+        c->clk += io_clk(c, 11, 5, 25);
         break;
     case 0xF1:                                      /* ICEBP: interrupt 1 */
         if (lock) {
@@ -3781,25 +3923,26 @@ dispatch:
             }
             v = get_rm(c, &m, w);
             alu(c, 4, v, w == 0 ? fetch8(c, q) : fetchw(c, q, o32), w);
-            c->clk += 2;
+            c->clk += m.mod == 3 ? 2 : 5;
             break;
         case 2:                                     /* NOT */
             lock_check(c, lock, &m);
             set_rm(c, &m, ~get_rm(c, &m, w) & wmask[w], w);
-            c->clk += 2;
+            c->clk += m.mod == 3 ? 2 : 6;
             break;
         case 3:                                     /* NEG */
             lock_check(c, lock, &m);
             v = get_rm(c, &m, w);
             set_rm(c, &m, alu(c, 5, 0, v, w), w);
-            c->clk += 2;
+            c->clk += m.mod == 3 ? 2 : 6;
             break;
         default:                                    /* MUL IMUL DIV IDIV */
             if (lock) {
                 undefined(c);
             }
-            muldiv(c, m.reg, get_rm(c, &m, w), w);
-            c->clk += m.reg < 6 ? 12 + 4 * w : 14 + 8 * w;
+            v = get_rm(c, &m, w);
+            muldiv(c, m.reg, v, w);
+            c->clk += muldiv_clocks(m.reg, v, w) + (m.mod != 3 ? 3 : 0);
             break;
         }
         break;
@@ -3847,7 +3990,7 @@ dispatch:
         lock_check(c, lock, &m);
         v = get_rm(c, &m, 0);
         set_rm(c, &m, m.reg == 0 ? inc(c, v, 0) : dec(c, v, 0), 0);
-        c->clk += 2;
+        c->clk += m.mod == 3 ? 2 : 6;
         break;
     case 0xFF:                                      /* group 5 */
         decode(c, q, &m, so, a32);
@@ -3856,7 +3999,7 @@ dispatch:
             lock_check(c, lock, &m);
             v = get_rm(c, &m, OW);
             set_rm(c, &m, m.reg == 0 ? inc(c, v, OW) : dec(c, v, OW), OW);
-            c->clk += 2;
+            c->clk += m.mod == 3 ? 2 : 6;
             break;
         case 2: {                                   /* CALL near r/m */
             if (lock) {
@@ -3870,7 +4013,7 @@ dispatch:
             }
             push(c, ret, o32);
             jump(c, q, ip);
-            c->clk += 7;
+            c->clk += m.mod == 3 ? 7 : 10;
             break;
         }
         case 3: {                                   /* CALL far m */
@@ -3888,7 +4031,7 @@ dispatch:
                 undefined(c);
             }
             jump(c, q, get_rm(c, &m, OW));
-            c->clk += 7;
+            c->clk += m.mod == 3 ? 7 : 10;
             break;
         case 5: {                                   /* JMP far m */
             if (lock || m.mod == 3) {
@@ -3897,7 +4040,7 @@ dispatch:
             uint32_t ip = rdw(c, m.seg, m.off, OW);
             uint16_t cs = rd16(c, m.seg, a32 ? m.off + (o32 ? 4 : 2) : (m.off + (o32 ? 4 : 2)) & 0xFFFF);
             far_jump(c, q, cs, o32 ? ip : ip & 0xFFFF, o32);
-            c->clk += 12;
+            c->clk += 17;
             break;
         }
         case 6:                                     /* PUSH r/m */
@@ -4099,7 +4242,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
     case 0x98: case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E: case 0x9F:
         decode(c, q, &m, so, a32);
         set_rm(c, &m, cond(c, op & 15) ? 1 : 0, 0);
-        c->clk += 4;
+        c->clk += m.mod == 3 ? 4 : 5;
         break;
     case 0xA0: case 0xA8:                           /* PUSH FS, GS */
         push_sreg(c, c->seg[op == 0xA0 ? FS : GS].sel, o32);
@@ -4110,7 +4253,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
         uint16_t sel = rd16(c, SS, sp);
         load_seg(c, op == 0xA1 ? FS : GS, sel);
         sp_set(c, (sp + (o32 ? 4 : 2)) & sp_mask(c));
-        c->clk += 7;
+        c->clk += PE(c) && !VM86(c) ? 21 : 7;
         break;
     }
     case 0xA3: case 0xAB: case 0xB3: case 0xBB:    /* BT BTS BTR BTC r/m, r */
@@ -4119,7 +4262,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             lock_check(c, lock, &m);
         }
         bit_op(c, &m, op == 0xA3 ? 4 : op == 0xAB ? 5 : op == 0xB3 ? 6 : 7, R32(m.reg), false, OW, a32);
-        c->clk += 6;
+        c->clk += op == 0xA3 ? (m.mod == 3 ? 3 : 12) : (m.mod == 3 ? 6 : 13);
         break;
     case 0xBA:                                      /* group 8: BT* r/m, imm8 */
         decode(c, q, &m, so, a32);
@@ -4131,20 +4274,21 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
         }
         v = fetch8(c, q);
         bit_op(c, &m, m.reg, v, true, OW, a32);
-        c->clk += 6;
+        c->clk += m.reg == 4 ? (m.mod == 3 ? 3 : 6) : (m.mod == 3 ? 6 : 8);
         break;
     case 0xA4: case 0xA5: case 0xAC: case 0xAD: {   /* SHLD, SHRD */
         decode(c, q, &m, so, a32);
         unsigned n = (op & 1) ? R8(1) : fetch8(c, q);
         v = get_rm(c, &m, OW);
         set_rm(c, &m, shiftd(c, op < 0xA8, v, R32(m.reg), n, OW), OW);
-        c->clk += 3;
+        c->clk += m.mod == 3 ? 3 : 7;
         break;
     }
     case 0xAF:                                      /* IMUL r, r/m */
         decode(c, q, &m, so, a32);
-        reg_set(c, m.reg, imul2(c, reg_get(c, m.reg, OW), get_rm(c, &m, OW), OW), OW);
-        c->clk += 12;
+        v = get_rm(c, &m, OW);
+        reg_set(c, m.reg, imul2(c, reg_get(c, m.reg, OW), v, OW), OW);
+        c->clk += mul_clocks(v, true, OW) + (m.mod != 3 ? 3 : 0);
         break;
     case 0xB2: case 0xB4: case 0xB5: {              /* LSS, LFS, LGS */
         decode(c, q, &m, so, a32);
@@ -4158,7 +4302,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
         if (op == 0xB2) {
             c->inhibit = true;
         }
-        c->clk += 7;
+        c->clk += PE(c) && !VM86(c) ? 22 : 7;
         break;
     }
     case 0xB6: case 0xB7: case 0xBE: case 0xBF: {   /* MOVZX, MOVSX */
@@ -4169,7 +4313,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             v = sw ? (uint32_t)(int32_t)(int16_t)v : (uint32_t)(int32_t)(int8_t)v;
         }
         reg_set(c, m.reg, v, OW);
-        c->clk += 3;
+        c->clk += m.mod == 3 ? 3 : 6;
         break;
     }
     case 0xBC: case 0xBD: {                         /* BSF, BSR */
@@ -4182,7 +4326,9 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             c->eflags &= ~(uint32_t)ZF;
             reg_set(c, m.reg, op == 0xBC ? (uint32_t)__builtin_ctz(v) : 31u - (uint32_t)__builtin_clz(v), OW);
         }
-        c->clk += 10;
+        /* 10 + 3n: n the bits scanned (from bit 0, from the top) */
+        c->clk += 10 + 3 * (v == 0 ? (o32 ? 32 : 16) :
+                            op == 0xBC ? __builtin_ctz(v) : (o32 ? 31 : 15) - (31 - __builtin_clz(v)));
         break;
     }
     default:
@@ -4190,35 +4336,70 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
     }
 }
 
+/* The 386's prefetch queue (16 bytes): the bus fetches code (4 bytes a
+ * transfer, the SX 2) in the time the instruction leaves it (its clocks
+ * less its data transfers'), the first transfer after data in another DRAM
+ * page a miss; an instruction whose bytes aren't there yet waits for them.
+ * A jump empties it. In quarter clocks.
+ */
+static INLINE void queue_time(x86_t *c, uint32_t ip, int32_t t0)
+{
+    if (c->flush | c->ip_set) {
+        c->bank = 0;
+        c->dram_page = ~0u;         /* (the target's first fetch: another page) */
+        return;
+    }
+    int cost = (int)(c->eip - ip) * c->q_per;
+    const uint32_t page = (c->seg[CS].base + c->eip) >> c->dram_bits;
+    if (page != c->dram_page) {
+        cost += 4 * (c->ws_miss - c->ws_hit);
+        c->dram_page = page;
+    }
+    int avail = c->bank + 4 * (c->clk - t0 - (int32_t)c->busy);
+    if (avail < cost) {
+        c->clk += (cost - avail + 3) >> 2;
+        avail = cost;
+    }
+    avail -= cost;
+    c->bank = (int16_t)(avail > c->q_cap ? c->q_cap : avail);
+}
+
 /* One instruction from q (at EIP): EIP past it at the end, unless it set it */
 static INLINE void execute(x86_t *c, code_t *q)
 {
     const uint32_t ip = EIP(q);
+    const int32_t t0 = c->clk;
     c->eip0 = ip;
     c->esp0 = ESP;
     c->ip_set = false;
+    c->flush = false;
+    c->busy = 0;
     execute_op(c, q);
     if (LIKELY(!c->ip_set)) {
         c->eip = EIP(q);
     }
+    queue_time(c, ip, t0);
 }
 
 /* ---- Running ---- */
 
 static void take_interrupt(x86_t *c)
 {
+    c->bank = 0;
     c->halted = false;
     c->eip0 = c->eip;
     c->esp0 = ESP;
     c->ext = true;
     if (c->nmi) {
+        uint32_t t = int_clk(c, 50);
         c->nmi = false;
         interrupt(c, 2);
-        c->clk += 50;
+        c->clk += t;
     } else {
+        uint32_t t = int_clk(c, 61);    /* (with the acknowledge) */
         uint8_t vector = c->bus.inta(c->bus.ctx);
         interrupt(c, vector);
-        c->clk += 61;
+        c->clk += t;
     }
     c->ext = false;
 }
@@ -4252,11 +4433,14 @@ static void deliver_fault(x86_t *c)
     }
     c->faulting++;
     c->ext = true;
+    uint32_t t = int_clk(c, 37);    /* (as INT n: the instruction's own are lost) */
+    c->bank = 0;                    /* (the queue empty at the handler) */
     if (PE(c)) {
         pm_interrupt(c, (uint8_t)vector, false, has_error, error);
     } else {
         interrupt(c, (uint8_t)vector);
     }
+    c->clk += t;
     c->ext = false;
     c->faulting = 0;
 }
@@ -4413,7 +4597,7 @@ uint8_t x386_peek8(const x86_t *c, uint32_t addr)
 {
     if (c->cr0 & X86_CR0_PG) {
         uint32_t pde_at = ((c->cr3 & ~0xFFFu) + ((addr >> 22) << 2)) & c->addr_mask;
-        uintptr_t e = c->page[(pde_at >> 12) & (X86_PAGES - 1)];
+        uintptr_t e = page_entry(c, pde_at);
         if (e & X86_NO_READ) {
             return 0xFF;
         }
@@ -4423,7 +4607,7 @@ uint8_t x386_peek8(const x86_t *c, uint32_t addr)
             return 0xFF;
         }
         uint32_t pte_at = ((pde & ~0xFFFu) + (((addr >> 12) & 0x3FF) << 2)) & c->addr_mask;
-        e = c->page[(pte_at >> 12) & (X86_PAGES - 1)];
+        e = page_entry(c, pte_at);
         if (e & X86_NO_READ) {
             return 0xFF;
         }
@@ -4435,7 +4619,7 @@ uint8_t x386_peek8(const x86_t *c, uint32_t addr)
         addr = (pte & ~0xFFFu) | (addr & 0xFFF);
     }
     addr &= c->addr_mask;
-    uintptr_t e = c->page[(addr >> 12) & (X86_PAGES - 1)];
+    uintptr_t e = page_entry(c, addr);
     if (e & X86_NO_READ) {
         return 0xFF;
     }

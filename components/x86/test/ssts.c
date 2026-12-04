@@ -2,13 +2,16 @@
  * The SingleStepTests suites for the 8088 and 8086 (github.com/
  * SingleStepTests, MIT; MOO files, fetched by `make data`):
  *
- *   build/ssts [-m 8088|8086|286|386] [-u] [-i] [-w] [-v] [-n N] [-t] file.MOO.gz ...
+ *   build/ssts [-m 8088|8086|286|386|386sx] [-u] [-i] [-w] [-v] [-n N] [-t] file.MOO.gz ...
  *
  * The 386's (-m 386: its real-mode suite, a 386EX's): 32-bit registers
  * (RG32), FS, GS, CR0, CR3, DR6 and DR7; the undefined flags from the
  * files' RM32 masks, else 80386.csv's f_umask by opcode and group; the
  * flags an exception pushed compared through the same mask; tests in
- * revocation_list.txt skipped. Clocks aren't compared (a 16-bit bus).
+ * revocation_list.txt skipped. -t: each opcode file's clocks against its
+ * cycles (the 386EX's: a 16-bit bus, no wait states, each test from an
+ * empty queue to the HLT after it, which takes ~14 of them), the mean
+ * difference and the mean distance from it.
  *
  * Each test sets the registers and memory, runs one instruction with
  * x86_step() and compares registers, memory and flags (flags the
@@ -376,6 +379,9 @@ static bool run_test(const test_t *t, uint16_t flags_mask, char *why, size_t len
 /* ---- The 386 ---- */
 
 static bool is386;
+static double file_dsum, file_rsum;     /* -t: a file's cycles less clocks */
+static long file_dn;
+static int file_d[16384];
 static uint32_t file_m32[E_COUNT], file_mhave32;     /* a file's own RM32 */
 
 /* 80386.csv's f_umask by opcode ("F7", "0FA0") and group (reg + 1, 0: all) */
@@ -529,8 +535,20 @@ static bool run_test386(const test_t *t, uint32_t flags_mask, char *why, size_t 
         ram[le32(t->init.ram + 5 * i) & (RAM_SIZE - 1)] = t->init.ram[5 * i + 4];
     }
     set_regs32(t->init.r32);
+    cpu.bank = 0;                   /* (each test from a jump: the queue empty) */
+    cpu.dram_page = ~0u;
     written_n = 0;
-    x86_step(&cpu);
+    int32_t clocks = x86_step(&cpu);
+    if (timing && t->cycles && file_dn < (long)(sizeof(file_d) / sizeof(file_d[0]))) {
+        file_d[file_dn++] = (int)t->cycles - clocks;
+        file_dsum += (int)t->cycles - clocks;
+        /* less the empty queue's fetch on the 16-bit bus: 2 clocks a word
+         * the instruction and its HLT span past a 1-byte instruction's
+         */
+        int odd = (int)(t->init.r32[E_EIP] & 1), span = t->nbytes;
+        int words = (span + odd + 1) / 2, base = (2 + odd + 1) / 2;
+        file_rsum += (int)t->cycles - clocks - 2 * (words - base);
+    }
 
     bool ok = true;
     size_t n = 0;
@@ -619,6 +637,8 @@ static void run_file(const char *path)
     file_mhave32 = 0;
 
     long file_total = 0, file_failed = 0, file_skipped = 0;
+    file_dsum = file_rsum = 0;
+    file_dn = 0;
     const uint8_t *p = buf + 8 + le32(buf + 4);
     const uint8_t *end = buf + len;
     test_t t;
@@ -659,6 +679,13 @@ static void run_file(const char *path)
     if (file_failed) {
         printf("%-14s %6ld/%ld failed\n", base, file_failed, file_total);
     }
+    if (is386 && timing && file_dn) {
+        double mean = file_dsum / file_dn, dev = 0;
+        for (long k = 0; k < file_dn; k++) {
+            dev += file_d[k] > mean ? file_d[k] - mean : mean - file_d[k];
+        }
+        printf("T %-12s %7.2f %6.2f %ld %7.2f\n", base, mean, dev / file_dn, file_dn, file_rsum / file_dn);
+    }
     free(buf);
 }
 
@@ -671,11 +698,11 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "-m") && i + 1 < argc) {
             i++;
             model = !strcmp(argv[i], "8086") ? X86_8086 : !strcmp(argv[i], "286") ? X86_80286 :
-                    !strcmp(argv[i], "386") ? X86_80386 : X86_8088;
+                    !strcmp(argv[i], "386") ? X86_80386 : !strcmp(argv[i], "386sx") ? X86_80386SX : X86_8088;
             mask_file = model == X86_8086 ? "build/masks_8086.txt" :
                         model == X86_80286 ? "build/masks_80286.txt" : "build/masks_8088.txt";
             halt_after = model == X86_80286;
-            is386 = model == X86_80386;
+            is386 = model >= X86_80386;
         } else if (!strcmp(argv[i], "-i")) {
             skip_div_flags = true;
         } else if (!strcmp(argv[i], "-u")) {

@@ -87,10 +87,11 @@
 #define X86_HOT
 #endif
 
-/* The 386: on the P4, the host and sdlemu; not on the S3 (its code and
- * instruction cache stay as they were)
+/* The 386: on the host and sdlemu (sdlpc's 386 machine); on neither board
+ * (the Tab5 ran a 386DX-20 at 43% of real time: the user's call, 2026-12-04;
+ * the S3's code and instruction cache stay as they were)
  */
-#if !defined(ESP_PLATFORM) || CONFIG_IDF_TARGET_ESP32P4
+#if !defined(ESP_PLATFORM)
 #define X86_HAS_386 1
 #else
 #define X86_HAS_386 0
@@ -148,11 +149,15 @@ typedef struct {
     bool stale;
 } x86_seg_t;
 
-/* A segment window worked out (x86.c) */
+/* A segment window worked out (x86.c, x386.c): the host memory from base,
+ * its readable and writable extents, the walk's end (span: the extents
+ * stopping short of it are the whole of them)
+ */
 typedef struct {
     uint32_t base, gen;
     uintptr_t host;
     uint32_t rd_lim, wr_lim;
+    uint32_t span;
 } x86_window_t;
 
 typedef struct x86 x86_t;
@@ -320,6 +325,15 @@ struct x86 {
     uint32_t tr67[2];               /* TR6, TR7 */
     void *tlb;                      /* (x386.c's: linear pages while paging is on) */
     uint8_t sv;                     /* accesses as the supervisor's (descriptors, the TSS, inner stacks) */
+    /* The 386's bus (x86_set_wait(), x86_set_dram()) */
+    uint8_t bus_xfers[12];          /* a data access's transfers, [width * 4 + (address & 3)] */
+    uint8_t ws_hit, ws_miss;        /* wait states in the DRAM page used last, in another */
+    uint8_t dram_bits;              /* the DRAM pages' size (log2 bytes) */
+    uint8_t q_per;                  /* a code byte's fetch, in quarter clocks (a page hit) */
+    int16_t q_cap;                  /* the prefetch queue's 16 bytes, in quarter clocks */
+    uint32_t dram_page;             /* the page used last */
+    uint32_t slow_lo, slow_n;       /* a slow window (x86_set_slow(): the ISA bus's video memory) */
+    uint8_t slow_clk;               /* and each 16-bit transfer's clocks there past a DRAM one's */
     /* Segment windows worked out before, by base (x86.c's seg_window()):
      * valid while gen is window_gen (x86_flush() moves it on)
      */
@@ -388,9 +402,20 @@ static inline void x86_nmi(x86_t *cpu)
 }
 
 /* Wait states on each memory transfer (the IBM AT's 1); a word at an odd
- * address is two transfers
+ * address is two transfers (the 386DX: an access across a doubleword
+ * boundary; the 386SX: each doubleword, or three at an odd address)
  */
 void x86_set_wait(x86_t *cpu, int waits);
+
+/* The 386's memory as page-mode DRAM: hit wait states for a transfer in
+ * the page (2^page_bits bytes) the last one used, miss for another
+ */
+void x86_set_dram(x86_t *cpu, int page_bits, int hit, int miss);
+
+/* The 386's slow window: addresses lo to lo + n - 1 take clocks more for
+ * each 16-bit transfer (an ISA bus slower than the CPU: its video memory)
+ */
+void x86_set_slow(x86_t *cpu, uint32_t lo, uint32_t n, int clocks);
 
 /* A coprocessor beside the CPU (after x86_init(); the 8087 or the 287 by
  * the model), or none: ESC instructions then do nothing but their bus cycle

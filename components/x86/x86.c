@@ -751,6 +751,7 @@ static NOINLINE void seg_window(x86_t *c, x86_seg_t *g)
     w->host = g->host;
     w->rd_lim = g->rd_lim;
     w->wr_lim = g->wr_lim;
+    w->span = 0x10000;
     seg_clamp(g);
 }
 
@@ -3972,7 +3973,8 @@ void x86_init(x86_t *c, x86_model_t model, const x86_bus_t *bus, const uintptr_t
     c->model = model;
     c->bus = *bus;
     c->page = page;
-    c->addr_mask = model >= X86_80286 ? 0xFFFFFF : 0xFFFFF;
+    /* the address bus: 20 bits, the 286's and 386SX's 24, the 386DX's 32 */
+    c->addr_mask = model == X86_80386 ? 0xFFFFFFFF : model >= X86_80286 ? 0xFFFFFF : 0xFFFFF;
     c->max_len = model == X86_80286 ? 10 : model >= X86_80386 ? 15 : 255;
 #if X86_HAS_386
     if (model >= X86_80386) {
@@ -3983,6 +3985,9 @@ void x86_init(x86_t *c, x86_model_t model, const x86_bus_t *bus, const uintptr_t
     case X86_8088: c->wait[0] = c->wait[1] = 4; c->xfer = 4; break;
     case X86_8086: c->wait[0] = 0; c->wait[1] = 4; c->xfer = 4; break;
     default: c->wait[0] = 0; c->wait[1] = 2; c->xfer = 2; break;
+    }
+    if (model >= X86_80386) {
+        x86_set_wait(c, 0);         /* (the 386's bus table: its transfers) */
     }
 }
 
@@ -4047,8 +4052,38 @@ void x86_set_fpu(x86_t *c, bool present)
     }
 }
 
+void x86_set_dram(x86_t *c, int page_bits, int hit, int miss)
+{
+    /* The 386's transfers of a byte, word, doubleword at address & 3: the
+     * DX's bus 32 bits wide, the SX's 16
+     */
+    for (int w = 0; w < 3; w++) {
+        for (int a = 0; a < 4; a++) {
+            int n = 1 << w;
+            c->bus_xfers[w * 4 + a] = (uint8_t)(c->model == X86_80386SX ? (a + n + 1) / 2 - a / 2 :
+                                                a + n > 4 ? 2 : 1);
+        }
+    }
+    c->dram_bits = (uint8_t)page_bits;
+    c->ws_hit = (uint8_t)hit;
+    c->ws_miss = (uint8_t)miss;
+    c->q_per = (uint8_t)((c->model == X86_80386SX ? 2 : 1) * (2 + hit));    /* (4 or 2 bytes a transfer) */
+    c->q_cap = (int16_t)(16 * c->q_per);
+    c->dram_page = ~0u;
+}
+
+void x86_set_slow(x86_t *c, uint32_t lo, uint32_t n, int clocks)
+{
+    c->slow_lo = lo;
+    c->slow_n = n;
+    c->slow_clk = (uint8_t)clocks;
+}
+
 void x86_set_wait(x86_t *c, int waits)
 {
+    if (c->model >= X86_80386) {
+        x86_set_dram(c, 12, waits, waits);
+    }
     c->mem_wait = (uint8_t)waits;
     c->wait[0] = (uint8_t)(c->model == X86_8088 ? 4 + waits : waits);
     c->wait[1] = (uint8_t)(c->model >= X86_80286 ? 2 + 2 * waits : 4 + 2 * waits);
@@ -4075,7 +4110,8 @@ void x86_flush(x86_t *c)
 void x86_set_a20(x86_t *c, bool open)
 {
     if (c->model >= X86_80286) {
-        c->addr_mask = open ? 0xFFFFFF : 0xEFFFFF;
+        uint32_t bus = c->model == X86_80386 ? 0xFFFFFFFF : 0xFFFFFF;
+        c->addr_mask = open ? bus : bus & ~0x100000u;
         x86_flush(c);
     }
 }
