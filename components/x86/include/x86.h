@@ -317,6 +317,8 @@ struct x86 {
     uint32_t cr2, cr3;              /* the 386's */
     uint32_t dr[8];                 /* DR0-DR7 (4 and 5 aren't there: 6 and 7) */
     uint32_t tr67[2];               /* TR6, TR7 */
+    void *tlb;                      /* (x386.c's: linear pages while paging is on) */
+    uint8_t sv;                     /* accesses as the supervisor's (descriptors, the TSS, inner stacks) */
     /* Segment windows worked out before, by base (x86.c's seg_window()):
      * valid while gen is window_gen (x86_flush() moves it on)
      */

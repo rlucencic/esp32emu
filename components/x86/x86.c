@@ -3974,6 +3974,11 @@ void x86_init(x86_t *c, x86_model_t model, const x86_bus_t *bus, const uintptr_t
     c->page = page;
     c->addr_mask = model >= X86_80286 ? 0xFFFFFF : 0xFFFFF;
     c->max_len = model == X86_80286 ? 10 : model >= X86_80386 ? 15 : 255;
+#if X86_HAS_386
+    if (model >= X86_80386) {
+        x386_init(c);
+    }
+#endif
     switch (model) {
     case X86_8088: c->wait[0] = c->wait[1] = 4; c->xfer = 4; break;
     case X86_8086: c->wait[0] = 0; c->wait[1] = 4; c->xfer = 4; break;
@@ -4048,6 +4053,11 @@ void x86_set_wait(x86_t *c, int waits)
 
 void x86_flush(x86_t *c)
 {
+#if X86_HAS_386
+    if (c->model >= X86_80386) {
+        x386_flush(c);
+    }
+#endif
     c->win_n = 0;
     c->resync = true;
     if (++c->window_gen == 0) {         /* (0: the never-filled entries') */
@@ -4067,28 +4077,56 @@ void x86_set_a20(x86_t *c, bool open)
     }
 }
 
+#if X86_HAS_386
+#define IS386(c)    ((c)->model >= X86_80386)
+#else
+#define IS386(c)    0
+#define x386_read8(c, a)        0
+#define x386_read16(c, a)       0
+#define x386_write8(c, a, v)
+#define x386_write16(c, a, v)
+#define x386_peek8(c, a)        0
+#endif
+
 uint8_t x86_read8(x86_t *c, uint32_t addr)
 {
+    if (IS386(c)) {
+        return x386_read8(c, addr);
+    }
     return mem_rd8(c, addr);
 }
 
 uint16_t x86_read16(x86_t *c, uint32_t addr)
 {
+    if (IS386(c)) {
+        return x386_read16(c, addr);
+    }
     return mem_rd16(c, addr);
 }
 
 void x86_write8(x86_t *c, uint32_t addr, uint8_t v)
 {
+    if (IS386(c)) {
+        x386_write8(c, addr, v);
+        return;
+    }
     mem_wr8(c, addr, v);
 }
 
 void x86_write16(x86_t *c, uint32_t addr, uint16_t v)
 {
+    if (IS386(c)) {
+        x386_write16(c, addr, v);
+        return;
+    }
     mem_wr16(c, addr, v);
 }
 
 uint8_t x86_peek8(const x86_t *c, uint32_t addr)
 {
+    if (IS386(c)) {
+        return x386_peek8(c, addr);
+    }
     addr &= c->addr_mask;
     uintptr_t e = c->page[addr >> X86_PAGE_SHIFT];
     if (e & X86_NO_READ) {

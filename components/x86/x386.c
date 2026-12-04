@@ -19,6 +19,7 @@
  * have (the 286's LOADALL among them). Checked by SingleStepTests' 80386
  * suite (test/: ssts -m 386).
  */
+#include <stdlib.h>
 #include <string.h>
 #include "x86.h"
 #include "x87.h"
@@ -263,7 +264,7 @@ static NORETURN NOINLINE void limit_fault(x86_t *c, int s)
     fault(c, s == SS ? 12 : 13);
 }
 
-/* ---- Memory: linear addresses ---- */
+/* ---- Memory: physical addresses ---- */
 
 static NOINLINE uint8_t bus_rd8(x86_t *c, uint32_t lin)
 {
@@ -275,7 +276,7 @@ static NOINLINE void bus_wr8(x86_t *c, uint32_t lin, uint8_t v)
     c->bus.write(c->bus.ctx, lin, v);
 }
 
-static INLINE uint8_t mem_rd8(x86_t *c, uint32_t lin)
+static INLINE uint8_t phys_rd8(x86_t *c, uint32_t lin)
 {
     lin &= c->addr_mask;
     uintptr_t e = c->page[(lin >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
@@ -285,7 +286,7 @@ static INLINE uint8_t mem_rd8(x86_t *c, uint32_t lin)
     return bus_rd8(c, lin);
 }
 
-static INLINE void mem_wr8(x86_t *c, uint32_t lin, uint8_t v)
+static INLINE void phys_wr8(x86_t *c, uint32_t lin, uint8_t v)
 {
     lin &= c->addr_mask;
     uintptr_t e = c->page[(lin >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
@@ -296,23 +297,23 @@ static INLINE void mem_wr8(x86_t *c, uint32_t lin, uint8_t v)
     bus_wr8(c, lin, v);
 }
 
-static NOINLINE uint32_t mem_rd_bytes(x86_t *c, uint32_t lin, int n)
+static NOINLINE uint32_t phys_rd_bytes(x86_t *c, uint32_t lin, int n)
 {
     uint32_t v = 0;
     for (int i = 0; i < n; i++) {
-        v |= (uint32_t)mem_rd8(c, lin + i) << (8 * i);
+        v |= (uint32_t)phys_rd8(c, lin + i) << (8 * i);
     }
     return v;
 }
 
-static NOINLINE void mem_wr_bytes(x86_t *c, uint32_t lin, uint32_t v, int n)
+static NOINLINE void phys_wr_bytes(x86_t *c, uint32_t lin, uint32_t v, int n)
 {
     for (int i = 0; i < n; i++) {
-        mem_wr8(c, lin + i, (uint8_t)(v >> (8 * i)));
+        phys_wr8(c, lin + i, (uint8_t)(v >> (8 * i)));
     }
 }
 
-static INLINE uint16_t mem_rd16(x86_t *c, uint32_t lin)
+static INLINE uint16_t phys_rd16(x86_t *c, uint32_t lin)
 {
     uint32_t a = lin & c->addr_mask;
     if (LIKELY((a & 0xFFF) <= 0xFFE)) {
@@ -322,10 +323,10 @@ static INLINE uint16_t mem_rd16(x86_t *c, uint32_t lin)
             return (uint16_t)(p[0] | p[1] << 8);
         }
     }
-    return (uint16_t)mem_rd_bytes(c, lin, 2);
+    return (uint16_t)phys_rd_bytes(c, lin, 2);
 }
 
-static INLINE uint32_t mem_rd32(x86_t *c, uint32_t lin)
+static INLINE uint32_t phys_rd32(x86_t *c, uint32_t lin)
 {
     uint32_t a = lin & c->addr_mask;
     if (LIKELY((a & 0xFFF) <= 0xFFC)) {
@@ -335,10 +336,10 @@ static INLINE uint32_t mem_rd32(x86_t *c, uint32_t lin)
             return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
         }
     }
-    return mem_rd_bytes(c, lin, 4);
+    return phys_rd_bytes(c, lin, 4);
 }
 
-static INLINE void mem_wr16(x86_t *c, uint32_t lin, uint16_t v)
+static INLINE void phys_wr16(x86_t *c, uint32_t lin, uint16_t v)
 {
     uint32_t a = lin & c->addr_mask;
     if (LIKELY((a & 0xFFF) <= 0xFFE)) {
@@ -350,10 +351,10 @@ static INLINE void mem_wr16(x86_t *c, uint32_t lin, uint16_t v)
             return;
         }
     }
-    mem_wr_bytes(c, lin, v, 2);
+    phys_wr_bytes(c, lin, v, 2);
 }
 
-static INLINE void mem_wr32(x86_t *c, uint32_t lin, uint32_t v)
+static INLINE void phys_wr32(x86_t *c, uint32_t lin, uint32_t v)
 {
     uint32_t a = lin & c->addr_mask;
     if (LIKELY((a & 0xFFF) <= 0xFFC)) {
@@ -367,8 +368,184 @@ static INLINE void mem_wr32(x86_t *c, uint32_t lin, uint32_t v)
             return;
         }
     }
-    mem_wr_bytes(c, lin, v, 4);
+    phys_wr_bytes(c, lin, v, 4);
 }
+
+
+/* ---- Paging ----
+ *
+ * While CR0's PG is set, linear addresses go through the page directory
+ * (CR3) and tables to physical ones: P, R/W, U/S (both levels), A and D
+ * set as the 386 does, #PF with CR2 and its error code (P, W, U). The 386
+ * checks R/W and U/S for CPL 3's accesses only (no WP), and an access to a
+ * descriptor table, the TSS or an inner stack is the supervisor's (`sv`).
+ * A TLB of linear pages caches the walk until CR3 is loaded (a task switch
+ * too) or PG changes, as the chip's does.
+ */
+
+#define TLB_N   1024
+
+typedef struct {
+    uint32_t tag;                   /* the linear page | 1, 0: empty */
+    uint32_t phys;                  /* its physical page */
+    uint8_t user, rw, dirty;        /* U/S and R/W of both levels; D set */
+} tlb_t;
+
+enum { PTE_P = 0x01, PTE_RW = 0x02, PTE_US = 0x04, PTE_A = 0x20, PTE_D = 0x40 };
+
+#define PG(c)   ((c)->cr0 & X86_CR0_PG)
+
+static void tlb_flush(x86_t *c)
+{
+    if (c->tlb) {
+        memset(c->tlb, 0, sizeof(tlb_t) * TLB_N);
+    }
+    c->win_n = 0;
+    c->resync = true;
+}
+
+static NORETURN NOINLINE void page_fault(x86_t *c, uint32_t lin, uint16_t error)
+{
+    c->cr2 = lin;
+    c->fault_vector = 14;
+    c->fault_error = error;         /* (no EXT bit: bit 0 is P) */
+    c->fault_has_error = true;
+    longjmp(c->fault_jmp, 1);
+}
+
+/* The walk: the physical address, the PDE's and PTE's bits set */
+static NOINLINE uint32_t walk(x86_t *c, uint32_t lin, bool write)
+{
+    const bool user = c->cpl == 3 && !c->sv;
+    const uint16_t err = (uint16_t)((write ? 2 : 0) | (user ? 4 : 0));
+    const uint32_t pde_at = (c->cr3 & ~0xFFFu) + ((lin >> 22) << 2);
+    uint32_t pde = phys_rd32(c, pde_at);
+    if (!(pde & PTE_P)) {
+        page_fault(c, lin, err);
+    }
+    const uint32_t pte_at = (pde & ~0xFFFu) + (((lin >> 12) & 0x3FF) << 2);
+    uint32_t pte = phys_rd32(c, pte_at);
+    if (!(pte & PTE_P)) {
+        page_fault(c, lin, err);
+    }
+    const bool us = (pde & pte & PTE_US) != 0, rw = (pde & pte & PTE_RW) != 0;
+    if (user && (!us || (write && !rw))) {
+        page_fault(c, lin, err | 1);
+    }
+    if (!(pde & PTE_A)) {
+        phys_wr32(c, pde_at, pde | PTE_A);
+    }
+    uint32_t npte = pte | PTE_A | (write ? PTE_D : 0);
+    if (npte != pte) {
+        phys_wr32(c, pte_at, npte);
+    }
+    tlb_t *t = &((tlb_t *)c->tlb)[(lin >> 12) & (TLB_N - 1)];
+    t->tag = (lin & ~0xFFFu) | 1;
+    t->phys = npte & ~0xFFFu;
+    t->user = us;
+    t->rw = rw;
+    t->dirty = (npte & PTE_D) != 0;
+    return t->phys | (lin & 0xFFF);
+}
+
+/* A linear address's physical one (faults as the access would) */
+static INLINE uint32_t xlate(x86_t *c, uint32_t lin, bool write)
+{
+    const tlb_t *t = &((const tlb_t *)c->tlb)[(lin >> 12) & (TLB_N - 1)];
+    if (LIKELY(t->tag == ((lin & ~0xFFFu) | 1))) {
+        const bool user = c->cpl == 3 && !c->sv;
+        if (LIKELY((!user || (t->user && (!write || t->rw))) && (!write || t->dirty))) {
+            return t->phys | (lin & 0xFFF);
+        }
+    }
+    return walk(c, lin, write);
+}
+
+/* n bytes at lin: each page translated before any byte is read */
+static NOINLINE uint32_t paged_rd(x86_t *c, uint32_t lin, int n)
+{
+    if ((lin & 0xFFF) + (uint32_t)n <= 0x1000) {
+        const uint32_t pa = xlate(c, lin, false);
+        return n == 1 ? phys_rd8(c, pa) : n == 2 ? phys_rd16(c, pa) : phys_rd32(c, pa);
+    }
+    const uint32_t end = lin + n - 1;
+    const uint32_t pa0 = xlate(c, lin, false), pa1 = xlate(c, end & ~0xFFFu, false);
+    uint32_t v = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t a = lin + i;
+        v |= (uint32_t)phys_rd8(c, ((a ^ lin) & ~0xFFFu) ? pa1 + (a & 0xFFF) : pa0 + i) << (8 * i);
+    }
+    return v;
+}
+
+static NOINLINE void paged_wr(x86_t *c, uint32_t lin, uint32_t v, int n)
+{
+    if ((lin & 0xFFF) + (uint32_t)n <= 0x1000) {
+        const uint32_t pa = xlate(c, lin, true);
+        if (n == 1) {
+            phys_wr8(c, pa, (uint8_t)v);
+        } else if (n == 2) {
+            phys_wr16(c, pa, (uint16_t)v);
+        } else {
+            phys_wr32(c, pa, v);
+        }
+        return;
+    }
+    const uint32_t end = lin + n - 1;
+    const uint32_t pa0 = xlate(c, lin, true), pa1 = xlate(c, end & ~0xFFFu, true);
+    for (int i = 0; i < n; i++) {
+        uint32_t a = lin + i;
+        phys_wr8(c, ((a ^ lin) & ~0xFFFu) ? pa1 + (a & 0xFFF) : pa0 + i, (uint8_t)(v >> (8 * i)));
+    }
+}
+
+/* ---- Memory: linear addresses ---- */
+
+static INLINE uint8_t mem_rd8(x86_t *c, uint32_t lin)
+{
+    return LIKELY(!PG(c)) ? phys_rd8(c, lin) : (uint8_t)paged_rd(c, lin, 1);
+}
+
+static INLINE uint16_t mem_rd16(x86_t *c, uint32_t lin)
+{
+    return LIKELY(!PG(c)) ? phys_rd16(c, lin) : (uint16_t)paged_rd(c, lin, 2);
+}
+
+static INLINE uint32_t mem_rd32(x86_t *c, uint32_t lin)
+{
+    return LIKELY(!PG(c)) ? phys_rd32(c, lin) : paged_rd(c, lin, 4);
+}
+
+static INLINE void mem_wr8(x86_t *c, uint32_t lin, uint8_t v)
+{
+    if (LIKELY(!PG(c))) {
+        phys_wr8(c, lin, v);
+    } else {
+        paged_wr(c, lin, v, 1);
+    }
+}
+
+static INLINE void mem_wr16(x86_t *c, uint32_t lin, uint16_t v)
+{
+    if (LIKELY(!PG(c))) {
+        phys_wr16(c, lin, v);
+    } else {
+        paged_wr(c, lin, v, 2);
+    }
+}
+
+static INLINE void mem_wr32(x86_t *c, uint32_t lin, uint32_t v)
+{
+    if (LIKELY(!PG(c))) {
+        phys_wr32(c, lin, v);
+    } else {
+        paged_wr(c, lin, v, 4);
+    }
+}
+
+/* A supervisor's access while it lasts (descriptors, the TSS, inner stacks) */
+#define SV_BEGIN    const uint8_t sv_was = c->sv; c->sv = 1
+#define SV_END      c->sv = sv_was
 
 /* ---- Memory: segments ---- */
 
@@ -398,6 +575,10 @@ static inline uint32_t write_hi(const x86_t *c, const x86_seg_t *g)
 static NOINLINE void seg_window(x86_t *c, x86_seg_t *g)
 {
     g->stale = false;
+    if (PG(c)) {
+        g->rd_lim = g->wr_lim = 0;      /* (paging: every access through the TLB) */
+        return;
+    }
     uint32_t lin = g->base & c->addr_mask;
     uintptr_t e = c->page[(lin >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
     const uintptr_t host = (e & ~(uintptr_t)0xFFF) + (lin & 0xFFF);
@@ -677,7 +858,11 @@ static NOINLINE uint8_t fetch_slow(x86_t *c, uint32_t ip)
     if (UNLIKELY(ip > g->rhi || ip < g->rlo)) {
         fault(c, 13);
     }
-    uint32_t lin = (g->base + ip) & c->addr_mask;
+    uint32_t lin = g->base + ip;
+    if (PG(c)) {
+        lin = xlate(c, lin, false);         /* (a window of this page alone) */
+    }
+    lin &= c->addr_mask;
     uintptr_t e = c->page[(lin >> X86_PAGE_SHIFT) & (X86_PAGES - 1)];
     if (e & X86_NO_READ) {
         c->win_n = 0;
@@ -775,10 +960,35 @@ static void real_seg(x86_t *c, int s, uint16_t sel)
 
 static void pm_load_seg(x86_t *c, int s, uint16_t sel);
 
+#define VM86(c) ((c)->eflags & X86_VM)
+
+/* A segment as V86 mode's: base sel x 16, 64 KB, a ring 3 data segment's
+ * rights (CS too: written through as in real mode)
+ */
+static void v86_seg(x86_t *c, int s, uint16_t sel)
+{
+    x86_seg_t *g = &c->seg[s];
+    g->sel = sel;
+    g->base = (uint32_t)sel << 4;
+    g->rlo = g->wlo = 0;
+    g->rhi = g->whi = 0xFFFF;
+    g->access = 0xF3;
+    g->big = false;
+    seg_stale(g);
+    if (s == CS) {
+        c->win_n = 0;
+        c->resync = true;
+    }
+}
+
 static INLINE void load_seg(x86_t *c, int s, uint16_t sel)
 {
     if (UNLIKELY(PE(c))) {
-        pm_load_seg(c, s, sel);
+        if (VM86(c)) {
+            real_seg(c, s, sel);    /* (V86: as real mode, the caches V86's) */
+        } else {
+            pm_load_seg(c, s, sel);
+        }
         return;
     }
     /* Real mode: only the base changes (the limits stay as they were:
@@ -1460,9 +1670,11 @@ static inline uint32_t g_off(const desc_t *d)
 
 static void read_desc_at(x86_t *c, uint32_t addr, desc_t *d)
 {
+    SV_BEGIN;
     d->addr = addr;
     d->lo = mem_rd32(c, addr);
     d->hi = mem_rd32(c, addr + 4);
+    SV_END;
 }
 
 /* The descriptor a selector names, false beyond its table (the GDT, or the
@@ -1537,8 +1749,10 @@ static void seg_from_desc(x86_seg_t *g, uint16_t sel, const desc_t *d)
 static void set_seg(x86_t *c, x86_seg_t *g, uint16_t sel, desc_t *d)
 {
     if (!(d->hi & 0x100)) {
+        SV_BEGIN;
         d->hi |= 0x100;
         mem_wr8(c, d->addr + 5, d_acc(d));
+        SV_END;
     }
     seg_from_desc(g, sel, d);
 }
@@ -1720,6 +1934,7 @@ static void tss_stack(x86_t *c, int level, uint16_t *ss, uint32_t *sp)
     if (at + (t32 ? 5u : 3u) > c->tr.rhi || c->tr.rlo > c->tr.rhi) {
         fault_err(c, 10, SEL(c->tr.sel));
     }
+    SV_BEGIN;
     if (t32) {
         *sp = mem_rd32(c, c->tr.base + at);
         *ss = mem_rd16(c, c->tr.base + at + 4);
@@ -1727,6 +1942,7 @@ static void tss_stack(x86_t *c, int level, uint16_t *ss, uint32_t *sp)
         *sp = mem_rd16(c, c->tr.base + at);
         *ss = mem_rd16(c, c->tr.base + at + 2);
     }
+    SV_END;
 }
 
 static void load_ldt(x86_t *c, uint16_t sel, int vec)
@@ -1784,6 +2000,7 @@ static void task_data_seg(x86_t *c, int s, uint16_t sel, int cpl)
  */
 static NOINLINE void task_switch(x86_t *c, uint16_t sel, desc_t *d, int kind)
 {
+    c->sv = 1;                      /* (the TSSs; deliver_fault() puts it back) */
     const int type = d_acc(d) & 0x1F;
     const bool n32 = type == T_TSS32 || type == T_TSS32_BUSY;
     const bool busy_ok = type == T_TSS16_BUSY || type == T_TSS32_BUSY;
@@ -1843,7 +2060,13 @@ static NOINLINE void task_switch(x86_t *c, uint16_t sel, desc_t *d, int kind)
     uint32_t nfl, nip;
     uint16_t sels[6] = { 0 }, ldt;
     if (n32) {
-        c->cr3 = mem_rd32(c, nb + 0x1C);
+        uint32_t cr3 = mem_rd32(c, nb + 0x1C);
+        if (PG(c) && cr3 != c->cr3) {
+            c->cr3 = cr3;
+            tlb_flush(c);
+        } else {
+            c->cr3 = cr3;
+        }
         nip = mem_rd32(c, nb + 0x20);
         nfl = mem_rd32(c, nb + 0x24);
         for (int i = 0; i < 8; i++) {
@@ -1868,7 +2091,7 @@ static NOINLINE void task_switch(x86_t *c, uint16_t sel, desc_t *d, int kind)
         nfl |= X86_NT;
     }
     c->eflags = 0x0002;
-    set_eflags(c, nfl, (n32 ? 0x00017FD5u : 0x7FD5u));
+    set_eflags(c, nfl, (n32 ? 0x00037FD5u : 0x7FD5u));
     set_ip(c, nip);
     c->eip0 = c->eip;
     c->esp0 = ESP;
@@ -1876,6 +2099,14 @@ static NOINLINE void task_switch(x86_t *c, uint16_t sel, desc_t *d, int kind)
         c->seg[s].sel = sels[s];
     }
     load_ldt(c, ldt, 10);
+    if (VM86(c)) {                  /* a V86 task: its segments V86's, CPL 3 */
+        for (int s = 0; s < 6; s++) {
+            v86_seg(c, s, sels[s]);
+        }
+        c->cpl = 3;
+        c->sv = 0;
+        return;
+    }
     desc_t cd;
     code_desc(c, sels[CS], &cd, 10);
     const int rpl = sels[CS] & 3, dpl = A_DPL(d_acc(&cd));
@@ -1891,6 +2122,7 @@ static NOINLINE void task_switch(x86_t *c, uint16_t sel, desc_t *d, int kind)
     task_data_seg(c, DS, sels[DS], rpl);
     task_data_seg(c, FS, sels[FS], rpl);
     task_data_seg(c, GS, sels[GS], rpl);
+    c->sv = 0;
     if (c->eip > c->seg[CS].rhi) {
         fault(c, 13);
     }
@@ -2025,6 +2257,7 @@ static NOINLINE void pm_far(x86_t *c, uint16_t sel, uint32_t off, bool call, uin
     const uint16_t oss = ss->sel, ocs = c->seg[CS].sel;
     const uint32_t nb = ns.base;
     uint32_t p = nsp;
+    c->sv = 1;                      /* (the inner stack) */
     p = (p - size) & nmask; base_wrw(c, nb, p, oss, size);
     p = (p - size) & nmask; base_wrw(c, nb, p, osp, size);
     for (int i = count - 1; i >= 0; i--) {
@@ -2033,6 +2266,7 @@ static NOINLINE void pm_far(x86_t *c, uint16_t sel, uint32_t off, bool call, uin
     }
     p = (p - size) & nmask; base_wrw(c, nb, p, ocs, size);
     p = (p - size) & nmask; base_wrw(c, nb, p, ret, size);
+    c->sv = 0;
     set_seg(c, ss, nss, &sd);
     sp_set(c, p);
     set_cs(c, tsel, &t, tdpl);
@@ -2074,6 +2308,28 @@ static NOINLINE void pm_return(x86_t *c, uint16_t imm, bool iret, bool o32)
     uint32_t ip = stack_rdw(c, sp, size);
     const uint16_t csel = (uint16_t)stack_rdw(c, (sp + size) & mask, size);
     const uint32_t fl = iret ? stack_rdw(c, (sp + 2 * size) & mask, size) : 0;
+    if (iret && o32 && c->cpl == 0 && (fl & X86_VM)) {
+        /* To V86 mode: ESP, SS, ES, DS, FS, GS after EFLAGS */
+        if (!pop_room(ss, sp, 9, 4, mask)) {
+            fault(c, 12);
+        }
+        uint32_t v[6];
+        for (int i = 0; i < 6; i++) {
+            v[i] = stack_rdw(c, (sp + 12 + 4u * i) & mask, 4);
+        }
+        set_eflags(c, fl, 0x00037FD5);
+        v86_seg(c, CS, csel);
+        v86_seg(c, SS, (uint16_t)v[1]);
+        v86_seg(c, ES, (uint16_t)v[2]);
+        v86_seg(c, DS, (uint16_t)v[3]);
+        v86_seg(c, FS, (uint16_t)v[4]);
+        v86_seg(c, GS, (uint16_t)v[5]);
+        c->cpl = 3;
+        ESP = v[0];
+        set_ip(c, ip & 0xFFFF);
+        c->clk += 60;
+        return;
+    }
     desc_t d;
     return_cs(c, csel, &d);
     const int cpl = c->cpl, rpl = csel & 3;
@@ -2150,11 +2406,12 @@ static NOINLINE void pm_interrupt(x86_t *c, uint8_t n, bool soft, bool has_error
     const uint16_t tsel = g_sel(&g);
     const uint32_t toff = g_off(&g);
     const int size = g_386(&g) ? 4 : 2;
+    const bool v86 = VM86(c) != 0;
     desc_t t;
     code_desc(c, tsel, &t, 13);
     const int tdpl = A_DPL(d_acc(&t));
-    if (tdpl > cpl) {
-        fault_err(c, 13, SEL(tsel));
+    if (tdpl > cpl || (v86 && (tdpl != 0 || (d_acc(&t) & A_CONFORM) || size != 4))) {
+        fault_err(c, 13, SEL(tsel));    /* (V86: a ring 0 code segment through a 386 gate) */
     }
     present(c, &t, tsel);
     const uint32_t fl = x386_get_eflags(c);
@@ -2188,7 +2445,7 @@ static NOINLINE void pm_interrupt(x86_t *c, uint8_t n, bool soft, bool has_error
         x86_seg_t ns;
         seg_from_desc(&ns, nss, &sd);
         const uint32_t nmask = ns.big ? 0xFFFFFFFF : 0xFFFF;
-        if (!push_room(&ns, nsp, items + 2, size, nmask)) {
+        if (!push_room(&ns, nsp, items + 2 + (v86 ? 4 : 0), size, nmask)) {
             fault_err(c, 12, SEL(nss));
         }
         if (toff > d_limit(&t)) {
@@ -2196,6 +2453,13 @@ static NOINLINE void pm_interrupt(x86_t *c, uint8_t n, bool soft, bool has_error
         }
         const uint32_t nb = ns.base;
         uint32_t p = nsp;
+        c->sv = 1;                  /* (the inner stack) */
+        if (v86) {                  /* GS FS DS ES first */
+            p = (p - 4) & nmask; base_wrw(c, nb, p, c->seg[GS].sel, 4);
+            p = (p - 4) & nmask; base_wrw(c, nb, p, c->seg[FS].sel, 4);
+            p = (p - 4) & nmask; base_wrw(c, nb, p, c->seg[DS].sel, 4);
+            p = (p - 4) & nmask; base_wrw(c, nb, p, c->seg[ES].sel, 4);
+        }
         p = (p - size) & nmask; base_wrw(c, nb, p, ss->sel, size);
         p = (p - size) & nmask; base_wrw(c, nb, p, ESP & sp_mask(c), size);
         p = (p - size) & nmask; base_wrw(c, nb, p, fl, size);
@@ -2205,9 +2469,16 @@ static NOINLINE void pm_interrupt(x86_t *c, uint8_t n, bool soft, bool has_error
             p = (p - size) & nmask;
             base_wrw(c, nb, p, error, size);
         }
+        c->sv = 0;
         set_seg(c, ss, nss, &sd);
         sp_set(c, p);
         set_cs(c, tsel, &t, tdpl);
+        if (v86) {
+            null_seg(&c->seg[ES], 0);
+            null_seg(&c->seg[DS], 0);
+            null_seg(&c->seg[FS], 0);
+            null_seg(&c->seg[GS], 0);
+        }
         c->clk += 99;
     }
     c->eflags &= ~(uint32_t)(TF | X86_NT | X86_RF | X86_VM);
@@ -2226,19 +2497,29 @@ static NOINLINE void io_check_slow(x86_t *c, uint16_t port, int bytes)
     if ((type != T_TSS32 && type != T_TSS32_BUSY) || c->tr.rhi < 0x67) {
         fault(c, 13);
     }
+    c->sv = 1;
     const uint32_t base = mem_rd16(c, c->tr.base + 0x66);
     const uint32_t at = base + port / 8u;
     if (at + 1 > c->tr.rhi) {
         fault(c, 13);
     }
     const uint32_t bits = mem_rd16(c, c->tr.base + at);
+    c->sv = 0;
     if (bits & (((1u << bytes) - 1) << (port & 7))) {
         fault(c, 13);
     }
 }
 
 #define IO_CHECK(c, port, bytes) \
-    do { if (UNLIKELY(PE(c)) && (c)->cpl > IOPL(c)) io_check_slow(c, port, bytes); } while (0)
+    do { if (UNLIKELY(PE(c)) && ((c)->cpl > IOPL(c) || VM86(c))) io_check_slow(c, port, bytes); } while (0)
+
+/* V86: PUSHF, POPF, INT n, IRET with IOPL below 3 */
+static INLINE void v86_iopl(x86_t *c)
+{
+    if (UNLIKELY(VM86(c)) && IOPL(c) < 3) {
+        fault(c, 13);
+    }
+}
 
 /* CLI, STI: CPL up to IOPL */
 static INLINE void iopl_check(x86_t *c)
@@ -2298,14 +2579,16 @@ static void ltr(x86_t *c, uint16_t sel)
     }
     present(c, &d, sel);
     d.hi |= 0x0200;                 /* busy */
+    SV_BEGIN;
     mem_wr8(c, d.addr + 5, d_acc(&d));
+    SV_END;
     set_tr(c, sel, &d);
 }
 
 /* Far transfers in either mode */
 static void far_jump(x86_t *c, code_t *q, uint16_t cs, uint32_t ip, bool o32)
 {
-    if (PE(c)) {
+    if (PE(c) && !VM86(c)) {
         sync(c, q);
         pm_far(c, cs, ip, false, c->eip, o32);
         return;
@@ -2321,7 +2604,7 @@ static void far_jump(x86_t *c, code_t *q, uint16_t cs, uint32_t ip, bool o32)
 static void far_call(x86_t *c, code_t *q, uint16_t cs, uint32_t ip, bool o32)
 {
     sync(c, q);
-    if (PE(c)) {
+    if (PE(c) && !VM86(c)) {
         pm_far(c, cs, ip, true, c->eip, o32);
         return;
     }
@@ -2373,6 +2656,19 @@ static NOINLINE void soft_interrupt(x86_t *c, uint8_t n)
 
 void x386_interrupt(x86_t *c, uint8_t n)
 {
+    if (VM86(c)) {
+        /* (from the BIOS's trap in V86: the vector through the IVT, as a
+         * V86 monitor reflects an interrupt)
+         */
+        uint16_t ip = mem_rd16(c, n * 4u), cs = mem_rd16(c, n * 4u + 2);
+        push16(c, (uint16_t)get_eflags(c));
+        push16(c, c->seg[CS].sel);
+        push16(c, (uint16_t)c->eip);
+        c->eflags &= ~(uint32_t)(IF | TF | X86_RF);
+        real_seg(c, CS, cs);
+        set_ip(c, ip);
+        return;
+    }
     interrupt(c, n);
 }
 
@@ -2525,10 +2821,11 @@ static void set_cr0(x86_t *c, uint32_t v)
     if (!(c->cr0 & X86_CR0_PE)) {
         c->cpl = 0;                 /* real mode again: the segments keep their caches */
     }
-    if ((was ^ c->cr0) & X86_CR0_PE) {
+    if ((was ^ c->cr0) & (X86_CR0_PE | X86_CR0_PG)) {
         for (int s = 0; s < 6; s++) {
-            seg_stale(&c->seg[s]);  /* (real mode: limits only) */
+            seg_stale(&c->seg[s]);  /* (real mode: limits only; paging: no windows) */
         }
+        tlb_flush(c);
     }
     c->win_n = 0;
     c->resync = true;
@@ -2783,7 +3080,7 @@ dispatch:
         break;
     }
     case 0x63: {                                    /* ARPL: protected mode */
-        if (!PE(c) || lock) {
+        if (!PE(c) || VM86(c) || lock) {
             undefined(c);
         }
         decode(c, q, &m, so, a32);
@@ -3026,6 +3323,7 @@ dispatch:
         if (lock) {
             undefined(c);
         }
+        v86_iopl(c);
         push(c, get_eflags(c), o32);
         c->clk += 4;
         break;
@@ -3033,6 +3331,7 @@ dispatch:
         if (lock) {
             undefined(c);
         }
+        v86_iopl(c);
         v = pop(c, o32);
         if (PE(c)) {
             set_pm_flags(c, v, 0x7FD5, c->cpl);
@@ -3200,7 +3499,7 @@ dispatch:
             undefined(c);
         }
         uint16_t n = op == 0xCA ? fetch16(c, q) : 0;
-        if (PE(c)) {
+        if (PE(c) && !VM86(c)) {
             sync(c, q);
             pm_return(c, n, false, o32);
             c->clk += 18;
@@ -3227,6 +3526,7 @@ dispatch:
             undefined(c);
         }
         uint8_t n = fetch8(c, q);
+        v86_iopl(c);
         sync(c, q);
         soft_interrupt(c, n);
         c->clk += 37;
@@ -3248,7 +3548,8 @@ dispatch:
         if (lock) {
             undefined(c);
         }
-        if (PE(c)) {
+        v86_iopl(c);
+        if (PE(c) && !VM86(c)) {
             sync(c, q);
             pm_return(c, 0, true, o32);
             c->clk += 22;
@@ -3263,7 +3564,11 @@ dispatch:
         }
         far_jump(c, q, cs, ip, o32);
         sp_set(c, (sp + 3 * sz) & sp_mask(c));
-        set_eflags(c, f, o32 ? 0x7FD5 | X86_RF : 0x7FD5);
+        if (VM86(c)) {
+            set_pm_flags(c, f, o32 ? 0x7FD5 | X86_RF : 0x7FD5, 3);
+        } else {
+            set_eflags(c, f, o32 ? 0x7FD5 | X86_RF : 0x7FD5);
+        }
         c->clk += 22;
         break;
     }
@@ -3626,7 +3931,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
     }
     switch (op) {
     case 0x00:                                      /* group 6: protected mode */
-        if (!PE(c)) {
+        if (!PE(c) || VM86(c)) {
             undefined(c);
         }
         decode(c, q, &m, so, a32);
@@ -3711,7 +4016,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
         }
         break;
     case 0x02: case 0x03: {                         /* LAR, LSL: protected mode */
-        if (!PE(c)) {
+        if (!PE(c) || VM86(c)) {
             undefined(c);
         }
         decode(c, q, &m, so, a32);
@@ -3746,7 +4051,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             switch (reg) {
             case 0: set_cr0(c, R32(rm)); break;
             case 2: c->cr2 = R32(rm); break;
-            case 3: c->cr3 = R32(rm); break;
+            case 3: c->cr3 = R32(rm); tlb_flush(c); break;
             default: undefined(c);
             }
             break;
@@ -3923,6 +4228,7 @@ static void take_interrupt(x86_t *c)
  */
 static void deliver_fault(x86_t *c)
 {
+    c->sv = 0;
     c->eip = c->eip0;
     ESP = c->esp0;
     int vector = c->fault_vector;
@@ -4064,6 +4370,78 @@ int32_t x386_step(x86_t *c)
 
 /* ---- Outside ---- */
 
+void x386_init(x86_t *c)
+{
+    if (!c->tlb) {
+        c->tlb = calloc(TLB_N, sizeof(tlb_t));
+    }
+}
+
+/* The BIOS's accesses: the supervisor's */
+uint8_t x386_read8(x86_t *c, uint32_t addr)
+{
+    SV_BEGIN;
+    uint8_t v = mem_rd8(c, addr);
+    SV_END;
+    return v;
+}
+
+uint16_t x386_read16(x86_t *c, uint32_t addr)
+{
+    SV_BEGIN;
+    uint16_t v = mem_rd16(c, addr);
+    SV_END;
+    return v;
+}
+
+void x386_write8(x86_t *c, uint32_t addr, uint8_t v)
+{
+    SV_BEGIN;
+    mem_wr8(c, addr, v);
+    SV_END;
+}
+
+void x386_write16(x86_t *c, uint32_t addr, uint16_t v)
+{
+    SV_BEGIN;
+    mem_wr16(c, addr, v);
+    SV_END;
+}
+
+/* Without side effects: no fault, no A or D bits (0xFF where nothing is) */
+uint8_t x386_peek8(const x86_t *c, uint32_t addr)
+{
+    if (c->cr0 & X86_CR0_PG) {
+        uint32_t pde_at = ((c->cr3 & ~0xFFFu) + ((addr >> 22) << 2)) & c->addr_mask;
+        uintptr_t e = c->page[(pde_at >> 12) & (X86_PAGES - 1)];
+        if (e & X86_NO_READ) {
+            return 0xFF;
+        }
+        const uint8_t *p = (const uint8_t *)(e & ~(uintptr_t)0xFFF) + (pde_at & 0xFFF);
+        uint32_t pde = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+        if (!(pde & PTE_P)) {
+            return 0xFF;
+        }
+        uint32_t pte_at = ((pde & ~0xFFFu) + (((addr >> 12) & 0x3FF) << 2)) & c->addr_mask;
+        e = c->page[(pte_at >> 12) & (X86_PAGES - 1)];
+        if (e & X86_NO_READ) {
+            return 0xFF;
+        }
+        p = (const uint8_t *)(e & ~(uintptr_t)0xFFF) + (pte_at & 0xFFF);
+        uint32_t pte = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+        if (!(pte & PTE_P)) {
+            return 0xFF;
+        }
+        addr = (pte & ~0xFFFu) | (addr & 0xFFF);
+    }
+    addr &= c->addr_mask;
+    uintptr_t e = c->page[(addr >> 12) & (X86_PAGES - 1)];
+    if (e & X86_NO_READ) {
+        return 0xFF;
+    }
+    return ((const uint8_t *)(e & ~(uintptr_t)0xFFF))[addr & 0xFFF];
+}
+
 void x386_reset(x86_t *c)
 {
     for (int s = 0; s < 6; s++) {
@@ -4092,7 +4470,7 @@ void x386_reset(x86_t *c)
 
 void x386_load_seg(x86_t *c, int s, uint16_t sel)
 {
-    if (PE(c) && !c->in_run) {
+    if (PE(c) && !VM86(c) && !c->in_run) {
         pm_quiet_load_seg(c, s, sel);
         return;
     }
@@ -4101,8 +4479,7 @@ void x386_load_seg(x86_t *c, int s, uint16_t sel)
 
 void x386_flush(x86_t *c)
 {
-    c->win_n = 0;
-    c->resync = true;
+    tlb_flush(c);
     for (int s = 0; s < 6; s++) {
         seg_stale(&c->seg[s]);
     }
