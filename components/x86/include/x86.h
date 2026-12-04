@@ -1,6 +1,6 @@
 /*
- * x86 core: the Intel 8088, 8086 and 80286 (../esp32pc: the IBM PC/XT and
- * PC/AT).
+ * x86 core: the Intel 8088, 8086, 80286 and 80386 (../esp32pc: the IBM
+ * PC/XT and PC/AT).
  *
  * Instruction-stepped, one core for the three, the model chosen at
  * x86_init(). They differ where the chips do:
@@ -60,6 +60,11 @@
  * the XT's NMI). Its instructions take their documented clocks on the CPU's
  * time (the chips ran beside the CPU; FWAIT waited for them).
  *
+ *  - 80386 (x386.c, an engine of its own; only where X86_HAS_386): operands
+ *    and addresses of 16 or 32 bits per instruction, 32-bit registers (r.d[],
+ *    EIP, EFLAGS), FS and GS, CR0 (MSW its low half), CR2, CR3, the debug
+ *    and test registers; real mode first (see x386.c for what's there).
+ *
  * To start: x86_init(), then x86_reset().
  */
 #pragma once
@@ -82,6 +87,15 @@
 #define X86_HOT
 #endif
 
+/* The 386: on the P4, the host and sdlemu; not on the S3 (its code and
+ * instruction cache stay as they were)
+ */
+#if !defined(ESP_PLATFORM) || CONFIG_IDF_TARGET_ESP32P4
+#define X86_HAS_386 1
+#else
+#define X86_HAS_386 0
+#endif
+
 #define X86_PAGE_SHIFT  12
 #define X86_PAGES       (1u << (24 - X86_PAGE_SHIFT))      /* 4096 */
 
@@ -91,21 +105,30 @@ enum {
     X86_NO_WRITE = 0x02,            /* writes go to bus.write (ROM: it ignores them) */
 };
 
-typedef enum { X86_8088, X86_8086, X86_80286 } x86_model_t;
+typedef enum { X86_8088, X86_8086, X86_80286, X86_80386, X86_80386SX } x86_model_t;
 
 /* Registers as encoded in instructions */
 enum { X86_AX, X86_CX, X86_DX, X86_BX, X86_SP, X86_BP, X86_SI, X86_DI };
-enum { X86_ES, X86_CS, X86_SS, X86_DS };
+enum { X86_ES, X86_CS, X86_SS, X86_DS, X86_FS, X86_GS };
 
 /* FLAGS */
 enum {
     X86_CF = 0x0001, X86_PF = 0x0004, X86_AF = 0x0010, X86_ZF = 0x0040,
     X86_SF = 0x0080, X86_TF = 0x0100, X86_IF = 0x0200, X86_DF = 0x0400,
     X86_OF = 0x0800, X86_IOPL = 0x3000, X86_NT = 0x4000,
+    X86_RF = 0x10000, X86_VM = 0x20000,             /* the 386's */
 };
 
 /* The 286's MSW */
 enum { X86_MSW_PE = 0x0001, X86_MSW_MP = 0x0002, X86_MSW_EM = 0x0004, X86_MSW_TS = 0x0008 };
+
+/* The 386's CR0 (the MSW its low half) */
+#define X86_CR0_PE  0x00000001u
+#define X86_CR0_MP  0x00000002u
+#define X86_CR0_EM  0x00000004u
+#define X86_CR0_TS  0x00000008u
+#define X86_CR0_ET  0x00000010u
+#define X86_CR0_PG  0x80000000u
 
 typedef struct {
     uint16_t sel;                   /* the segment register as the program sees it */
@@ -113,8 +136,9 @@ typedef struct {
     /* Offsets a byte may be read from / written to: [rlo, rhi], [wlo, whi]
      * (real mode 0-FFFF; a segment that can't be written has wlo > whi)
      */
-    uint16_t rlo, rhi, wlo, whi;
+    uint32_t rlo, rhi, wlo, whi;
     uint8_t access;                 /* the 286 descriptor's access byte */
+    bool big;                       /* the 386's D/B bit: 32-bit code, a 32-bit stack (ESP) */
     /* Its direct window (x86.c keeps it): offsets below rd_lim (reads) and
      * wr_lim (writes) are plain host memory at host + offset; worked out at
      * the first access after the segment changed (stale: limits 0 till then)
@@ -182,28 +206,41 @@ typedef struct {
 } x86_bus_t;
 
 struct x86 {
+    /* EAX ECX EDX EBX ESP EBP ESI EDI; the 16-bit registers are the low
+     * halves (X86_REG16()), the 8-bit ones see x86_reg8()
+     */
     union {
-        uint16_t w[8];              /* AX CX DX BX SP BP SI DI */
-        uint8_t b[16];              /* AL AH CL CH ...: see x86_reg8() */
+        uint32_t d[8];
+        uint16_t w[16];
+        uint8_t b[32];
     } r;
-    x86_seg_t seg[4];               /* ES CS SS DS */
-    uint16_t ip;
-    uint16_t flags;                 /* TF IF DF IOPL NT always; the arithmetic flags while
+    /* (before the segments: the S3's loads reach a byte field only in the
+     * struct's first 256 bytes, and these are read on every instruction)
+     */
+    union {
+        uint32_t eip;               /* (the 386's; the others' high half stays 0) */
+        uint16_t ip;
+    };
+    union {
+        uint32_t eflags;
+        uint16_t flags;             /* TF IF DF IOPL NT always; the arithmetic flags while
                                        lf_op is 0 (else worked out from lf_*: x86_get_flags()) */
+    };
     uint8_t lf_op;                  /* the last arithmetic operation (x86.c), 0: none */
     uint32_t lf_res, lf_a, lf_b;    /* its result and operands */
 
     x86_model_t model;
+    x86_seg_t seg[6];               /* ES CS SS DS, the 386's FS GS */
 
     /* 286 */
-    uint16_t msw;
-    struct { uint32_t base; uint16_t limit; } gdtr, idtr;
-    x86_seg_t ldtr, tr;
+    union {
+        uint32_t cr0;               /* the 386's */
+        uint16_t msw;
+    };
 
     /* Memory */
     const uintptr_t *page;          /* X86_PAGES entries */
     uint32_t addr_mask;
-    x86_bus_t bus;
     uint32_t trap_lo, trap_hi;      /* where FE 38 nn traps (linear) */
 
     /* Interrupts (`lines`: any of them, one test between instructions) */
@@ -231,7 +268,14 @@ struct x86 {
     uint8_t cpl;                    /* the current privilege level (protected mode; 0 in real mode) */
 
     /* The core's own */
-    uint16_t ip0, sp0;              /* the instruction's IP (its first prefix) and SP */
+    union {                         /* the instruction's IP (its first prefix) and SP */
+        uint32_t eip0;
+        uint16_t ip0;
+    };
+    union {
+        uint32_t esp0;
+        uint16_t sp0;
+    };
     uint16_t last_prefix;           /* IP of its last prefix (the 8086's resumed strings) */
     int16_t bank;                   /* the prefetch queue's fill, in clocks of fetching (8088, 8086) */
     uint16_t busy;                  /* clocks the instruction's data transfers took the bus */
@@ -263,6 +307,16 @@ struct x86 {
     uint32_t q_lin;                 /* the instruction's linear address */
     uint8_t q_log_n, q_old_n;
     struct { uint32_t lin; uint8_t old; } q_log[8], q_old[6];
+
+    /* Seldom wanted: after the run loops' fields (the S3's loads reach a
+     * halfword in the struct's first 512 bytes, a word in its first 1 KB)
+     */
+    x86_bus_t bus;
+    struct { uint32_t base; uint16_t limit; } gdtr, idtr;    /* the 286's */
+    x86_seg_t ldtr, tr;
+    uint32_t cr2, cr3;              /* the 386's */
+    uint32_t dr[8];                 /* DR0-DR7 (4 and 5 aren't there: 6 and 7) */
+    uint32_t tr67[2];               /* TR6, TR7 */
     /* Segment windows worked out before, by base (x86.c's seg_window()):
      * valid while gen is window_gen (x86_flush() moves it on)
      */
@@ -350,11 +404,17 @@ void x86_flush(x86_t *cpu);
 uint16_t x86_get_flags(const x86_t *cpu);
 /* As POPF in real mode (all of TF, IF, DF and the arithmetic flags) */
 void x86_set_flags(x86_t *cpu, uint16_t flags);
+/* The 386's EFLAGS (the others': FLAGS) */
+uint32_t x86_get_eflags(const x86_t *cpu);
+void x86_set_eflags(x86_t *cpu, uint32_t eflags);
+
+/* A 16-bit register (0-7: AX CX DX BX SP BP SI DI) */
+#define X86_REG16(cpu, i)   ((cpu)->r.w[(i) << 1])
 
 /* An 8-bit register (0-7: AL CL DL BL AH CH DH BH) */
 static inline uint8_t *x86_reg8(x86_t *cpu, int r)
 {
-    return &cpu->r.b[((r & 3) << 1) | (r >> 2)];
+    return &cpu->r.b[((r & 3) << 2) | (r >> 2)];
 }
 
 /* Load a segment register: in real mode base = sel * 16; in protected

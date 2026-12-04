@@ -46,7 +46,7 @@ static uint32_t get_reg(emudbg_cpu_t *cpu, int reg)
 {
     const x86_t *c = cpu->core;
     if (reg <= R_SP) {
-        return c->r.w[s_gpr[reg]];
+        return c->r.w[s_gpr[reg] << 1];
     }
     if (reg <= R_SS) {
         return c->seg[s_seg[reg - R_CS]].sel;
@@ -56,7 +56,7 @@ static uint32_t get_reg(emudbg_cpu_t *cpu, int reg)
     case R_FLAGS: return x86_get_flags(c);
     case R_MSW: return c->msw;
     case R_PC: return linear(c, X86_CS, c->ip);
-    case R_SSP: return linear(c, X86_SS, c->r.w[X86_SP]);
+    case R_SSP: return linear(c, X86_SS, c->r.w[(X86_SP) << 1]);
     case R_CLOCKS: return (uint32_t)(c->cycles + (uint64_t)(int64_t)c->clk);
     case R_FCW: return c->has_fpu ? c->fpu.cw : 0;
     case R_FSW: return c->has_fpu ? c->fpu.sw : 0;
@@ -79,7 +79,7 @@ static void set_reg(emudbg_cpu_t *cpu, int reg, uint32_t v)
 {
     x86_t *c = cpu->core;
     if (reg <= R_SP) {
-        c->r.w[s_gpr[reg]] = (uint16_t)v;
+        c->r.w[s_gpr[reg] << 1] = (uint16_t)v;
     } else if (reg <= R_SS) {
         x86_load_seg(c, s_seg[reg - R_CS], (uint16_t)v);
     } else if (reg == R_IP) {
@@ -155,7 +155,7 @@ static int interrupts(emudbg_cpu_t *cpu, uint32_t *entries, int max)
     const x86_t *c = cpu->core;
     int n = 0;
     for (int i = 0; i < 16 && n < max; i++) {
-        if (i >= 8 && c->model != X86_80286) {
+        if (i >= 8 && c->model < X86_80286) {
             break;
         }
         uint32_t v = c->idtr.base + (uint32_t)(i < 8 ? 0x08 + i : 0x70 + i - 8) * 4;
@@ -169,7 +169,7 @@ static int interrupts(emudbg_cpu_t *cpu, uint32_t *entries, int max)
 static uint32_t stack(emudbg_cpu_t *cpu)
 {
     const x86_t *c = cpu->core;
-    return linear(c, X86_SS, c->r.w[X86_SP]);
+    return linear(c, X86_SS, c->r.w[(X86_SP) << 1]);
 }
 
 static void set_map(emudbg_cpu_t *cpu, const uint8_t *map)

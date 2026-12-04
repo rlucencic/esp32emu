@@ -523,7 +523,7 @@ static int decode(dis_t *d)
 
 int x86_disassemble_bytes(x86_model_t model, const uint8_t *bytes, uint16_t off, char *buf, int len)
 {
-    dis_t d = { .bytes = bytes, .max = 16, .off = off, .i286 = model == X86_80286, .out = buf, .len = len };
+    dis_t d = { .bytes = bytes, .max = 16, .off = off, .i286 = model >= X86_80286, .out = buf, .len = len };
     if (len > 0) {
         buf[0] = 0;
     }

@@ -1308,7 +1308,7 @@ int x87_exec(x86_t *c, uint8_t op, uint8_t mod, uint8_t reg, uint8_t rm, uint8_t
              uint16_t dp_seg)
 {
     x87_t *f = &c->fpu;
-    const bool i8087 = c->model != X86_80286;
+    const bool i8087 = c->model < X86_80286;
     uint8_t rm_byte = (uint8_t)(0xC0 | reg << 3 | rm);
     int g = op & 7;
     f80 v, a;
@@ -1433,7 +1433,7 @@ int x87_exec(x86_t *c, uint8_t op, uint8_t mod, uint8_t reg, uint8_t rm, uint8_t
             }
         case 7:
             if (reg == 4 && rm == 0 && !i8087) {
-                c->r.w[X86_AX] = f->sw;     /* FSTSW AX (the 287's) */
+                c->r.w[(X86_AX) << 1] = f->sw;     /* FSTSW AX (the 287's) */
                 return 15;
             }
             if (reg == 0) {         /* (FFREEP) */

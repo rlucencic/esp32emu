@@ -10,6 +10,7 @@
 #include <string.h>
 #include "x86.h"
 #include "x87.h"
+#include "x386.h"
 #include "emudbg.h"
 
 #define LIKELY(x)       __builtin_expect(!!(x), 1)
@@ -19,14 +20,14 @@
 
 enum { ES = X86_ES, CS = X86_CS, SS = X86_SS, DS = X86_DS };
 
-#define AX      c->r.w[X86_AX]
-#define CX      c->r.w[X86_CX]
-#define DX      c->r.w[X86_DX]
-#define BX      c->r.w[X86_BX]
-#define SP      c->r.w[X86_SP]
-#define BP      c->r.w[X86_BP]
-#define SI      c->r.w[X86_SI]
-#define DI      c->r.w[X86_DI]
+#define AX      c->r.w[(X86_AX) << 1]
+#define CX      c->r.w[(X86_CX) << 1]
+#define DX      c->r.w[(X86_DX) << 1]
+#define BX      c->r.w[(X86_BX) << 1]
+#define SP      c->r.w[(X86_SP) << 1]
+#define BP      c->r.w[(X86_BP) << 1]
+#define SI      c->r.w[(X86_SI) << 1]
+#define DI      c->r.w[(X86_DI) << 1]
 #define AL      c->r.b[0]
 #define AH      c->r.b[1]
 
@@ -180,6 +181,11 @@ static void set_szp(x86_t *c, uint32_t v, int w, uint16_t others, uint16_t which
 
 uint16_t x86_get_flags(const x86_t *c)
 {
+#if X86_HAS_386
+    if (c->model >= X86_80386) {
+        return (uint16_t)x386_get_eflags(c);
+    }
+#endif
     uint16_t f = (c->flags & ~ARITH) | arith_flags(c);
     if (c->model != X86_80286) {
         return (f & 0x0FD5) | 0xF002;
@@ -189,8 +195,35 @@ uint16_t x86_get_flags(const x86_t *c)
 
 void x86_set_flags(x86_t *c, uint16_t f)
 {
+#if X86_HAS_386
+    if (c->model >= X86_80386) {
+        x386_set_eflags(c, (x386_get_eflags(c) & 0xFFFF0000) | f);
+        return;
+    }
+#endif
     c->flags = f & ((c->model == X86_80286 && (c->msw & X86_MSW_PE)) ? 0x7FD5 : 0x0FD5);
     c->lf_op = LF_NONE;
+}
+
+uint32_t x86_get_eflags(const x86_t *c)
+{
+#if X86_HAS_386
+    if (c->model >= X86_80386) {
+        return x386_get_eflags(c);
+    }
+#endif
+    return x86_get_flags(c);
+}
+
+void x86_set_eflags(x86_t *c, uint32_t f)
+{
+#if X86_HAS_386
+    if (c->model >= X86_80386) {
+        x386_set_eflags(c, f);
+        return;
+    }
+#endif
+    x86_set_flags(c, (uint16_t)f);
 }
 
 static INLINE bool cond(const x86_t *c, int cc)
@@ -753,6 +786,12 @@ static void pm_x86_load_seg(x86_t *c, int s, uint16_t sel);
 
 void x86_load_seg(x86_t *c, int s, uint16_t sel)
 {
+#if X86_HAS_386
+    if (c->model >= X86_80386) {
+        x386_load_seg(c, s, sel);
+        return;
+    }
+#endif
     if (PE(c) && !c->in_run) {
         pm_x86_load_seg(c, s, sel);
         return;
@@ -841,13 +880,13 @@ static INLINE void set_rm8_(x86_t *c, const modrm_t *m, uint8_t v, const bool i2
 
 static INLINE uint16_t get_rm16_(x86_t *c, const modrm_t *m, const bool i286)
 {
-    return m->mod == 3 ? c->r.w[m->rm] : rd16(c, m->seg, m->off);
+    return m->mod == 3 ? c->r.w[(m->rm) << 1] : rd16(c, m->seg, m->off);
 }
 
 static INLINE void set_rm16_(x86_t *c, const modrm_t *m, uint16_t v, const bool i286)
 {
     if (m->mod == 3) {
-        c->r.w[m->rm] = v;
+        c->r.w[(m->rm) << 1] = v;
     } else {
         wr16(c, m->seg, m->off, v);
     }
@@ -1455,6 +1494,12 @@ static NOINLINE void interrupt(x86_t *c, uint8_t n)
 
 void x86_interrupt(x86_t *c, uint8_t n)
 {
+#if X86_HAS_386
+    if (c->model >= X86_80386) {
+        x386_interrupt(c, n);
+        return;
+    }
+#endif
     interrupt(c, n);
 }
 
@@ -1797,7 +1842,7 @@ static NOINLINE void task_switch(x86_t *c, uint16_t sel, desc_t *d, int kind)
     mem_wr16(c, ob + 0x0E, c->ip);
     mem_wr16(c, ob + 0x10, fl);
     for (int i = 0; i < 8; i++) {
-        mem_wr16(c, ob + 0x12 + 2u * i, c->r.w[i]);
+        mem_wr16(c, ob + 0x12 + 2u * i, c->r.w[(i) << 1]);
     }
     for (int s = 0; s < 4; s++) {
         mem_wr16(c, ob + 0x22 + 2u * s, c->seg[s].sel);
@@ -1828,7 +1873,7 @@ static NOINLINE void task_switch(x86_t *c, uint16_t sel, desc_t *d, int kind)
         nfl |= X86_NT;
     }
     for (int i = 0; i < 8; i++) {
-        c->r.w[i] = mem_rd16(c, nb + 0x12 + 2u * i);
+        c->r.w[(i) << 1] = mem_rd16(c, nb + 0x12 + 2u * i);
     }
     uint16_t sels[4];
     for (int s = 0; s < 4; s++) {
@@ -2291,7 +2336,7 @@ static NOINLINE void loadall(x86_t *c)
     c->seg[ES].sel = mem_rd16(c, 0x824);
     static const uint8_t order[8] = { X86_DI, X86_SI, X86_BP, X86_SP, X86_BX, X86_DX, X86_CX, X86_AX };
     for (int i = 0; i < 8; i++) {
-        c->r.w[order[i]] = mem_rd16(c, 0x826 + 2u * i);
+        c->r.w[order[i] << 1] = mem_rd16(c, 0x826 + 2u * i);
     }
     loadall_seg(c, &c->seg[ES], 0x836);
     loadall_seg(c, &c->seg[CS], 0x83C);
@@ -2567,7 +2612,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so)
         desc_t d;
         bool ok = visible(c, get_rm16(c, &m), &d, op == 0x02 ? 0 : 1);
         if (ok) {
-            c->r.w[m.reg] = op == 0x02 ? (uint16_t)(d.access << 8) : d.w0;
+            c->r.w[(m.reg) << 1] = op == 0x02 ? (uint16_t)(d.access << 8) : d.w0;
         }
         set_zf(c, ok);
         c->clk += T(m, 14, 16);
@@ -2679,7 +2724,7 @@ static NOINLINE void op_186(x86_t *c, code_t *q, uint8_t op, int rep, int so)
         }
         int16_t lo = (int16_t)rd16(c, m.seg, m.off);
         int16_t hi = (int16_t)rd16(c, m.seg, (uint16_t)(m.off + 2));
-        int16_t i = (int16_t)c->r.w[m.reg];
+        int16_t i = (int16_t)c->r.w[(m.reg) << 1];
         c->clk += 13;
         if (i < lo || i > hi) {
             c->ip = c->ip0;
@@ -2701,7 +2746,7 @@ static NOINLINE void op_186(x86_t *c, code_t *q, uint8_t op, int rep, int so)
         int16_t a = (int16_t)get_rm16(c, &m);
         int16_t b = op == 0x69 ? (int16_t)fetch16(c, q) : (int8_t)fetch8(c, q);
         int32_t r = (int32_t)a * b;
-        c->r.w[m.reg] = (uint16_t)r;
+        c->r.w[(m.reg) << 1] = (uint16_t)r;
         set_szp(c, (uint16_t)r, 1, r != (int16_t)r ? CF | OF : 0, CF | OF);
         c->clk += T(m, 21, 24);
         break;
@@ -2716,7 +2761,7 @@ static NOINLINE void op_186(x86_t *c, code_t *q, uint8_t op, int rep, int so)
             undefined(c);
         }
         decode(c, q, &m, so);
-        uint16_t d = get_rm16(c, &m), sr = c->r.w[m.reg];
+        uint16_t d = get_rm16(c, &m), sr = c->r.w[(m.reg) << 1];
         if ((d & 3) < (sr & 3)) {
             set_rm16(c, &m, (uint16_t)((d & ~3) | (sr & 3)));
             set_zf(c, true);
@@ -2750,7 +2795,7 @@ static INLINE void alu_group(x86_t *c, code_t *q, uint8_t op, const int form, in
         break;
     case 1:         /* Ev, Gv */
         decode(c, q, &m, so);
-        r = alu(c, aop, get_rm16(c, &m), c->r.w[m.reg], 1);
+        r = alu(c, aop, get_rm16(c, &m), c->r.w[(m.reg) << 1], 1);
         if (!cmp) {
             set_rm16(c, &m, (uint16_t)r);
         }
@@ -2766,9 +2811,9 @@ static INLINE void alu_group(x86_t *c, code_t *q, uint8_t op, const int form, in
         break;
     case 3:         /* Gv, Ev */
         decode(c, q, &m, so);
-        r = alu(c, aop, c->r.w[m.reg], get_rm16(c, &m), 1);
+        r = alu(c, aop, c->r.w[(m.reg) << 1], get_rm16(c, &m), 1);
         if (!cmp) {
-            c->r.w[m.reg] = (uint16_t)r;
+            c->r.w[(m.reg) << 1] = (uint16_t)r;
         }
         c->clk += i286 ? T(m, 2, 7) : T(m, 3, 9);
         break;
@@ -2892,15 +2937,15 @@ dispatch:
     case 0x3F: aas(c); c->clk += i286 ? 3 : 4; break;
 
     case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
-        c->r.w[op & 7] = (uint16_t)inc(c, c->r.w[op & 7], 1);
+        c->r.w[(op & 7) << 1] = (uint16_t)inc(c, c->r.w[(op & 7) << 1], 1);
         c->clk += 2;
         break;
     case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
-        c->r.w[op & 7] = (uint16_t)dec(c, c->r.w[op & 7], 1);
+        c->r.w[(op & 7) << 1] = (uint16_t)dec(c, c->r.w[(op & 7) << 1], 1);
         c->clk += 2;
         break;
     case 0x50: case 0x51: case 0x52: case 0x53: case 0x55: case 0x56: case 0x57:
-        push16(c, c->r.w[op & 7]);
+        push16(c, c->r.w[(op & 7) << 1]);
         c->clk += i286 ? 3 : 11;
         break;
     case 0x54:                                      /* PUSH SP */
@@ -2915,7 +2960,7 @@ dispatch:
         break;
     case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
         v = pop16(c);
-        c->r.w[op & 7] = v;
+        c->r.w[(op & 7) << 1] = v;
         c->clk += i286 ? 5 : 8;
         break;
 
@@ -2960,7 +3005,7 @@ dispatch:
         break;
     case 0x85:                                      /* TEST Ev, Gv */
         decode(c, q, &m, so);
-        alu(c, 4, get_rm16(c, &m), c->r.w[m.reg], 1);
+        alu(c, 4, get_rm16(c, &m), c->r.w[(m.reg) << 1], 1);
         c->clk += i286 ? T(m, 2, 6) : T(m, 3, 9);
         break;
     case 0x86: {                                    /* XCHG Eb, Gb */
@@ -2974,8 +3019,8 @@ dispatch:
     case 0x87:                                      /* XCHG Ev, Gv */
         decode(c, q, &m, so);
         v = get_rm16(c, &m);
-        set_rm16(c, &m, c->r.w[m.reg]);
-        c->r.w[m.reg] = v;
+        set_rm16(c, &m, c->r.w[(m.reg) << 1]);
+        c->r.w[(m.reg) << 1] = v;
         c->clk += i286 ? T(m, 3, 5) : T(m, 4, 17);
         break;
     case 0x88:                                      /* MOV Eb, Gb */
@@ -2985,7 +3030,7 @@ dispatch:
         break;
     case 0x89:                                      /* MOV Ev, Gv */
         decode(c, q, &m, so);
-        set_rm16(c, &m, c->r.w[m.reg]);
+        set_rm16(c, &m, c->r.w[(m.reg) << 1]);
         c->clk += i286 ? T(m, 2, 3) : T(m, 2, 9);
         break;
     case 0x8A:                                      /* MOV Gb, Eb */
@@ -2995,7 +3040,7 @@ dispatch:
         break;
     case 0x8B:                                      /* MOV Gv, Ev */
         decode(c, q, &m, so);
-        c->r.w[m.reg] = get_rm16(c, &m);
+        c->r.w[(m.reg) << 1] = get_rm16(c, &m);
         c->clk += i286 ? T(m, 2, 5) : T(m, 2, 8);
         break;
     case 0x8C:                                      /* MOV Ew, Sw */
@@ -3013,7 +3058,7 @@ dispatch:
                 undefined(c);
             }
         } else {
-            c->r.w[m.reg] = m.off;
+            c->r.w[(m.reg) << 1] = m.off;
         }
         c->clk += i286 ? 3 : 2 + m.ea;
         break;
@@ -3049,8 +3094,8 @@ dispatch:
         break;
     case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
         v = AX;
-        AX = c->r.w[op & 7];
-        c->r.w[op & 7] = v;
+        AX = c->r.w[(op & 7) << 1];
+        c->r.w[(op & 7) << 1] = v;
         c->clk += 3;
         break;
     case 0x98:                                      /* CBW */
@@ -3154,7 +3199,7 @@ dispatch:
         c->clk += i286 ? 2 : 4;
         break;
     case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF:
-        c->r.w[op & 7] = fetch16(c, q);
+        c->r.w[(op & 7) << 1] = fetch16(c, q);
         c->clk += i286 ? 2 : 4;
         break;
 
@@ -3193,7 +3238,7 @@ dispatch:
         }
         v = rd16(c, m.seg, m.off);
         t = rd16(c, m.seg, (uint16_t)(m.off + 2));
-        c->r.w[m.reg] = v;
+        c->r.w[(m.reg) << 1] = v;
         load_seg(c, op == 0xC4 ? ES : DS, t);
         c->clk += i286 ? 7 : 16 + m.ea;
         break;
@@ -3288,7 +3333,7 @@ dispatch:
 
     case 0xD0: case 0xD1: case 0xD2: case 0xD3: {   /* shifts by 1, by CL */
         decode(c, q, &m, so);
-        unsigned n = op < 0xD2 ? 1 : (i286 ? (c->r.b[2] & 31) : c->r.b[2]);
+        unsigned n = op < 0xD2 ? 1 : (i286 ? (c->r.b[4] & 31) : c->r.b[4]);
         if (op & 1) {
             v = get_rm16(c, &m);
             set_rm16(c, &m, (uint16_t)shift(c, m.reg, v, n, 1));
@@ -3855,6 +3900,11 @@ static NOINLINE void run_debug(x86_t *c)
 
 X86_HOT int32_t x86_run(x86_t *c, int32_t clocks)
 {
+#if X86_HAS_386
+    if (c->model >= X86_80386) {
+        return x386_run(c, clocks);
+    }
+#endif
     c->budget = clocks;
     c->clk = 0;
     c->in_run = true;
@@ -3892,6 +3942,11 @@ static NOINLINE void step_one(x86_t *c)
 
 int32_t x86_step(x86_t *c)
 {
+#if X86_HAS_386
+    if (c->model >= X86_80386) {
+        return x386_step(c);
+    }
+#endif
     c->clk = c->budget = 0;
     c->single = true;
     c->in_run = true;
@@ -3917,8 +3972,8 @@ void x86_init(x86_t *c, x86_model_t model, const x86_bus_t *bus, const uintptr_t
     c->model = model;
     c->bus = *bus;
     c->page = page;
-    c->addr_mask = model == X86_80286 ? 0xFFFFFF : 0xFFFFF;
-    c->max_len = model == X86_80286 ? 10 : 255;
+    c->addr_mask = model >= X86_80286 ? 0xFFFFFF : 0xFFFFF;
+    c->max_len = model == X86_80286 ? 10 : model >= X86_80386 ? 15 : 255;
     switch (model) {
     case X86_8088: c->wait[0] = c->wait[1] = 4; c->xfer = 4; break;
     case X86_8086: c->wait[0] = 0; c->wait[1] = 4; c->xfer = 4; break;
@@ -3930,24 +3985,25 @@ void x86_reset(x86_t *c)
 {
     if (c->has_fpu) {
         bool error = c->fpu.error;
-        x87_reset(&c->fpu, c->model != X86_80286);      /* (RESET reaches it too) */
+        x87_reset(&c->fpu, c->model < X86_80286);       /* (RESET reaches it too) */
         if (error && c->bus.fpu_error) {
             c->bus.fpu_error(c->bus.ctx, false);
         }
     }
     memset(&c->r, 0, sizeof(c->r));
-    for (int s = 0; s < 4; s++) {
+    for (int s = 0; s < 6; s++) {
         full_seg(&c->seg[s], 0, 0);
     }
-    c->flags = 0;
+    c->eflags = 0;
     c->lf_op = LF_NONE;
     if (c->model == X86_80286) {
         full_seg(&c->seg[CS], 0xF000, 0xFF0000);
-        c->ip = 0xFFF0;
-        c->msw = 0xFFF0;
+        c->eip = 0xFFF0;
+        c->cr0 = 0xFFF0;
     } else {
         full_seg(&c->seg[CS], 0xFFFF, 0xFFFF0);
-        c->ip = 0;
+        c->eip = 0;
+        c->cr0 = 0;
     }
     c->idtr.base = 0;
     c->idtr.limit = 0x3FF;
@@ -3964,6 +4020,11 @@ void x86_reset(x86_t *c)
     c->bank = 0;
     c->faulting = 0;
     c->q_log_n = c->q_old_n = 0;
+#if X86_HAS_386
+    if (c->model >= X86_80386) {
+        x386_reset(c);
+    }
+#endif
     x86_flush(c);
     /* (from a bus callback: the instruction leaves IP so) */
     c->fetched = 0;
@@ -3975,14 +4036,14 @@ void x86_reset(x86_t *c)
 void x86_set_fpu(x86_t *c, bool present)
 {
     c->has_fpu = present;
-    x87_reset(&c->fpu, c->model != X86_80286);
+    x87_reset(&c->fpu, c->model < X86_80286);
 }
 
 void x86_set_wait(x86_t *c, int waits)
 {
     c->mem_wait = (uint8_t)waits;
     c->wait[0] = (uint8_t)(c->model == X86_8088 ? 4 + waits : waits);
-    c->wait[1] = (uint8_t)(c->model == X86_80286 ? 2 + 2 * waits : 4 + 2 * waits);
+    c->wait[1] = (uint8_t)(c->model >= X86_80286 ? 2 + 2 * waits : 4 + 2 * waits);
 }
 
 void x86_flush(x86_t *c)
@@ -3993,14 +4054,14 @@ void x86_flush(x86_t *c)
         c->window_gen = 1;
         memset(c->windows, 0, sizeof(c->windows));
     }
-    for (int s = 0; s < 4; s++) {
+    for (int s = 0; s < 6; s++) {
         seg_stale(&c->seg[s]);
     }
 }
 
 void x86_set_a20(x86_t *c, bool open)
 {
-    if (c->model == X86_80286) {
+    if (c->model >= X86_80286) {
         c->addr_mask = open ? 0xFFFFFF : 0xEFFFFF;
         x86_flush(c);
     }
