@@ -270,14 +270,15 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
 | `components/emu/include/emu/emu.h` | The machine interface (`emu_machine_t`) and runtime API |
 | `components/emu/emu.c` | Boot order, emulation task (core 1), presenter (its drawing in internal RAM on the S3, `PRESENT_HOT`: from flash/PSRAM it took the shared instruction cache from core 1's emulation, 3-6% of the PC's Wolfenstein 3D), stats, temperature, supervisor (touch: setup corner and machine touches; the main task shows the setup screen for it), pausing |
 | `components/emu/setup_ui.c` | LVGL setup screen (status, WiFi, password, Bluetooth, pairing, drives, images) |
-| `components/emu/web.c` + `web/index.html` | Web server and the page (one page for all machines, the sdl* ones built in too: it reads `/api/info`). Its bars judge their values (`judged()`, 2026-12-02): the page's green where good, through yellow and orange to its red where bad. Fills (`bar()`: the cores' load, PSRAM, the SD card, the drives' space, every row's bar; the machines send Free RAM as the part used) redden as they fill (by the square: half full yellow-green, 90% orange-red); levels (`levelBar()`: speed, green from 100% up; a Bluetooth device's battery) as they fall (80% yellow-green, 50% orange). The upload's progress bar keeps the accent colour |
+| `components/emu/web.c` + `web/index.html` | Web server and the page (one page for all machines, the sdl* ones built in too: it reads `/api/info`). Its bars judge their values (`judged()`, 2026-12-02): the page's green where good, through yellow and orange to its red where bad. Fills (`bar()`: the cores' load, PSRAM, the SD card, the drives' space, every row's bar; the machines send Free RAM as the part used) redden as they fill (by the square: half full yellow-green, 90% orange-red); levels (`levelBar()`: speed, green from 100% up; a Bluetooth device's battery) as they fall (80% yellow-green, 50% orange). The upload's progress bar keeps the accent colour. Uploads and downloads run in TRANSFERS tasks made at start (their stacks out of DMA-capable RAM: see "DMA RAM during web transfers") |
 | `components/emu/disks.c` | Disk image folder, drives, NVS memory of inserted disks, blank disks |
 | `components/emu/console.c` | Serial console (`include/emu/console.h` lists the commands), with `p [samples] [core]`: a 20 kHz sampling profiler of a core (1 the emulation, 0 the presenter, WiFi, ...); its buffer only as large as asked, from PSRAM or else internal RAM (a running Atari ST leaves the MaTouch ~200 KB of PSRAM: the old fixed 128 KB failed, `no samples`) |
+| `components/emu/heap_watch.c` | The console's `h` in a measurement build (`CONFIG_HEAP_TRACING_STANDALONE`; not compiled otherwise): which callers hold internal DMA-capable RAM at its lowest ("DMA RAM during web transfers") |
 | `components/emu/ble_hid.c` | BLE HID host: pairing, reconnecting, reports -> HID usages |
 | `components/emu/usb_hid.c` | Tab5: USB keyboards and mice (boot protocol) on the USB-A port, the same callbacks as BLE's |
 | `components/emu/net.c` | WiFi station + SNTP |
 | `components/emu/lcd.c`, `lcd_tab5.c`, `touch.c`, `sdcard.c`, `speaker.c` | Board drivers; `include/emu/board.h` picks the board's header |
-| `components/emu/tab5.c`, `tab5_keyboard.c` | Tab5: battery charging and its state (`battery.h`), the ESP32-C6 (power, esp_hosted, its Bluetooth controller), the Tab5 Keyboard |
+| `components/emu/tab5.c`, `tab5_keyboard.c` | Tab5: battery charging and its state (`battery.h`), the ESP32-C6 (power, esp_hosted, its Bluetooth controller; esp_hosted's received packets copied into PSRAM first, through its `g_hosted_osi_funcs`), the Tab5 Keyboard |
 | `components/fatfs/` | ESP-IDF 5.5.6's fatfs with `FF_FS_EXFAT` 1 (from esp32_basic): exFAT SD cards; `vfs/vfs_fat.c` refuses positions and sizes the 32-bit `off_t` can't hold (EOVERFLOW, the size in `st_blocks`: see the lessons). Overrides ESP-IDF's for every project: update it with ESP-IDF |
 | `components/esp_lcd/` | ESP-IDF 5.5.6's esp_lcd (without test_apps), one change marked `esp32emu` in `rgb/esp_lcd_panel_rgb.c` (+ `emu_lcd_rgb_resyncs` in its header): see the lessons. Overrides ESP-IDF's for every project and both boards (a `reconfigure` picks it up): update it with ESP-IDF |
 | `idf6/esp_lcd/`, `idf6/fatfs/` | The same two for ESP-IDF 6 (6.1.1's, the same changes: `FF_FS_EXFAT` 1 and the guards in `ffconf.h`; the resync check in `lcd_rgb_panel_try_restart_transmission()`). See "ESP-IDF 6.1" |
@@ -287,7 +288,8 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
 | `components/emu/json.c` | Small JSON builder for the web API |
 | `tools/emu_console.py` | Console client (run with the IDF venv's Python, `-I`); `profile ELF [N [TOP [CORE]]]` runs `p` and names the hottest functions (the ROM's too, from the chip's ROM ELF; a static name in several files gets its file) |
 | `tools/disk_api_check.py` | The web API's disk operations on a board in whatever state it is (`--state setup\|running\|paused`): `/api/info`, `/api/status`, `/api/disks` parse and agree, an empty drive's eject and a missing name's insert (409 while paused), `--new` every blank size `/api/info` offers (made, listed, deleted), `--unavailable` sizes refused with its reason, `--upload-mb N` an upload (by curl) under polling every 0.2 s, downloaded back and compared; it deletes only what it made |
-| `tools/sd_soak.py` | SD reliability under load: `--boots N` restarts of a board (the MaTouch by opening its UART, the Tab5 by esptool's watchdog reset), each with the machine started (`--start`), console lines typed (`--type`, the console's T: a disk-heavy loop) and for `--minutes` uploads of `--upload-mb` random bytes downloaded back and compared, `/api/status` every second (the internal and DMA heap's lows, the uptime: a drop is an unexpected restart); `--stop` lines after; a JSON line a boot (`--log`) and a table |
+| `tools/sd_soak.py` | SD reliability under load: `--boots N` restarts of a board (the MaTouch by opening its UART, the Tab5 by esptool's watchdog reset), each with the machine started (`--start`), console lines typed (`--type`, the console's T: a disk-heavy loop) and for `--minutes` uploads of `--upload-mb` random bytes downloaded back and compared, `/api/status` every second (the internal and DMA heap's lows, the uptime: a drop is an unexpected restart); `--before` console lines just before the transfers (e.g. `h 1`), `--stop` lines after; a JSON line a boot (`--log`), a table, `--console FILE` everything the console printed |
+| `tools/heap_decode.py` | The console's `h` output (`HEAPGRP` lines) with the callers named through addr2line: `heap_decode.py CONSOLE.txt ELF ADDR2LINE` |
 | `tools/sd_folders.ps1` | An SD card's shared folders (until 2026-11-17: `roms`, `floppies`, `disks`, `atari`) into each machine's own (`<folder>/roms` for its cartridges and the ROMs that override the built-in ones, the cartridges from `cbm`, `coco`, `cpc`, `msx` there too; the Macs share `mac`), as rpi5emu's `tools/data_folders.sh` does the Pi's data folder. `-DryRun` only says. Runs on Linux too (`pwsh` 7.6, a .NET global tool on the PC: `dotnet tool install --global PowerShell --version 7.6.10`; 7.7.0's Linux package is missing on NuGet): checked 2026-11-18 on a made-up card with a file for every rule, nested folders right, a name already there kept |
 
 ## How a machine plugs in
@@ -904,7 +906,30 @@ boards send none of them and their page reads as before.
   are ~9 KB of main SRAM (the presenter's "internal DMA RAM free" line at
   start) and the rest LP SRAM. After a change that takes internal RAM,
   look at esp32ami's speed on the board; a task stack's address says
-  where it went.
+  where it went. (A transfer task's stack there cut the Tab5's uploads
+  from 0.74 to 0.45 MB/s, 2026-12-04.)
+- **Plain `malloc()` under 16 KB drains internal RAM before PSRAM**
+  (2026-12-04, TODO 1): `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` (16384)
+  sends it to internal RAM while any is left, and only then to PSRAM, with
+  no error. esp_hosted's copy of every received WiFi packet (1494 bytes)
+  took the Tab5's DMA-capable RAM from ~45 KB to 80 bytes during uploads
+  (28 packets waiting for lwIP). Anything allocated per packet or per
+  transfer wants PSRAM first by its caps (`heap_caps_malloc_prefer()`);
+  found with the console's `h` (heap tracing, "DMA RAM during web
+  transfers").
+- **A heap's "minimum since boot" adds up each region's own lows**:
+  `heap_caps_get_minimum_free_size()` sums every region's lowest, which
+  may have come at different times. The Tab5's internal DMA-capable RAM
+  read 300 bytes "lowest" while a task looking every tick never saw it
+  under 41 KB. The free size polled is a real moment; the minimum only a
+  bound (`dma_min` on the web page).
+- **Where a task's stack lands depends on what is free just then**: the
+  S3's `xTaskCreate` takes internal RAM, the DMA-capable DRAM if a block
+  fits, else the 8 KB of RTC RAM. A measurement build with less DRAM put
+  the transfer task's 6 KB stack in RTC RAM and hid the drain it was meant
+  to find (DMA RAM 3 KB instead of 12 bytes); the RTC RAM's free space
+  (`internal_free` less `dma_free`) had fallen by 6 KB instead. Compare
+  both lows, and give stacks a home by their caps.
 
 ## Repositories
 
@@ -1172,4 +1197,70 @@ alone leaves 8 KB on the MaTouch, ~40 KB on the Tab5 between polls; its
 then (a WiFi buffer, a new I2S or SD buffer) would fail. The MaTouch's
 WiFi may take 32 dynamic RX buffers of ~1.6 KB from it
 (`CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM`; TCP window 16 KB); the Tab5's
-TCP window is 65535 (ESP-Hosted over SDIO). Not traced yet: TODO 1.
+TCP window is 65535 (ESP-Hosted over SDIO). Traced and fixed the same day: the next section.
+
+## DMA RAM during web transfers (2026-12-04, TODO 1)
+
+What took the internal DMA-capable RAM, found with the console's `h`
+(`heap_watch.c`) in measurement builds of esp32pc: the heap traced from
+`h 1` (allocations kept until freed, their callers), a task copying the
+internal DMA-capable ones held at each new low of the free size, `h 0`
+printing that copy grouped by call stack (`tools/heap_decode.py` names the
+callers). `sd_soak.py --before 'h 1' --stop 'h 0' --console FILE` runs it.
+
+- **The MaTouch**: the transfer task, made for each upload or download
+  with a 6 KB stack in internal RAM. The DMA-capable DRAM took it whenever a
+  block that size was free, and fell from ~8 KB to 12 bytes; when none
+  was, it went to the RTC RAM (8 KB, internal, not DMA-capable), which is
+  how the first traced build missed it (DMA RAM 3 KB instead, the RTC
+  RAM's free space 6 KB lower). Besides it, a transfer holds ~3 KB of
+  small pieces there: the request's async copy (548 + 128 + 84 bytes),
+  newlib's FILE block (428, kept), the task's TCB (352), lwIP's mailboxes
+  for a connection, mDNS packets.
+- **The Tab5**: esp_hosted's SDIO receive task copies every WiFi packet
+  into `malloc()`'s memory (`sdio_drv.c`), internal RAM first under
+  `SPIRAM_MALLOC_ALWAYSINTERNAL`: 28 packets of 1494 bytes waiting for
+  lwIP (its 64 KB window) took 40 KB of the 45 KB, down to ~80 bytes.
+- **The fixes**: the transfers run in two tasks made at start, taking
+  requests from a queue (`web.c`), their stacks where `TRANSFER_CAPS`
+  says, else in PSRAM at priority 4 (a transfer alone takes the other).
+  The S3: RTC RAM (one 6 KB stack fits; the second in PSRAM). The P4:
+  internal RAM, 4 KB each (its LP RAM is slow from the main cores:
+  uploads 0.45 MB/s). A transfer used at most 2.6 KB of stack. On the
+  Tab5, `tab5.c` points esp_hosted's `g_hosted_osi_funcs._h_malloc` at a
+  PSRAM-first allocator before the radio starts (esp_hosted is a managed
+  component: not patched in place).
+
+`sd_soak.py` as in "SD under memory pressure" (the PC on a copy of the
+MS-DOS disk in a copy loop, uploads and downloads under polling), 4
+minutes a boot:
+
+| | DMA free, polled low | up MB/s | down MB/s |
+|---|---|---|---|
+| MaTouch, before (5 boots) | 19-267 B | 0.16 | 0.16-0.19 |
+| MaTouch, stack in PSRAM (3) | 5.0-5.5 KB | 0.15 | 0.12-0.13 |
+| MaTouch, stack in RTC RAM (4) | 5.5-6.0 KB | 0.14-0.15 | 0.12-0.15 |
+| Tab5, before (3) | 2.0-2.2 KB | 0.57 | 1.28-1.35 |
+| Tab5, stacks in PSRAM, packets in PSRAM (3) | 36 KB | 0.72-0.75 | 1.01-1.05 |
+| Tab5, stacks in LP RAM (2) | 36 KB | 0.44-0.45 | 0.97-0.98 |
+| Tab5, 4 KB internal stacks, packets in PSRAM (3) | 27-28.5 KB | 0.68-0.74 | 1.00-1.05 |
+| Tab5, the same, packets as before (1) | 2.2 KB | 0.56 | 1.00 |
+
+No restart, every transfer the same, in every run. Without the guest's
+load the PSRAM stacks moved 0.16 up and 0.20 down on the MaTouch, 0.93 and
+1.19 on the Tab5 (1.01 and 1.25 with internal ones): a PSRAM stack costs
+only while the machine's own PSRAM traffic evicts it from the cache.
+`dma_min` stays low on the Tab5 (300 bytes) because it adds up each
+region's lowest (see the lessons): the watching task never saw the free
+size under 41 KB there. The machine's start takes ~68 KB of internal RAM
+on the Tab5 for good (the presenter's buffers, task stacks, I2S
+descriptors).
+
+Measurement builds (esp32pc, a build folder of their own, the app flashed
+alone with esptool): `build/sdkconfig` copied with
+`CONFIG_HEAP_TRACING_STANDALONE`, `CONFIG_HEAP_TRACE_HASH_MAP` and
+`CONFIG_HEAP_TRACE_HASH_MAP_IN_EXT_RAM` (a free walks every record
+otherwise), `CONFIG_HEAP_TRACING_STACK_DEPTH=10`; the Tab5's also
+`CONFIG_ESP_SYSTEM_USE_FRAME_POINTER` (RISC-V's call stacks), the
+bootloader's log level at WARN (it outgrew its 24 KB) and
+`CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH` (internal RAM overflowed at link).

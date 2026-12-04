@@ -5,19 +5,21 @@ and downloads through the web page meanwhile, the board's memory polled.
 
     sd_soak.py --board matouch|tab5 --port PORT --host ADDRESS
                [--boots N] [--minutes M] [--start "t X Y"] [--settle S]
-               [--type "LINE"]... [--stop "CMD"]... [--upload-mb N]
-               [--log FILE]
+               [--type "LINE"]... [--before "CMD"]... [--stop "CMD"]...
+               [--upload-mb N] [--log FILE] [--console FILE]
 
 Each boot: the board restarted (the MaTouch by opening its UART, which
 pulses its reset; the Tab5 by esptool's watchdog reset), its reset reason
 and memory read from /api/status at the setup screen, --start touched, the
 machine given --settle seconds, each --type line sent as the console's T
-(text, \\n for Enter), then for --minutes: /api/status every second (the
+(text, \\n for Enter), each --before command (console lines, e.g. "h 1"
+to start a measurement build's heap trace), then for --minutes: /api/status every second (the
 internal and internal DMA heap's free and lowest, the uptime: a drop is an
 unexpected restart) and, back to back, an image of --upload-mb random bytes
 uploaded, downloaded back, compared and deleted. Then each --stop command
 (console lines, e.g. "K 1d 1" for Ctrl held) and the next boot. A JSON
-line per boot to --log and a table at the end.
+line per boot to --log and a table at the end; --console keeps everything
+the console printed (e.g. the heap trace's "h 0").
 
 The console stays open through a boot: on the MaTouch opening it restarts
 the board. Only files this script makes (zzsoak*) are deleted.
@@ -47,12 +49,17 @@ def status(host, timeout=3):
         return None
 
 
+CONSOLE = []        # everything the console printed, with --console
+
+
 def drain(port, secs, sink=None):
     end = time.time() + secs
     while time.time() < end:
         data = port.read(65536)
-        if data and sink is not None:
-            sink.append(data)
+        if data:
+            CONSOLE.append(data)
+            if sink is not None:
+                sink.append(data)
 
 
 def wait_state(port, host, want, secs):
@@ -133,6 +140,9 @@ def one_boot(a, n, port):
         port.write(("T " + line + "\n").encode())
         drain(port, 2)
     drain(port, 10)
+    for cmd in a.before:
+        port.write((cmd + "\n").encode())
+        drain(port, 1)
 
     result = {"ok": 0, "failed": 0, "errors": [], "up_s": [], "down_s": []}
     stop = threading.Event()
@@ -186,10 +196,12 @@ def main():
     p.add_argument("--start", default="t 850 532")
     p.add_argument("--settle", type=float, default=40)
     p.add_argument("--type", action="append", default=[])
+    p.add_argument("--before", action="append", default=[])
     p.add_argument("--stop", action="append", default=[])
     p.add_argument("--upload-mb", type=int, default=2)
     p.add_argument("--ext", default=".img", help="the uploads' extension (one the machine lists)")
     p.add_argument("--log")
+    p.add_argument("--console")
     a = p.parse_args()
     recs = []
     port = None
@@ -203,6 +215,9 @@ def main():
                 f.write(json.dumps(rec) + "\n")
     if port is not None:
         port.close()
+    if a.console:
+        with open(a.console, "wb") as f:
+            f.write(b"".join(CONSOLE))
     print(f"\n{'boot':>4} {'reset':>16} {'restarts':>8} {'xfer ok':>7} {'failed':>6} {'int low':>8} "
           f"{'int min':>8} {'dma low':>8} {'dma min':>8} {'up MB/s':>7} {'dn MB/s':>7}")
     for r in recs:

@@ -26,6 +26,8 @@
 #include "driver/i2c_master.h"
 #include "esp_hosted.h"
 #include "esp_hosted_misc.h"
+#include "esp_hosted_os_abstraction.h"
+#include "esp_heap_caps.h"
 #include "esp_io_expander.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -384,8 +386,24 @@ void tab5_init(void)
     s_c6_powered_at = esp_timer_get_time();
 }
 
+/* esp_hosted copies each WiFi packet it receives into malloc()'s memory,
+ * and under CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL (16 KB) that is internal
+ * RAM while any is left: during an upload a 64 KB TCP window's packets
+ * (1494 bytes each, 28 waiting for lwIP at once) took ~40 KB of it, down to
+ * 80 bytes (TODO 1; task stacks and drivers' DMA buffers need it). PSRAM
+ * first, where they went anyway once internal RAM ran out: 28 KB stay free
+ * during uploads, which went from 0.56 to 0.74 MB/s (downloads the same).
+ * Through its function table: its own calloc and realloc keep plain malloc.
+ */
+static void *hosted_malloc_psram(size_t size)
+{
+    return heap_caps_malloc_prefer(size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+}
+
 bool tab5_radio_start(void)
 {
+    g_hosted_osi_funcs._h_malloc = hosted_malloc_psram;
+
     /* The C6 boots while the screen comes up */
     int64_t ready = s_c6_powered_at + BOARD_C6_BOOT_MS * 1000LL;
     int64_t now = esp_timer_get_time();

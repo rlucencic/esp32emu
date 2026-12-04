@@ -1,7 +1,7 @@
 # The emulator runtime (see include/emu/emu.h) for two boards, by target:
 #   esp32s3  Makerfabs MaTouch ESP32-S3 7" (RGB panel, GT911, MAX98357A)
 #   esp32p4  M5Stack Tab5 (MIPI-DSI through the BSP, ESP32-C6 radio)
-set(srcs "emu.c" "console.c" "disks.c" "json.c" "sdcard.c" "touch.c")
+set(srcs "emu.c" "console.c" "disks.c" "heap_watch.c" "json.c" "sdcard.c" "touch.c")
 set(embed "")
 set(board_requires "")
 if(IDF_TARGET STREQUAL "esp32p4")

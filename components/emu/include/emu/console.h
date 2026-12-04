@@ -23,6 +23,12 @@
  *   u [seconds]        until the machine has typed what its T gave it (at
  *                      most 60 s): "typed", "still typing after <n> s", or
  *                      "no typing" (emu_machine_t.typing)
+ *   h 1|2|0            a measurement build's heap trace (heap_watch.c: needs
+ *                      CONFIG_HEAP_TRACING_STANDALONE): 1 starts it, 2 prints
+ *                      the internal DMA-capable allocations made since and
+ *                      still held, 0 stops and prints those held at the
+ *                      lowest point: "HEAPGRP <bytes> <count> <size>
+ *                      <callers>" lines (tools/heap_decode.py names them)
  *
  * Anything else goes to the machine (emu_machine_t.console_command), e.g.
  * keys and mouse.

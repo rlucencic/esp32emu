@@ -37,6 +37,8 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mdns.h"
@@ -84,6 +86,14 @@
 #endif
 #define STATUS_SIZE     8192            /* the machine cards run to ~2 KB of HTML in JSON */
 #define TRANSFERS       2           /* uploads + downloads at the same time */
+/* Their tasks' stacks (see "Long transfers" below) */
+#if CONFIG_IDF_TARGET_ESP32S3
+#define TRANSFER_STACK  6144
+#define TRANSFER_CAPS   MALLOC_CAP_RTCRAM
+#else
+#define TRANSFER_STACK  4096
+#define TRANSFER_CAPS   (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#endif
 
 static const char *TAG = "web";
 
@@ -732,9 +742,25 @@ static esp_err_t disk_get_work(httpd_req_t *req)
     return err == ESP_OK ? httpd_resp_send_chunk(req, NULL, 0) : err;
 }
 
-/* ---- Long transfers in tasks of their own ---- */
+/* ---- Long transfers in tasks of their own ----
+ *
+ * TRANSFERS tasks made once, each taking the next transfer from a queue,
+ * their stacks where TRANSFER_CAPS says (else in PSRAM, at a lower
+ * priority: a transfer alone takes the other). A task made per transfer put
+ * its 6 KB stack in the MaTouch's DMA-capable RAM, which fell from ~8 KB to
+ * 12 bytes while one ran (TODO 1; the SD card, WiFi and I2S allocate from
+ * it). The S3's stack is in its RTC RAM (8 KB, internal, out of DMA's
+ * reach; one fits): in PSRAM a disk-heavy machine evicts it from the cache
+ * (downloads 0.12-0.13 MB/s, 0.12-0.15 from RTC RAM). The P4's are in internal
+ * RAM, which has room since esp_hosted's packets went to PSRAM (tab5.c):
+ * its LP RAM is slow from the main cores (uploads 0.45 MB/s against 0.74).
+ * A transfer used at most 2.6 KB of stack. They read and write the SD card
+ * and the network only: a PSRAM stack must never be in use while the cache
+ * is off (a flash write: NVS).
+ */
 
 static SemaphoreHandle_t s_transfers;
+static QueueHandle_t s_jobs;
 
 typedef struct {
     httpd_req_t *req;
@@ -743,12 +769,14 @@ typedef struct {
 
 static void transfer_task(void *arg)
 {
-    transfer_t t = *(transfer_t *)arg;
-    free(arg);
-    t.work(t.req);
-    httpd_req_async_handler_complete(t.req);
-    xSemaphoreGive(s_transfers);
-    vTaskDelete(NULL);
+    for (;;) {
+        transfer_t t;
+        if (xQueueReceive(s_jobs, &t, portMAX_DELAY) == pdTRUE) {
+            t.work(t.req);
+            httpd_req_async_handler_complete(t.req);
+            xSemaphoreGive(s_transfers);
+        }
+    }
 }
 
 static esp_err_t start_transfer(httpd_req_t *req, esp_err_t (*work)(httpd_req_t *req))
@@ -756,23 +784,31 @@ static esp_err_t start_transfer(httpd_req_t *req, esp_err_t (*work)(httpd_req_t 
     if (xSemaphoreTake(s_transfers, 0) != pdTRUE) {
         return send_text(req, "503 Service Unavailable", "Busy with other transfers: try again shortly");
     }
-    transfer_t *t = malloc(sizeof(transfer_t));
-    httpd_req_t *copy = NULL;
-    if (t == NULL || httpd_req_async_handler_begin(req, &copy) != ESP_OK) {
-        free(t);
+    transfer_t t = { NULL, work };
+    if (s_jobs == NULL || httpd_req_async_handler_begin(req, &t.req) != ESP_OK) {
         xSemaphoreGive(s_transfers);
         return work(req);       /* then here, blocking the server meanwhile */
     }
-    t->req = copy;
-    t->work = work;
-    if (xTaskCreatePinnedToCore(transfer_task, "transfer", 6144, t, 5, NULL, 0) != pdPASS) {
-        free(t);
-        xSemaphoreGive(s_transfers);
-        esp_err_t err = work(copy);
-        httpd_req_async_handler_complete(copy);
-        return err;
-    }
+    /* Never full: a place for each the semaphore lets through */
+    xQueueSend(s_jobs, &t, portMAX_DELAY);
     return ESP_OK;
+}
+
+/* The tasks, or none (then transfers run in the server's task) */
+static void start_transfer_tasks(void)
+{
+    s_jobs = xQueueCreate(TRANSFERS, sizeof(transfer_t));
+    int made = 0;
+    for (int i = 0; s_jobs != NULL && i < TRANSFERS; i++) {
+        made += xTaskCreatePinnedToCoreWithCaps(transfer_task, "transfer", TRANSFER_STACK, NULL, 5, NULL, 0,
+                                                TRANSFER_CAPS) == pdPASS ||
+                xTaskCreatePinnedToCoreWithCaps(transfer_task, "transfer", TRANSFER_STACK, NULL, 4, NULL, 0,
+                                                MALLOC_CAP_SPIRAM) == pdPASS;
+    }
+    if (made == 0 && s_jobs != NULL) {
+        vQueueDelete(s_jobs);
+        s_jobs = NULL;
+    }
 }
 
 static esp_err_t disk_put(httpd_req_t *req)
@@ -814,6 +850,7 @@ void emu_web_start(void)
     config.uri_match_fn = httpd_uri_match_wildcard;
 
     s_transfers = xSemaphoreCreateCounting(TRANSFERS, TRANSFERS);
+    start_transfer_tasks();
     httpd_handle_t server;
     esp_err_t err = httpd_start(&server, &config);
     if (err != ESP_OK) {

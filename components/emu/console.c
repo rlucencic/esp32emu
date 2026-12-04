@@ -456,6 +456,11 @@ static void console_task(void *arg)
             profile(samples, core);
             break;
         }
+#if CONFIG_HEAP_TRACING_STANDALONE
+        case 'h':
+            heap_watch_command(line + 1);
+            break;
+#endif
 #if CONFIG_EMU_SPEAKER
         case 'v': {
             const char *arg = line + 1 + strspn(line + 1, " ");

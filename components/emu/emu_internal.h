@@ -28,6 +28,9 @@ typedef struct {
  */
 void emu_ui_run(uint16_t *fb, bool running, emu_ui_result_t *result);
 
+/* heap_watch.c: the console's h in a measurement build (heap tracing) */
+void heap_watch_command(const char *arg);
+
 /* console.c, web.c */
 void emu_console_start(uint16_t *lcd_fb);
 void emu_web_start(void);
