@@ -1245,8 +1245,13 @@ minutes a boot:
 | Tab5, stacks in LP RAM (2) | 36 KB | 0.44-0.45 | 0.97-0.98 |
 | Tab5, 4 KB internal stacks, packets in PSRAM (3) | 27-28.5 KB | 0.68-0.74 | 1.00-1.05 |
 | Tab5, the same, packets as before (1) | 2.2 KB | 0.56 | 1.00 |
+| MaTouch, before, again the same day (2) | 19-175 B | 0.14-0.16 | 0.15-0.16 |
+| Tab5, before, again the same day (2) | 2.2-2.4 KB | 0.56 | 0.96-0.98 |
 
-No restart, every transfer the same, in every run. Without the guest's
+No restart, every transfer the same, in every run. The first "before"
+rows are from days earlier: run again the same day, the old firmware's
+downloads matched the new ones (the Tab5's 1.3 MB/s was that day's WiFi).
+Without the guest's
 load the PSRAM stacks moved 0.16 up and 0.20 down on the MaTouch, 0.93 and
 1.19 on the Tab5 (1.01 and 1.25 with internal ones): a PSRAM stack costs
 only while the machine's own PSRAM traffic evicts it from the cache.
