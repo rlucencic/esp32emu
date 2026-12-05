@@ -50,6 +50,7 @@ MANIFEST = EMU / "tools" / "matrix.json"
 HOST_TESTS = [
     ("diskspace", "make -C components/diskspace/test run"),
     ("emudbg", "make -C components/emudbg/test run"),
+    ("term", "make -C components/term/test test"),
     ("musashi", "make -C components/musashi/test run run-prefetch run-020 run-st run-packed run-hostloop"),
     ("arm2", "make -C components/arm2/test test"),
     ("m6809", "make -C components/m6809/test test"),

@@ -1,7 +1,7 @@
 {
   "about": "tools/build_matrix.py: the projects that build on esp32emu, the revisions to build them at (build_matrix.py pin), their boards, the host tests of theirs that need no ROMs; the sets and the variants' sdkconfig lines. See CLAUDE.md, Build matrix.",
   "idf": "5.5.6",
-  "pinned": "2026-12-04",
+  "pinned": "2026-12-05",
   "projects": {
     "esp32ami": {"rev": "84056d4bee6350aba4d17ed7e526543bbf0d2886", "boards": ["tab5"], "host": "make -C components/amiga/host test"},
     "esp32arc": {"rev": "79e25dc562e5976df3c961949c52f7db1edf298c", "boards": ["tab5"]},
@@ -21,7 +21,9 @@
     "esp32ql": {"rev": "997766c46f4af7522f46d49d0eba0e59b0186396", "boards": ["matouch", "tab5"]},
     "esp32ste": {"rev": "e1ca69ff0274882dc51ac4ce9f42a9329afe0b74", "boards": ["matouch", "tab5"]},
     "esp32xl": {"rev": "458c65d3c78609ee00f6ff5d4cbc75020742d076", "boards": ["matouch", "tab5"]},
-    "esp32zx": {"rev": "e7fe9007820c4d0e159cfe57d2b3fa39173feb3e", "boards": ["matouch", "tab5"]}
+    "esp32zx": {"rev": "e7fe9007820c4d0e159cfe57d2b3fa39173feb3e", "boards": ["matouch", "tab5"]},
+    "esp32sun": {"rev": "c1897e8a6434cf7f1f92c0380327093b9fdee3f6", "boards": ["tab5"], "host": "make -C components/sun4c/test test"},
+    "esp32sgi": {"rev": "fab32e2ac4e465ba4be83c25cf90437927bdd527", "boards": ["tab5"], "host": "make -C components/sgi/test test"}
   },
   "sets": {
     "smoke": [
