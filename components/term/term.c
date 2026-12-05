@@ -5,7 +5,7 @@
  * erasing (J K X), the scrolling region (r) with index and reverse index
  * (LF, ESC D, ESC M, ESC E), inserting and deleting lines (L M) and
  * characters (@ P), SGR (m: bold, underline, reverse), ESC 7 / ESC 8, ESC
- * [ ? 25 l/h (the cursor), ESC c; other finals taken and ignored. Gallant
+ * [ ? 25 l/h (the cursor), ESC [ s (Sun's reset), ESC c; other finals taken and ignored. Gallant
  * 12x22 glyphs, the keyboard's keys as a US layout terminal sends them.
  */
 #include <string.h>
@@ -276,6 +276,13 @@ static void csi(term_t *t, uint8_t f)
     }
     case 'm':
         sgr(t);
+        break;
+    case 's':                       /* Sun's console: reset (termcap's rs, SunOS's reset): the
+                                     * whole screen scrolls again, attributes off; the text stays */
+        t->top = 0;
+        t->bottom = TERM_ROWS - 1;
+        t->cur_attr = 0;
+        t->cursor_hidden = false;
         break;
     default:                        /* the rest: taken, not shown */
         break;

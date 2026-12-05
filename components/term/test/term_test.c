@@ -50,7 +50,9 @@ int main(void)
     puts_(&t, "\r\nnext");
     check(row_is(&t, 23, "next") && row_is(&t, 22, "ss1#") && row_is(&t, 0, "old 1") && row_is(&t, 30, "old 30"),
           "a line feed at the margin scrolls rows 1-24 alone");
-    puts_(&t, "\x1b[r");
+    puts_(&t, "\x1b[7m\x1b[s");
+    check(t.top == 0 && t.bottom == TERM_ROWS - 1 && t.cur_attr == 0 && t.cy == 23, "ESC[s (Sun's reset): the region and attributes, the cursor stays");
+    puts_(&t, "\x1b[1;24r\x1b[r");
     check(t.top == 0 && t.bottom == TERM_ROWS - 1 && t.cy == 0, "ESC[r: the whole screen, cursor home");
     /* Reverse index at the top margin scrolls down */
     term_clear(&t);
