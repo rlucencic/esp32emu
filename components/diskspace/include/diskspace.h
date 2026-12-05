@@ -116,3 +116,22 @@ bool diskspace_os9(const diskspace_disk_t *d, diskspace_t *out);
  * hard discs)
  */
 bool diskspace_adfs(const diskspace_disk_t *d, diskspace_t *out);
+
+/* ---- unix.c: Sun and SGI workstations ---- */
+
+/* UFS (4.2BSD FFS, SunOS 4) with its superblock at base + 8192: free as df
+ * shows it (minfree's reserve left out), the data blocks' size
+ */
+bool diskspace_ufs(const diskspace_disk_t *d, uint64_t base, diskspace_t *out);
+/* A Sun disk: its label's UFS partitions added up (c, the whole disk, and
+ * b, swap, left out)
+ */
+bool diskspace_sun_disk(const diskspace_disk_t *d, diskspace_t *out);
+/* EFS (IRIX) with its superblock at base + 512: the free blocks of the
+ * cylinder groups' data blocks
+ */
+bool diskspace_efs(const diskspace_disk_t *d, uint64_t base, diskspace_t *out);
+/* An SGI disk: its volume header's EFS partitions added up (the swap
+ * partition left out)
+ */
+bool diskspace_sgi_disk(const diskspace_disk_t *d, diskspace_t *out);
