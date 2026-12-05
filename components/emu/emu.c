@@ -45,6 +45,7 @@
 static const char *TAG = "emu";
 
 static const emu_machine_t *M;
+static uint16_t *s_strip0;              /* the presenter's first strip, kept from power-on */
 static volatile bool s_reset_requested;
 static volatile uint32_t s_frames;      /* written by the emulation task only */
 
@@ -616,10 +617,21 @@ static PRESENT_HOT void present_task(void *arg)
      */
     uint16_t *strips[LCD_STRIP_BUFFERS] = { NULL };
     if (LCD_STRIPS) {
-        strips[0] = heap_caps_aligned_calloc(64, LCD_STRIP_ROWS * BOARD_LCD_H_RES, sizeof(uint16_t),
-                                             MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        strips[0] = s_strip0 ? s_strip0
+                             : heap_caps_aligned_calloc(64, LCD_STRIP_ROWS * BOARD_LCD_H_RES, sizeof(uint16_t),
+                                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        s_strip0 = NULL;
     }
     const bool have_strips = strips[0] != NULL;
+    if (LCD_STRIPS && !have_strips) {
+        /* Drawing through the framebuffer in PSRAM instead: its traffic
+         * starves a machine that reads PSRAM all the time (esp32sgi at 3%
+         * instead of 70%, 2026-12-05): say so
+         */
+        ESP_LOGW(TAG, "presenter: no strip in internal DMA RAM (%u KB free, %u KB wanted): drawing through "
+                 "PSRAM, the machine slower", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) / 1024),
+                 (unsigned)(LCD_STRIP_ROWS * BOARD_LCD_H_RES * sizeof(uint16_t) / 1024));
+    }
     int n_strips = have_strips, next_strip = 0;
     bool second_tried = !have_strips || LCD_STRIP_BUFFERS < 2;
     rm.xtaps = xtaps;
@@ -1089,6 +1101,30 @@ static void hid_mouse(int dx, int dy, uint8_t buttons)
     }
 }
 
+/* A task with its stack in internal RAM, else in PSRAM: a machine that took
+ * most of the internal RAM (esp32sgi's CPU caches, 2026-12-05: 3 KB left at
+ * Start) had no emulation task, unnoticed: "running", no frames, and the
+ * setup corner waiting for a frame for ever
+ */
+static bool make_task(TaskFunction_t fn, const char *name, uint32_t stack, void *arg, UBaseType_t prio,
+                      TaskHandle_t *handle, BaseType_t core)
+{
+    if (xTaskCreatePinnedToCore(fn, name, stack, arg, prio, handle, core) == pdPASS) {
+        return true;
+    }
+    ESP_LOGW(TAG, "%s task: internal RAM short (%u free, largest block %u): its stack in PSRAM", name,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    if (xTaskCreatePinnedToCoreWithCaps(fn, name, stack, arg, prio, handle, core,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
+        return true;
+    }
+    ESP_LOGE(TAG, "no %s task: PSRAM %u free, largest block %u", name,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+    return false;
+}
+
 void emu_run(const emu_machine_t *machine)
 {
     M = machine;
@@ -1115,6 +1151,16 @@ void emu_run(const emu_machine_t *machine)
 
     bool start_now = s_start_after_restart == START_AFTER_RESTART;
     s_start_after_restart = 0;
+    /* The presenter's first strip before the machine takes internal RAM:
+     * its DMA-capable part is what the strip needs, and a machine keeping
+     * its hot state there "if it fits" (esp32sgi's 128 KB of CPU caches)
+     * left 4 KB of it by Start: no strip, the presenter drawing through
+     * PSRAM, and its traffic slowing the machine to 3% (2026-12-05)
+     */
+    if (LCD_STRIPS) {
+        s_strip0 = heap_caps_aligned_calloc(64, LCD_STRIP_ROWS * BOARD_LCD_H_RES, sizeof(uint16_t),
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    }
     if (M->reserve_memory) {
         M->reserve_memory();
     }
@@ -1232,14 +1278,16 @@ void emu_run(const emu_machine_t *machine)
     s_session_start = esp_timer_get_time();
 
     if (s_fb != NULL) {
-        xTaskCreatePinnedToCore(present_task, "present", 4096, s_fb, 5, &s_present_task, 0);
+        make_task(present_task, "present", 4096, s_fb, 5, &s_present_task, 0);
     }
 #if CONFIG_EMU_SPEAKER
     if (M->audio_render) {
         speaker_start(M->audio_hz, M->audio_render);
     }
 #endif
-    xTaskCreatePinnedToCore(emulation_task, "emulation", 8192, NULL, 10, NULL, 1);
+    if (!make_task(emulation_task, "emulation", 8192, NULL, 10, NULL, 1)) {
+        emu_set_message("Not enough memory for the emulation's task: see the log.");
+    }
     s_started = true;
 #if CONFIG_EMU_SETUP_SCREEN
     if (s_fb != NULL) {

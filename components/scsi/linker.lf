@@ -1,7 +1,0 @@
-# In internal RAM: an adapter's FIFO moves the data a byte at a time, and
-# code running from PSRAM loses its cache lines to the emulated RAM's
-# (esp32sun's lesson, 2026-12-05)
-[mapping:scsi]
-archive: libscsi.a
-entries:
-    scsi (noflash)
