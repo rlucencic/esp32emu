@@ -207,6 +207,28 @@ static void test_disk(void)
     CHECK(scsi_command(&t, tur, 6) == SCSI_PHASE_STATUS && scsi_status(&t) == SCSI_GOOD, "command after the reject");
     scsi_message_in(&t);
 
+    /* ATN held after IDENTIFY: MESSAGE OUT again, the SDTR is a message
+     * (not a command); ATN dropped: COMMAND
+     */
+    scsi_select(&t, true);
+    scsi_attention(&t, true);
+    scsi_message_out(&t, 0xC0);
+    CHECK(t.phase == SCSI_PHASE_MSG_OUT, "ATN held: more messages");
+    for (int i = 0; i < 5; i++) {
+        scsi_message_out(&t, sdtr[i]);
+    }
+    CHECK(t.phase == SCSI_PHASE_MSG_IN && scsi_message_in(&t) == 0x07, "SDTR rejected under ATN");
+    scsi_attention(&t, false);
+    CHECK(t.phase == SCSI_PHASE_COMMAND && scsi_command(&t, tur, 6) == SCSI_PHASE_STATUS, "the command after ATN");
+    scsi_status(&t);
+    scsi_message_in(&t);
+    scsi_select(&t, true);
+    scsi_message_out(&t, 0x80);
+    CHECK(t.phase == SCSI_PHASE_COMMAND, "a new selection forgets ATN");
+    scsi_command(&t, tur, 6);
+    scsi_status(&t);
+    scsi_message_in(&t);
+
     /* Bus reset: UNIT ATTENTION again */
     scsi_bus_reset(&t);
     CHECK(run(&t, 0, tur, b, &n, NULL, 0, 512) == SCSI_CHECK_CONDITION, "UA after reset");

@@ -13,7 +13,9 @@
  *   scsi_select()         the target answers its ID (false: no one there,
  *                         the adapter's selection times out)
  *   scsi_message_out()    the messages after selection with ATN (IDENTIFY:
- *                         its LUN; the target never disconnects)
+ *                         its LUN; the target never disconnects); while
+ *                         the adapter says ATN is held (scsi_attention()),
+ *                         the target stays in MESSAGE OUT for more
  *   scsi_command()        the CDB (scsi_cdb_length() says how many bytes
  *                         the opcode takes); the next phase comes back
  *   scsi_data_in()/out()  the data phase's bytes, as many at a time as the
@@ -105,6 +107,7 @@ typedef struct {
     uint8_t msg_buf[8];         /* an extended or two-byte message coming in */
     int msg_len;
     bool msg_then_command;      /* MESSAGE REJECT sent before the command */
+    bool atn;                   /* the initiator holds ATN (scsi_attention()) */
     uint8_t cdb[16];
     int cdb_len;
     uint8_t status;
@@ -161,10 +164,17 @@ int scsi_cdb_length(uint8_t opcode);
  */
 bool scsi_select(scsi_target_t *t, bool atn);
 /* A message byte from the initiator (IDENTIFY $80-$FF: the LUN; ABORT $06,
- * BUS DEVICE RESET $0C: bus free; others are rejected with MESSAGE REJECT
- * in the status's place). Then COMMAND.
+ * BUS DEVICE RESET $0C: bus free; extended messages (SDTR, WDTR) and others
+ * not supported: MESSAGE REJECT in a MESSAGE IN phase, scsi_message_in()
+ * then goes on to COMMAND). Then COMMAND, or MESSAGE OUT again while ATN
+ * is held.
  */
 void scsi_message_out(scsi_target_t *t, uint8_t message);
+/* The initiator's ATN line (an adapter that never calls this: ATN drops
+ * after each message): held, the target goes to MESSAGE OUT before the
+ * command and stays there between messages
+ */
+void scsi_attention(scsi_target_t *t, bool asserted);
 /* The whole CDB (len bytes): runs it; returns the next phase */
 scsi_phase_t scsi_command(scsi_target_t *t, const uint8_t *cdb, int len);
 /* Data in: up to max bytes into dst, their number; at the phase's end
@@ -182,7 +192,9 @@ static inline uint32_t scsi_data_left(const scsi_target_t *t)
 }
 /* Status: the byte; then MSG_IN */
 uint8_t scsi_status(scsi_target_t *t);
-/* Message in: COMMAND COMPLETE; then bus free */
+/* Message in: COMMAND COMPLETE, then bus free (or MESSAGE REJECT, then
+ * COMMAND)
+ */
 uint8_t scsi_message_in(scsi_target_t *t);
 
 /* The geometry the mode pages give (the drive's or the worked out one) */

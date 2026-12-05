@@ -832,6 +832,8 @@ bool scsi_select(scsi_target_t *t, bool atn)
     t->msg_len = 0;
     t->msg_then_command = false;
     t->data_left = 0;
+    t->cdb_len = 0;
+    t->atn = false;
     t->phase = atn ? SCSI_PHASE_MSG_OUT : SCSI_PHASE_COMMAND;
     return true;
 }
@@ -850,14 +852,14 @@ void scsi_message_out(scsi_target_t *t, uint8_t m)
                 t->phase = SCSI_PHASE_MSG_IN;
                 return;
             }
-            t->phase = SCSI_PHASE_COMMAND;  /* a queue tag: taken, not used */
+            t->phase = t->atn ? SCSI_PHASE_MSG_OUT : SCSI_PHASE_COMMAND;  /* a queue tag: taken, not used */
         }
         return;
     }
     if (m & 0x80) {                     /* IDENTIFY */
         t->lun = m & 7;
         t->atn_identified = true;
-        t->phase = SCSI_PHASE_COMMAND;
+        t->phase = t->atn ? SCSI_PHASE_MSG_OUT : SCSI_PHASE_COMMAND;
         return;
     }
     switch (m) {
@@ -881,13 +883,25 @@ void scsi_message_out(scsi_target_t *t, uint8_t m)
     case 0x05:                          /* INITIATOR DETECTED ERROR */
     case 0x07:                          /* MESSAGE REJECT */
     case 0x09:                          /* MESSAGE PARITY ERROR */
-        t->phase = t->phase == SCSI_PHASE_MSG_OUT ? SCSI_PHASE_COMMAND : t->phase;
+        if (t->phase == SCSI_PHASE_MSG_OUT && !t->atn) {
+            t->phase = SCSI_PHASE_COMMAND;
+        }
         return;
     default:                            /* not supported: MESSAGE REJECT */
         t->message = 0x07;
         t->msg_then_command = true;
         t->phase = SCSI_PHASE_MSG_IN;
         return;
+    }
+}
+
+void scsi_attention(scsi_target_t *t, bool asserted)
+{
+    t->atn = asserted;
+    if (asserted && t->phase == SCSI_PHASE_COMMAND && t->cdb_len == 0) {
+        t->phase = SCSI_PHASE_MSG_OUT;      /* before the command: more messages */
+    } else if (!asserted && t->phase == SCSI_PHASE_MSG_OUT && t->msg_len == 0) {
+        t->phase = SCSI_PHASE_COMMAND;
     }
 }
 
