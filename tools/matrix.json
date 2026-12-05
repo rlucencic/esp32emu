@@ -23,7 +23,7 @@
     "esp32xl": {"rev": "458c65d3c78609ee00f6ff5d4cbc75020742d076", "boards": ["matouch", "tab5"]},
     "esp32zx": {"rev": "e7fe9007820c4d0e159cfe57d2b3fa39173feb3e", "boards": ["matouch", "tab5"]},
     "esp32sun": {"rev": "27f1f26d754c3884fdf7e5b639f922c8446561d5", "boards": ["tab5"], "host": "make -C components/sun4c/test test"},
-    "esp32sgi": {"rev": "a70641593ca2ab493ec66a1adfc14a1963edeb9d", "boards": ["tab5"], "host": "make -C components/sgi/test test"}
+    "esp32sgi": {"rev": "11abe06e4b37ab434e20cd8266a707c543aef178", "boards": ["tab5"], "host": "make -C components/sgi/test test"}
   },
   "sets": {
     "smoke": [
