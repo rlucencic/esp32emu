@@ -233,7 +233,8 @@ static void choice_draw_task(lv_event_t *e)
 
 /* A row's buttons, one checked. They share 560 pixels; a row with a single
  * one (the IIGS's memory on the MaTouch) gets a button's width in a row of
- * four
+ * four, or of two when its label doesn't fit that (the Sun's "SPARCstation
+ * 1" wrapped to two lines: now as wide as its Memory row's two buttons)
  */
 static void set_choice_buttons(lv_obj_t *m, const char *const *names, int checked, int height)
 {
@@ -247,7 +248,19 @@ static void set_choice_buttons(lv_obj_t *m, const char *const *names, int checke
     while (names[buttons][0] != '\0') {
         buttons++;
     }
-    lv_obj_set_size(m, SX(buttons == 1 ? 140 : 560), SY(height));
+    int width = buttons == 1 ? 140 : 560;
+    if (buttons == 1) {
+        char first[64];
+        const char *nl = strchr(names[0], '\n');
+        snprintf(first, sizeof(first), "%.*s", nl ? (int)(nl - names[0]) : (int)strlen(names[0]), names[0]);
+        lv_point_t size;
+        lv_text_get_size(&size, first, lv_obj_get_style_text_font(m, LV_PART_ITEMS), 0, 0, LV_COORD_MAX,
+                         LV_TEXT_FLAG_NONE);
+        if (size.x + SX(32) > SX(140)) {
+            width = 280;
+        }
+    }
+    lv_obj_set_size(m, SX(width), SY(height));
 }
 
 /* A row "label  [a][b][c]" with one choice checked */
