@@ -8,7 +8,11 @@ development), `../esp32cbm` (Commodore 64 and
 `../esp32gs` (Apple IIGS), `../esp32coco` (Tandy Color Computer 2 and 3,
 a 6809 or 6309), `../esp32pc` (IBM PC/XT, an 8088), `../esp32ql` (Sinclair QL,
 a 68008; since 2026-11-18, in development), `../esp32electron` (Acorn
-Electron, a 6502; since 2026-11-18, in development) and `../esp32oric` (Oric
+Electron, a 6502; since 2026-11-18, in development), `../esp32sun` (Sun
+SPARCstation 1, Tab5 only, its own SPARC core; since 2026-12-04, in
+development: its PROM to `ok` on the serial port), `../esp32sgi` (SGI IRIS
+Indigo R3000, Tab5 only, its MIPS core to come; since 2026-12-04, phase 1)
+and `../esp32oric` (Oric
 Atmos and Oric-1, a 6502; since 2026-11-19, in development, its repository
 private for now) on two boards: the Makerfabs
 MaTouch ESP32-S3 7" (target esp32s3, the default) and the M5Stack Tab5
@@ -940,7 +944,7 @@ boards send none of them and their page reads as before.
 
 Public GitHub repositories, cloned side by side:
 `github.com/rlucencic/esp32emu`, `esp32ste`, `esp32mac`, `esp32cpc`, `esp32zx`,
-`esp32cbm`, `esp32xl`, `esp32msx`, `esp32gs`, `esp32mac2`, `esp32mac3`, `esp32coco`, `esp32arc`, `esp32pc`, `esp32ami` (public since 2026-10-21), `esp32ql` (public since 2026-11-18, in development), `esp32electron` (public since 2026-11-18, in development), `esp32pcw` (public since 2026-12-02, in development), and `esp32emu-vscode` (the debugger's VS Code
+`esp32cbm`, `esp32xl`, `esp32msx`, `esp32gs`, `esp32mac2`, `esp32mac3`, `esp32coco`, `esp32arc`, `esp32pc`, `esp32ami` (public since 2026-10-21), `esp32ql` (public since 2026-11-18, in development), `esp32electron` (public since 2026-11-18, in development), `esp32pcw` (public since 2026-12-02, in development), `esp32sun` and `esp32sgi` (public since 2026-12-05, in development; the user's order: the SPARC and MIPS emulators on the Tab5 first, then SDL), and `esp32emu-vscode` (the debugger's VS Code
 extension, TypeScript: `npm test`, `npm run test:host` against the demo
 machine, `npm run test:vscode` inside VS Code). The user pushes straight to `main`; commit messages end with the
 `Co-Authored-By` line the session gives. When the user says "commit and
