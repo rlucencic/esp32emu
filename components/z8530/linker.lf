@@ -1,0 +1,7 @@
+# In internal RAM: a serial console's polling runs it every few instructions
+# (esp32sun's PROM), and on the Tab5 code from PSRAM is thrown out of the
+# caches by the emulated RAM streaming through them
+[mapping:z8530]
+archive: libz8530.a
+entries:
+    z8530 (noflash)
