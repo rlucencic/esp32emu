@@ -1,17 +1,34 @@
 /*
  * A text terminal on a serial line (term.h): the grid, the control
- * characters and a VT100/ANSI subset (ESC [ n A B C D, H f, J, K; m and
- * other final characters taken and ignored; ESC c), Gallant 12x22 glyphs,
- * the keyboard's keys as a US layout terminal sends them.
+ * characters and what a VT100 (DEC's VT100 User Guide, EK-VT100-UG) and
+ * Sun's console do of ANSI X3.64: cursor moves (A B C D, H f, G d, E F),
+ * erasing (J K X), the scrolling region (r) with index and reverse index
+ * (LF, ESC D, ESC M, ESC E), inserting and deleting lines (L M) and
+ * characters (@ P), SGR (m: bold, underline, reverse), ESC 7 / ESC 8, ESC
+ * [ ? 25 l/h (the cursor), ESC c; other finals taken and ignored. Gallant
+ * 12x22 glyphs, the keyboard's keys as a US layout terminal sends them.
  */
 #include <string.h>
 #include "term.h"
 
+static void reset_state(term_t *t)
+{
+    t->cx = t->cy = 0;
+    t->cur_attr = 0;
+    t->top = 0;
+    t->bottom = TERM_ROWS - 1;
+    t->saved_cx = t->saved_cy = 0;
+    t->saved_attr = 0;
+    t->cursor_hidden = false;
+    t->esc = 0;
+    t->private_seq = false;
+}
+
 void term_clear(term_t *t)
 {
     memset(t->cell, ' ', sizeof(t->cell));
-    t->cx = t->cy = 0;
-    t->esc = 0;
+    memset(t->attr, 0, sizeof(t->attr));
+    reset_state(t);
     t->version++;
 }
 
@@ -24,21 +41,80 @@ void term_init(term_t *t, int pic_w, int pic_h, uint16_t fg, uint16_t bg)
     t->origin_y = (pic_h - TERM_ROWS * TERM_CELL_H) / 2;
     t->fg = fg;
     t->bg = bg;
+    t->bold_fg = 0xFFFF;
     term_clear(t);
 }
 
-static void scroll(term_t *t)
+static void blank_row(term_t *t, int r)
 {
-    memmove(t->cell[0], t->cell[1], (TERM_ROWS - 1) * TERM_COLS);
-    memset(t->cell[TERM_ROWS - 1], ' ', TERM_COLS);
+    memset(t->cell[r], ' ', TERM_COLS);
+    memset(t->attr[r], 0, TERM_COLS);
 }
 
+static void blank_cells(term_t *t, int r, int from, int n)
+{
+    if (from < 0) {
+        n += from;
+        from = 0;
+    }
+    if (from + n > TERM_COLS) {
+        n = TERM_COLS - from;
+    }
+    if (n > 0) {
+        memset(&t->cell[r][from], ' ', (size_t)n);
+        memset(&t->attr[r][from], 0, (size_t)n);
+    }
+}
+
+/* Rows top..bottom move up n (blank rows in at the bottom) */
+static void scroll_up(term_t *t, int top, int bottom, int n)
+{
+    if (n > bottom - top + 1) {
+        n = bottom - top + 1;
+    }
+    int keep = bottom - top + 1 - n;
+    if (keep > 0) {
+        memmove(t->cell[top], t->cell[top + n], (size_t)keep * TERM_COLS);
+        memmove(t->attr[top], t->attr[top + n], (size_t)keep * TERM_COLS);
+    }
+    for (int r = bottom - n + 1; r <= bottom; r++) {
+        blank_row(t, r);
+    }
+}
+
+/* Rows top..bottom move down n (blank rows in at the top) */
+static void scroll_down(term_t *t, int top, int bottom, int n)
+{
+    if (n > bottom - top + 1) {
+        n = bottom - top + 1;
+    }
+    int keep = bottom - top + 1 - n;
+    if (keep > 0) {
+        memmove(t->cell[top + n], t->cell[top], (size_t)keep * TERM_COLS);
+        memmove(t->attr[top + n], t->attr[top], (size_t)keep * TERM_COLS);
+    }
+    for (int r = top; r < top + n; r++) {
+        blank_row(t, r);
+    }
+}
+
+/* Index: down a row, scrolling the region at its bottom margin */
 static void line_feed(term_t *t)
 {
-    if (t->cy == TERM_ROWS - 1) {
-        scroll(t);
-    } else {
+    if (t->cy == t->bottom) {
+        scroll_up(t, t->top, t->bottom, 1);
+    } else if (t->cy < TERM_ROWS - 1) {
         t->cy++;
+    }
+}
+
+/* Reverse index: up a row, scrolling the region down at its top margin */
+static void reverse_index(term_t *t)
+{
+    if (t->cy == t->top) {
+        scroll_down(t, t->top, t->bottom, 1);
+    } else if (t->cy > 0) {
+        t->cy--;
     }
 }
 
@@ -47,45 +123,161 @@ static int clamp(int v, int lo, int hi)
     return v < lo ? lo : v > hi ? hi : v;
 }
 
+static void sgr(term_t *t)
+{
+    if (t->nparam == 0) {
+        t->cur_attr = 0;
+        return;
+    }
+    for (int i = 0; i < t->nparam; i++) {
+        switch (t->param[i]) {
+        case 0:
+            t->cur_attr = 0;
+            break;
+        case 1:
+            t->cur_attr |= TERM_BOLD;
+            break;
+        case 4:
+            t->cur_attr |= TERM_UNDERLINE;
+            break;
+        case 7:
+            t->cur_attr |= TERM_REVERSE;
+            break;
+        case 22:
+            t->cur_attr &= (uint8_t)~TERM_BOLD;
+            break;
+        case 24:
+            t->cur_attr &= (uint8_t)~TERM_UNDERLINE;
+            break;
+        case 27:
+            t->cur_attr &= (uint8_t)~TERM_REVERSE;
+            break;
+        default:                    /* blink, colours: not shown */
+            break;
+        }
+    }
+}
+
 /* A CSI sequence's final character */
 static void csi(term_t *t, uint8_t f)
 {
-    int n = t->nparam > 0 && t->param[0] > 0 ? t->param[0] : 1;
+    int p0 = t->nparam > 0 ? t->param[0] : 0;
+    int n = p0 > 0 ? p0 : 1;
+    if (t->private_seq) {           /* ESC [ ? ...: the cursor's visibility; the rest taken */
+        if (p0 == 25 && (f == 'h' || f == 'l')) {
+            t->cursor_hidden = f == 'l';
+        }
+        return;
+    }
     switch (f) {
-    case 'A': t->cy = clamp(t->cy - n, 0, TERM_ROWS - 1); break;
-    case 'B': t->cy = clamp(t->cy + n, 0, TERM_ROWS - 1); break;
-    case 'C': t->cx = clamp(t->cx + n, 0, TERM_COLS - 1); break;
-    case 'D': t->cx = clamp(t->cx - n, 0, TERM_COLS - 1); break;
+    case 'A':
+        t->cy = clamp(t->cy - n, t->cy >= t->top ? t->top : 0, TERM_ROWS - 1);
+        break;
+    case 'B':
+        t->cy = clamp(t->cy + n, 0, t->cy <= t->bottom ? t->bottom : TERM_ROWS - 1);
+        break;
+    case 'C':
+        t->cx = clamp(t->cx + n, 0, TERM_COLS - 1);
+        break;
+    case 'D':
+        t->cx = clamp((t->cx < TERM_COLS ? t->cx : TERM_COLS - 1) - n, 0, TERM_COLS - 1);
+        break;
+    case 'E':                       /* next line */
+        t->cy = clamp(t->cy + n, 0, TERM_ROWS - 1);
+        t->cx = 0;
+        break;
+    case 'F':                       /* previous line */
+        t->cy = clamp(t->cy - n, 0, TERM_ROWS - 1);
+        t->cx = 0;
+        break;
+    case 'G':                       /* column */
+        t->cx = clamp(n - 1, 0, TERM_COLS - 1);
+        break;
+    case 'd':                       /* row */
+        t->cy = clamp(n - 1, 0, TERM_ROWS - 1);
+        break;
     case 'H':
     case 'f':
         t->cy = clamp((t->nparam > 0 && t->param[0] > 0 ? t->param[0] : 1) - 1, 0, TERM_ROWS - 1);
         t->cx = clamp((t->nparam > 1 && t->param[1] > 0 ? t->param[1] : 1) - 1, 0, TERM_COLS - 1);
         break;
-    case 'J':                       /* 0: to the end, 1: to here, 2: all */
-        if (t->nparam == 0 || t->param[0] == 0) {
-            memset(&t->cell[t->cy][t->cx], ' ', (size_t)(TERM_COLS - t->cx));
+    case 'J': {                     /* 0: to the end, 1: to here, 2: all */
+        int cx = t->cx < TERM_COLS ? t->cx : TERM_COLS - 1;
+        if (p0 == 0) {
+            blank_cells(t, t->cy, cx, TERM_COLS - cx);
             for (int r = t->cy + 1; r < TERM_ROWS; r++) {
-                memset(t->cell[r], ' ', TERM_COLS);
+                blank_row(t, r);
             }
-        } else if (t->param[0] == 1) {
+        } else if (p0 == 1) {
             for (int r = 0; r < t->cy; r++) {
-                memset(t->cell[r], ' ', TERM_COLS);
+                blank_row(t, r);
             }
-            memset(t->cell[t->cy], ' ', (size_t)t->cx + 1);
+            blank_cells(t, t->cy, 0, cx + 1);
         } else {
-            memset(t->cell, ' ', sizeof(t->cell));
+            for (int r = 0; r < TERM_ROWS; r++) {
+                blank_row(t, r);
+            }
         }
         break;
-    case 'K':                       /* 0: to the end of the line, 1: to here, 2: the line */
-        if (t->nparam == 0 || t->param[0] == 0) {
-            memset(&t->cell[t->cy][t->cx], ' ', (size_t)(TERM_COLS - t->cx));
-        } else if (t->param[0] == 1) {
-            memset(t->cell[t->cy], ' ', (size_t)t->cx + 1);
+    }
+    case 'K': {                     /* 0: to the end of the line, 1: to here, 2: the line */
+        int cx = t->cx < TERM_COLS ? t->cx : TERM_COLS - 1;
+        if (p0 == 0) {
+            blank_cells(t, t->cy, cx, TERM_COLS - cx);
+        } else if (p0 == 1) {
+            blank_cells(t, t->cy, 0, cx + 1);
         } else {
-            memset(t->cell[t->cy], ' ', TERM_COLS);
+            blank_row(t, t->cy);
         }
         break;
-    default:                        /* m (attributes) and the rest: taken, not shown */
+    }
+    case 'X':                       /* erase characters */
+        blank_cells(t, t->cy, t->cx, n);
+        break;
+    case 'L':                       /* insert lines (inside the region) */
+        if (t->cy >= t->top && t->cy <= t->bottom) {
+            scroll_down(t, t->cy, t->bottom, n);
+            t->cx = 0;
+        }
+        break;
+    case 'M':                       /* delete lines */
+        if (t->cy >= t->top && t->cy <= t->bottom) {
+            scroll_up(t, t->cy, t->bottom, n);
+            t->cx = 0;
+        }
+        break;
+    case '@': {                     /* insert blank characters */
+        int cx = t->cx < TERM_COLS ? t->cx : TERM_COLS - 1;
+        int k = n < TERM_COLS - cx ? n : TERM_COLS - cx;
+        memmove(&t->cell[t->cy][cx + k], &t->cell[t->cy][cx], (size_t)(TERM_COLS - cx - k));
+        memmove(&t->attr[t->cy][cx + k], &t->attr[t->cy][cx], (size_t)(TERM_COLS - cx - k));
+        blank_cells(t, t->cy, cx, k);
+        break;
+    }
+    case 'P': {                     /* delete characters */
+        int cx = t->cx < TERM_COLS ? t->cx : TERM_COLS - 1;
+        int k = n < TERM_COLS - cx ? n : TERM_COLS - cx;
+        memmove(&t->cell[t->cy][cx], &t->cell[t->cy][cx + k], (size_t)(TERM_COLS - cx - k));
+        memmove(&t->attr[t->cy][cx], &t->attr[t->cy][cx + k], (size_t)(TERM_COLS - cx - k));
+        blank_cells(t, t->cy, TERM_COLS - k, k);
+        break;
+    }
+    case 'r': {                     /* the scrolling region; the cursor home */
+        int top = (t->nparam > 0 && t->param[0] > 0 ? t->param[0] : 1) - 1;
+        int bottom = (t->nparam > 1 && t->param[1] > 0 ? t->param[1] : TERM_ROWS) - 1;
+        top = clamp(top, 0, TERM_ROWS - 1);
+        bottom = clamp(bottom, 0, TERM_ROWS - 1);
+        if (top < bottom) {
+            t->top = top;
+            t->bottom = bottom;
+            t->cx = t->cy = 0;
+        }
+        break;
+    }
+    case 'm':
+        sgr(t);
+        break;
+    default:                        /* the rest: taken, not shown */
         break;
     }
 }
@@ -93,16 +285,49 @@ static void csi(term_t *t, uint8_t f)
 void term_put(term_t *t, uint8_t c)
 {
     t->version++;
+    if (t->esc == 3) {                  /* ESC # n, ESC ( c, ESC ) c: taken */
+        t->esc = 0;
+        return;
+    }
     if (t->esc == 1) {
-        if (c == '[') {
+        t->esc = 0;
+        switch (c) {
+        case '[':
             t->esc = 2;
             t->nparam = 0;
+            t->private_seq = false;
             memset(t->param, 0, sizeof(t->param));
-        } else {
-            t->esc = 0;
-            if (c == 'c') {
-                term_clear(t);
-            }
+            break;
+        case 'c':
+            term_clear(t);
+            break;
+        case 'D':                       /* index */
+            line_feed(t);
+            break;
+        case 'E':                       /* next line */
+            t->cx = 0;
+            line_feed(t);
+            break;
+        case 'M':                       /* reverse index */
+            reverse_index(t);
+            break;
+        case '7':
+            t->saved_cx = t->cx;
+            t->saved_cy = t->cy;
+            t->saved_attr = t->cur_attr;
+            break;
+        case '8':
+            t->cx = t->saved_cx;
+            t->cy = t->saved_cy;
+            t->cur_attr = t->saved_attr;
+            break;
+        case '#':
+        case '(':
+        case ')':
+            t->esc = 3;
+            break;
+        default:                        /* ESC = and ESC > (keypad modes) and the rest */
+            break;
         }
         return;
     }
@@ -121,12 +346,18 @@ void term_put(term_t *t, uint8_t c)
                 t->nparam++;
             }
         } else if (c == '?') {
-            /* (private sequences: their parameters taken, ignored) */
+            t->private_seq = true;
         } else if (c >= 0x40 && c <= 0x7E) {
             csi(t, c);
             t->esc = 0;
-        } else {
+        } else if (c < 0x20 && c != 0x1B) {
+            /* a control character inside a sequence acts and the sequence goes on (VT100) */
+            uint8_t esc = (uint8_t)t->esc;
             t->esc = 0;
+            term_put(t, c);
+            t->esc = esc;
+        } else {
+            t->esc = c == 0x1B ? 1 : 0;
         }
         return;
     }
@@ -139,6 +370,9 @@ void term_put(term_t *t, uint8_t c)
         line_feed(t);
         break;
     case 0x08:
+        if (t->cx >= TERM_COLS) {
+            t->cx = TERM_COLS - 1;
+        }
         if (t->cx > 0) {
             t->cx--;
         }
@@ -146,14 +380,16 @@ void term_put(term_t *t, uint8_t c)
     case '\t':
         t->cx = clamp((t->cx / 8 + 1) * 8, 0, TERM_COLS - 1);
         break;
-    case 0x0C:                      /* form feed: a clear screen */
-        memset(t->cell, ' ', sizeof(t->cell));
+    case 0x0C:                          /* form feed: a clear screen */
+        for (int r = 0; r < TERM_ROWS; r++) {
+            blank_row(t, r);
+        }
         t->cx = t->cy = 0;
         break;
     case 0x1B:
         t->esc = 1;
         break;
-    case 0x07:                      /* bell: not heard */
+    case 0x07:                          /* bell: not heard */
     case 0x00:
     case 0x7F:
         break;
@@ -161,11 +397,12 @@ void term_put(term_t *t, uint8_t c)
         if (c < 0x20) {
             break;
         }
-        if (t->cx >= TERM_COLS) {   /* wrap at the right edge */
+        if (t->cx >= TERM_COLS) {       /* wrap at the right edge */
             t->cx = 0;
             line_feed(t);
         }
-        t->cell[t->cy][t->cx++] = c;
+        t->cell[t->cy][t->cx] = c;
+        t->attr[t->cy][t->cx++] = t->cur_attr;
         break;
     }
 }
@@ -184,15 +421,25 @@ void term_render_line(const term_t *t, int y, uint16_t *dst)
     for (int x = 0; x < t->origin_x; x++) {
         *p++ = t->bg;
     }
+    int ccx = t->cx < TERM_COLS ? t->cx : TERM_COLS - 1;
     for (int c = 0; c < TERM_COLS; c++) {
+        uint8_t a = t->attr[r][c];
         uint16_t bits = term_gallant12x22[t->cell[r][c] * TERM_CELL_H + line];
-        /* the cursor: an underline under its cell (the last two lines) */
-        if (r == t->cy && c == (t->cx < TERM_COLS ? t->cx : TERM_COLS - 1) && line >= TERM_CELL_H - 3 &&
-            line < TERM_CELL_H - 1) {
+        if ((a & TERM_UNDERLINE) && line == TERM_CELL_H - 2) {
             bits = 0xFFF0;
         }
+        /* the cursor: an underline under its cell (the last lines but one) */
+        if (!t->cursor_hidden && r == t->cy && c == ccx && line >= TERM_CELL_H - 3 && line < TERM_CELL_H - 1) {
+            bits ^= 0xFFF0;
+        }
+        uint16_t fg = (a & TERM_BOLD) ? t->bold_fg : t->fg, bg = t->bg;
+        if (a & TERM_REVERSE) {
+            uint16_t s = fg;
+            fg = bg;
+            bg = s;
+        }
         for (int b = 0; b < TERM_CELL_W; b++) {
-            *p++ = (bits & (0x8000 >> b)) ? t->fg : t->bg;
+            *p++ = (bits & (0x8000 >> b)) ? fg : bg;
         }
     }
     for (int x = t->origin_x + TERM_COLS * TERM_CELL_W; x < t->pic_w; x++) {

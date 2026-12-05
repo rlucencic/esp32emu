@@ -9,9 +9,12 @@
  *
  * Characters come in with term_put() (from the line, as sent); the
  * terminal keeps a grid of cells, understands the control characters (CR,
- * LF, BS, TAB, BEL, FF) and a VT100/ANSI subset (cursor moves and
- * positioning, erasing, ESC c), scrolls, and draws the grid in Sun's
- * console font (Gallant 12x22) a picture line at a time, centred.
+ * LF, BS, TAB, BEL, FF) and what a VT100 and Sun's console do of ANSI
+ * X3.64 (cursor moves and positioning, erasing, the scrolling region,
+ * inserting and deleting lines and characters, bold, underline and reverse
+ * video, saving the cursor, ESC c), and draws the grid in Sun's console
+ * font (Gallant 12x22) a picture line at a time, centred. Enough for vi
+ * with TERM vt100 (24 of the rows) or sun (all 34).
  *
  * Platform independent; the picture is RGB565.
  */
@@ -23,15 +26,28 @@
 #define TERM_CELL_W     12
 #define TERM_CELL_H     22
 
+/* A cell's attributes (SGR) */
+#define TERM_BOLD       0x01
+#define TERM_UNDERLINE  0x02
+#define TERM_REVERSE    0x04
+
 typedef struct {
     uint8_t cell[TERM_ROWS][TERM_COLS];
+    uint8_t attr[TERM_ROWS][TERM_COLS];
     int cx, cy;                     /* the cursor */
-    int esc;                        /* 0, 1 after ESC, 2 in a CSI sequence */
+    uint8_t cur_attr;               /* what new characters get */
+    int top, bottom;                /* the scrolling region's rows (DECSTBM) */
+    int saved_cx, saved_cy;         /* ESC 7 / ESC 8 */
+    uint8_t saved_attr;
+    bool cursor_hidden;             /* ESC [ ? 25 l */
+    int esc;                        /* 0, 1 after ESC, 2 in a CSI sequence, 3 after ESC #, ( or ) */
+    bool private_seq;               /* ESC [ ? ... */
     int param[8], nparam;
     uint32_t version;               /* moves on whenever what's drawn changes */
     int origin_x, origin_y;         /* the grid's top left in the picture */
     int pic_w, pic_h;
     uint16_t fg, bg;                /* RGB565 */
+    uint16_t bold_fg;               /* bold's brighter foreground */
 } term_t;
 
 extern const uint16_t term_gallant12x22[256 * TERM_CELL_H];
