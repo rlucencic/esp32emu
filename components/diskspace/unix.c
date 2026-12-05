@@ -34,12 +34,16 @@ static uint32_t be32(const uint8_t *p)
 
 bool diskspace_ufs(const diskspace_disk_t *d, uint64_t base, diskspace_t *out)
 {
-    uint8_t sb[1376];
-    if (!d->read(d->ctx, base + 8192, sb, sizeof(sb)) || be32(sb + 1372) != 0x011954) {
+    /* The fields alone, not the 1376 bytes up to the magic: machines count
+     * at insert, on the console's or the web server's small stack
+     */
+    uint8_t magic[4], geo[24], cs[16];
+    if (!d->read(d->ctx, base + 8192 + 1372, magic, 4) || be32(magic) != 0x011954 ||
+        !d->read(d->ctx, base + 8192 + 40, geo, sizeof(geo)) || !d->read(d->ctx, base + 8192 + 192, cs, sizeof(cs))) {
         return false;
     }
-    uint32_t dsize = be32(sb + 40), fsize = be32(sb + 52), frag = be32(sb + 56), minfree = be32(sb + 60);
-    uint32_t nbfree = be32(sb + 196), nffree = be32(sb + 204);
+    uint32_t dsize = be32(geo), fsize = be32(geo + 12), frag = be32(geo + 16), minfree = be32(geo + 20);
+    uint32_t nbfree = be32(cs + 4), nffree = be32(cs + 12);
     if (fsize < 512 || fsize > 65536 || (fsize & (fsize - 1)) || frag == 0 || frag > 8 || minfree > 99 ||
         dsize == 0) {
         return false;
