@@ -124,6 +124,15 @@ void scsi_bus_reset(scsi_target_t *t)
     t->prevent_removal = false;
 }
 
+void scsi_release(scsi_target_t *t)
+{
+    t->phase = SCSI_PHASE_FREE;
+    t->data_left = 0;
+    t->msg_len = 0;
+    t->msg_then_command = false;
+    t->atn = false;
+}
+
 int scsi_cdb_length(uint8_t opcode)
 {
     switch (opcode >> 5) {

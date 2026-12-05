@@ -148,6 +148,10 @@ void scsi_attach(scsi_target_t *t, const scsi_drive_t *drive);
 void scsi_medium(scsi_target_t *t, const scsi_io_t *io, uint64_t bytes, bool write_protected);
 /* SCSI bus reset: transactions dropped, UNIT ATTENTION, CD-ROMs back to their block size */
 void scsi_bus_reset(scsi_target_t *t);
+/* The initiator lets the bus go (its chip reset, a disconnect): the
+ * transaction dropped, nothing else (no UNIT ATTENTION)
+ */
+void scsi_release(scsi_target_t *t);
 
 static inline bool scsi_present(const scsi_target_t *t)
 {

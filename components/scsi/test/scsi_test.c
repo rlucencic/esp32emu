@@ -229,6 +229,14 @@ static void test_disk(void)
     scsi_status(&t);
     scsi_message_in(&t);
 
+    /* The initiator lets go in the data phase: bus free, no UNIT ATTENTION */
+    uint8_t rd1[10] = { 0x28, 0, 0, 0, 0, 1, 0, 0, 4, 0 };
+    scsi_select(&t, false);
+    CHECK(scsi_command(&t, rd1, 10) == SCSI_PHASE_DATA_IN, "a read under way");
+    scsi_release(&t);
+    CHECK(t.phase == SCSI_PHASE_FREE && t.data_left == 0, "released");
+    CHECK(run(&t, 0, tur, b, &n, NULL, 0, 512) == SCSI_GOOD, "ready after a release, no UA");
+
     /* Bus reset: UNIT ATTENTION again */
     scsi_bus_reset(&t);
     CHECK(run(&t, 0, tur, b, &n, NULL, 0, 512) == SCSI_CHECK_CONDITION, "UA after reset");
