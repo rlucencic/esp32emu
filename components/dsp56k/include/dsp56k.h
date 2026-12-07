@@ -205,6 +205,8 @@ struct dsp56k {
     uint64_t until;                 /* dsp56k_run() stops before an instruction at or after this */
     uint64_t next_timer;            /* the SCI timer's next tick (UINT64_MAX: off) */
     uint32_t wait;                  /* bus callbacks: extra clocks for the access (the WT pin) */
+    bool spin;                      /* the instruction jumped to itself polling an on-chip register (or
+                                       JMP *): nothing changes before the next event, its time passes */
     uint32_t cyc;                   /* the instruction being run: its clocks so far */
     uint8_t ws[4];                  /* the BCR's wait states: X, Y, P, I/O */
     uint8_t scale;                  /* SR's S1:S0 (0 none, 1 down, 2 up, 3 reserved: as none) */

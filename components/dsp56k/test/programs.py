@@ -199,6 +199,12 @@ case('ENDDO leaves early', '\tdo\t#10,lend\n\tadd\tx0,a\n\tenddo\n\tnop\nlend', 
      expect={'A': 0x00010000000000, 'SP': 0})
 case('REP #4', '\trep\t#4\n\tadd\tx0,a', {'X0': 0x010000, 'A': 0, 'LC': 0x77},
      expect={'A': 0x00040000000000, 'LC': 0x77})
+# counts whose low byte has bits 7-6 = 10 (#$80-$BF, + $100 steps) once read as the register forms' invalid
+# 10 (2026-12-07: the PROM's DO #189 copy loop taken as illegal); every count's byte pattern
+for n in (0x80, 0xBD, 0xC0, 0x1BF, 0x2FF, 0xFFF):
+    case('DO #$%X: count bits 15-8 %02X' % (n, n & 0xFF), '\tdo\t#$%x,lend\n\tadd\tx0,a\nlend' % n,
+         {'X0': 0x000001, 'A': 0}, expect={'A': n << 24, 'SP': 0, 'LC': 0})
+    case('REP #$%X' % n, '\trep\t#$%x\n\tadd\tx0,a' % n, {'X0': 0x000001, 'A': 0}, expect={'A': n << 24})
 case('REP X0 (register count)', '\trep\tx0\n\tasl\ta', {'X0': 3, 'A': 1}, expect={'A': 8})
 
 # ---- program control ----

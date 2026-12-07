@@ -2047,7 +2047,8 @@ static void execute(dsp56k_t *d, uint32_t w)
         bool rep = (w & 0x20) != 0;
         bool ok = (w & 0x80) ? ((w & 0xF0) == 0x80 || (w & 0xF0) == 0xA0)
                              : (((w >> 14) & 3) == 3 ? (w & 0xDF) == 0 : (w & 0x9F) == 0);
-        if (!ok || ((w >> 14) & 3) == 2 || (!rep && !(w & 0x80) && ((w >> 14) & 3) == 1 && ((w >> 11) & 7) == 6)) {
+        if (!ok || (!(w & 0x80) && ((w >> 14) & 3) == 2) ||    /* (#xxx's count fills bits 15-8: any) */
+            (!rep && !(w & 0x80) && ((w >> 14) & 3) == 1 && ((w >> 11) & 7) == 6)) {
             illegal(d);                                 /* (DO's ea: no absolute: its LA is the second word) */
             return;
         }
@@ -2150,6 +2151,7 @@ static void execute(dsp56k_t *d, uint32_t w)
                 if (sub) {
                     jsr(d, target);
                 } else {
+                    d->spin = (w & 0xF0) == 0x80 && target == (uint16_t)(d->pc - dsp56k_insn_words(w));
                     jump(d, target);
                 }
             }
@@ -2178,6 +2180,8 @@ static void execute(dsp56k_t *d, uint32_t w)
                 if (sub) {
                     jsr(d, target);
                 } else {
+                    /* polling an on-chip peripheral's bit in place: it changes only at an event */
+                    d->spin = target == (uint16_t)(d->pc - 2) && space == DSP56K_X && addr >= 0xFFC0;
                     jump(d, target);
                 }
             }
@@ -2202,6 +2206,7 @@ static void execute(dsp56k_t *d, uint32_t w)
         if (b19_16 == 0xD) {
             jsr(d, (uint16_t)(w & 0xFFF));
         } else {
+            d->spin = (w & 0xFFF) == (uint16_t)(d->pc - 1);    /* JMP *: a program's end */
             jump(d, (uint16_t)(w & 0xFFF));
         }
         return;
@@ -2294,6 +2299,18 @@ DSP56K_HOT int dsp56k_step(dsp56k_t *d)
         d->insns++;
     }
     d->clk += d->cyc;
+    if (d->spin) {
+        /* a loop of one instruction that nothing inside a run can end (dsp56k.h):
+           to the next event, the run's end or the SCI timer, unless an interrupt
+           would be taken first */
+        d->spin = false;
+        uint64_t to = d->until < d->next_timer ? d->until : d->next_timer;
+        if (to > d->clk && d->cyc && !vec_word && arbitrate(d) < 0) {
+            uint64_t n = (to - d->clk + d->cyc - 1) / d->cyc;  /* (whole turns of the loop) */
+            d->clk += n * d->cyc;
+            d->insns += (uint32_t)n;
+        }
+    }
     if (vec_word) {
         if (d->vec_long || d->pc != (uint16_t)(at + 1 + (dsp56k_insn_words(w) - 1))) {
             d->in_vector = 0;                           /* long, or a jump: no return here */

@@ -284,6 +284,82 @@ static void test_peripherals(void)
     CHECK("host: RXDF cleared by RXL", dsp56k_host_read(&s_d, DSP56K_HOST_ISR) & 1, 0);
 }
 
+/* A loop of one instruction no run can end (d->spin): JCLR on an on-chip
+ * register's bit to itself, JMP *: the time to the next event passes at
+ * once; not past the SCI timer's tick, not over a pending interrupt, not
+ * for a bit in memory */
+static int steps_to(uint64_t until)
+{
+    int n = 0;
+    s_d.until = until;
+    while (s_d.clk < s_d.until && n < 100000 && !s_d.wait_state) {
+        dsp56k_step(&s_d);
+        n++;
+    }
+    return n;
+}
+
+static void test_spin(void)
+{
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x0AAE86);       /* JCLR #6,X:$FFEE,$0100 (TDE) */
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x000100);
+    dsp56k_poke(&s_d, DSP56K_P, 0x102, 0x000087);       /* STOP */
+    s_d.pcc = 0x1F8;
+    s_d.ssi.crb = 0x1000;                               /* TE */
+    s_d.ssi.sr &= (uint8_t)~0x40;                       /* TDE clear: the loop waits */
+    uint64_t t0 = s_d.clk;
+    int n = steps_to(t0 + 10000);
+    CHECK("spin: TDE poll passes to the run's end in one step", n, 1);
+    CHECK("spin: ... whole turns of the loop", s_d.clk >= t0 + 10000 && s_d.clk < t0 + 10000 + 6 && s_d.pc == 0x100, 1);
+    unsigned f;
+    dsp56k_ssi_slot(&s_d, 0, 0, &f);                    /* the slot sends: TDE */
+    steps_to(s_d.clk + 100);
+    CHECK("spin: TDE set, on to STOP", s_d.wait_state == 2 && s_d.pc == 0x103, 1);
+
+    /* JMP * with the SCI timer's interrupt: each tick still taken */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x0C0100);       /* JMP $0100 */
+    dsp56k_poke(&s_d, DSP56K_P, 0x1C, 0x200040);        /* the SCI timer's vector: ADD X0,A */
+    s_d.x0 = 0x010000;
+    s_d.sr = 0;
+    s_d.ipr = 0xC000;
+    s_d.pcc = 0x0003;
+    s_d.sci.sccr = 0x000F;
+    s_d.sci.scr = 0x2000;
+    s_d.next_timer = s_d.clk + 1024;
+    t0 = s_d.clk;
+    n = steps_to(t0 + 1024 * 10 + 100);
+    CHECK("spin: JMP * with the SCI timer: ten ticks", dsp56k_acc(&s_d, 0), 0x000A0000000000LL);
+    CHECK("spin: ... in few steps", n < 40, 1);
+
+    /* a pending interrupt the loop would take: no skip */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x0C0100);
+    dsp56k_poke(&s_d, DSP56K_P, 0x1C, 0x200040);
+    s_d.sr = 0;
+    s_d.ipr = 0xC000;
+    s_d.pending |= DSP56K_SRC(0x1C);
+    t0 = s_d.clk;
+    s_d.until = t0 + 10000;
+    dsp56k_step(&s_d);
+    CHECK("spin: no skip over a pending interrupt", s_d.clk < t0 + 100, 1);
+
+    /* a bit in memory: the program may be waiting for an interrupt's write, but
+       that interrupt would come between turns anyway; still, no skip */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x0A1080);       /* JCLR #0,X:$0010,$0100 */
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x000100);
+    t0 = s_d.clk;
+    s_d.until = t0 + 10000;
+    dsp56k_step(&s_d);
+    CHECK("spin: a memory bit's poll runs turn by turn", s_d.clk < t0 + 100 && s_d.pc == 0x100, 1);
+}
+
 /* The ROMs: the transcription's own checks (dsp56k_rom.c) */
 static void test_roms(void)
 {
@@ -305,6 +381,7 @@ int main(void)
     test_boot_eprom();
     test_interrupts();
     test_peripherals();
+    test_spin();
     printf("cases: %d checks, %d failed\n", s_checks, s_fail);
     return s_fail ? 1 : 0;
 }
