@@ -720,10 +720,7 @@ static uint16_t agu_add(const dsp56k_t *d, int rn, int32_t off)
         uint16_t n = rev16((uint16_t)(off < 0 ? -off : off));
         return rev16((uint16_t)(off < 0 ? rev16(r) - n : rev16(r) + n));
     }
-    uint32_t size = 1, M = (uint32_t)m + 1;
-    while (size < M) {
-        size <<= 1;
-    }
+    uint32_t M = (uint32_t)m + 1, size = 1u << (32 - __builtin_clz(m));     /* 2^k >= M: k the bits of M - 1 */
     uint16_t base = (uint16_t)(r & ~(size - 1));
     int32_t aoff = off < 0 ? -off : off;
     if (aoff > (int32_t)M) {

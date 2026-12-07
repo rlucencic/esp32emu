@@ -64,7 +64,7 @@ static const char *const s_cc[16] = { "CC", "GE", "NE", "PL", "NN", "EC", "LC", 
 
 /* An effective address MMMRRR as text; *ext its extension word if it takes
  * one (absolute: X:$1234 style done by the caller with the space) */
-static bool ea_text(out_t *o, unsigned mmmrrr, uint32_t ext, bool *used, bool long_abs)
+static bool ea_text(out_t *o, unsigned mmmrrr, unsigned ext, bool *used, bool long_abs)
 {
     unsigned mmm = (mmmrrr >> 3) & 7, r = mmmrrr & 7;
     switch (mmm) {
@@ -86,7 +86,7 @@ static bool ea_text(out_t *o, unsigned mmmrrr, uint32_t ext, bool *used, bool lo
 }
 
 /* A memory operand "X:ea" / "#$xxxxxx" (immediate) */
-static bool mem_text(out_t *o, char space, unsigned mmmrrr, uint32_t ext, bool *used, bool allow_imm)
+static bool mem_text(out_t *o, char space, unsigned mmmrrr, unsigned ext, bool *used, bool allow_imm)
 {
     if (mmmrrr == 0x34) {
         if (!allow_imm) {
@@ -149,7 +149,7 @@ static const char *alu_text(unsigned op, char *buf)
 }
 
 /* The parallel move as text; false for a reserved encoding */
-static bool move_text(out_t *o, uint32_t w, uint32_t ext, bool *used)
+static bool move_text(out_t *o, unsigned w, unsigned ext, bool *used)
 {
     unsigned top = w >> 20;
     unsigned ea = (w >> 8) & 0x3F;
@@ -311,7 +311,7 @@ static bool move_text(out_t *o, uint32_t w, uint32_t ext, bool *used)
 }
 
 /* A bit or J*bit operand: X:<$aa, X:ea, X:<<$FFxx, register */
-static bool bit_op_text(out_t *o, uint32_t w, uint32_t ext, bool *used)
+static bool bit_op_text(out_t *o, unsigned w, unsigned ext, bool *used)
 {
     unsigned form = (w >> 14) & 3, f6 = (w >> 8) & 0x3F;
     char sp = (w >> 6) & 1 ? 'Y' : 'X';
@@ -330,7 +330,7 @@ static bool bit_op_text(out_t *o, uint32_t w, uint32_t ext, bool *used)
     }
 }
 
-static int dis(uint32_t w, uint32_t w1, out_t *o)
+static int dis(unsigned w, unsigned w1, out_t *o)
 {
     bool used = false;
     char buf[48];
@@ -616,11 +616,11 @@ int dsp56k_disassemble_words(uint32_t w0, uint32_t w1, uint16_t addr, char *buf,
     if (len > 0) {
         buf[0] = 0;
     }
-    int n = dis(w0 & 0xFFFFFF, w1 & 0xFFFFFF, &o);
+    int n = dis((unsigned)(w0 & 0xFFFFFF), (unsigned)(w1 & 0xFFFFFF), &o);
     if (n == 0) {
         o.p = buf;
         o.left = len;
-        put(&o, "DC $%06X", w0 & 0xFFFFFF);
+        put(&o, "DC $%06X", (unsigned)(w0 & 0xFFFFFF));
         return 1;
     }
     return n;
