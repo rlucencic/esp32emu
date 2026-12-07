@@ -1,0 +1,310 @@
+/*
+ * DSP56001 core tests that programs alone can't drive (dsp56k.h): the
+ * bootstrap ROM through the host interface and from an EPROM, interrupts
+ * (fast, long, IRQA edge and level, host commands, SWI, the illegal
+ * instruction, priorities), the SCI timer, the SSI's slots, the host
+ * interface's flags. Instruction words hand-assembled (and checked with
+ * a56 where noted).
+ */
+#include <stdio.h>
+#include <string.h>
+#include "dsp56k.h"
+
+static int s_fail, s_checks;
+
+#define CHECK(name, got, want) do { \
+    long long g_ = (long long)(got), w_ = (long long)(want); \
+    s_checks++; \
+    if (g_ != w_) { \
+        s_fail++; \
+        printf("  FAILED: %s: got %llX, want %llX\n", name, g_, w_); \
+    } \
+} while (0)
+
+static uint32_t s_x[65536], s_y[65536], s_p[65536];
+static dsp56k_t s_d;
+
+static void fresh(int mode)
+{
+    memset(s_x, 0, sizeof(s_x));
+    memset(s_y, 0, sizeof(s_y));
+    memset(s_p, 0, sizeof(s_p));
+    dsp56k_init(&s_d, NULL);
+    dsp56k_map(&s_d, DSP56K_X, 0, 65536, s_x);
+    dsp56k_map(&s_d, DSP56K_Y, 0, 65536, s_y);
+    dsp56k_map(&s_d, DSP56K_P, 0, 65536, s_p);
+    dsp56k_set_reset(&s_d, false, mode);
+}
+
+static void run_insns(int n)
+{
+    for (int i = 0; i < n; i++) {
+        dsp56k_step(&s_d);
+    }
+}
+
+static void host_word(uint32_t v)
+{
+    dsp56k_host_write(&s_d, DSP56K_HOST_RXH, (uint8_t)(v >> 16));
+    dsp56k_host_write(&s_d, DSP56K_HOST_RXM, (uint8_t)(v >> 8));
+    dsp56k_host_write(&s_d, DSP56K_HOST_RXL, (uint8_t)v);
+}
+
+/* The bootstrap ROM: mode 1, P:$C000 bit 23 clear: 3 words through the host
+ * interface then HF0, the program at P:$0000 in mode 2 [2.4] */
+static void test_boot_host(void)
+{
+    fresh(1);
+    dsp56k_poke(&s_d, DSP56K_P, 0xC000, 0x000000);                             /* bit 23 clear: the host */
+    CHECK("boot: mode 1 starts at P:0", s_d.pc, 0);
+    int guard = 0;
+    while (!(s_d.pbc & 1) && guard++ < 100) {
+        dsp56k_step(&s_d);
+    }
+    CHECK("boot: the host interface enabled (BSET #0,X:$FFE0)", s_d.pbc & 1, 1);
+    /* the program: MOVE #$123456,X0 (44F400 123456), then STOP (000087) */
+    const uint32_t prog[3] = { 0x44F400, 0x123456, 0x000087 };
+    for (int i = 0; i < 3; i++) {
+        guard = 0;
+        while (!(dsp56k_host_read(&s_d, DSP56K_HOST_ISR) & 2) && guard++ < 100) {
+            dsp56k_step(&s_d);                          /* TXDE: the DSP took the last word */
+        }
+        host_word(prog[i]);
+    }
+    for (int i = 0; i < 50; i++) {
+        dsp56k_step(&s_d);
+    }
+    dsp56k_host_write(&s_d, DSP56K_HOST_ICR, 0x08);     /* HF0: the end */
+    guard = 0;
+    while (s_d.wait_state != 2 && guard++ < 200) {
+        dsp56k_step(&s_d);
+    }
+    CHECK("boot: P:0-2 loaded", s_d.pram[0] == 0x44F400 && s_d.pram[1] == 0x123456 && s_d.pram[2] == 0x000087, 1);
+    CHECK("boot: mode 2 after (MOVEC #2,OMR)", s_d.omr & 3, 2);
+    CHECK("boot: the loaded program ran from P:$0000 (X0)", (uint32_t)s_d.x0 & 0xFFFFFF, 0x123456);
+    CHECK("boot: stopped", s_d.wait_state, 2);
+}
+
+/* From an EPROM at P:$C000: 512 words of three bytes, low byte first */
+static void test_boot_eprom(void)
+{
+    fresh(1);
+    const uint32_t prog[3] = { 0x45F400, 0xABCDEF, 0x000087 };     /* MOVE #$ABCDEF,X1; STOP */
+    for (int i = 0; i < 512; i++) {
+        uint32_t w = i < 3 ? prog[i] : 0;
+        s_p[0xC000 + 3 * i] = (w & 0xFF) | (i == 0 ? 0x800000 : 0);  /* (bit 23 of the first: the EPROM) */
+        s_p[0xC001 + 3 * i] = (w >> 8) & 0xFF;
+        s_p[0xC002 + 3 * i] = (w >> 16) & 0xFF;
+    }
+    int guard = 0;
+    while (s_d.wait_state != 2 && guard++ < 100000) {
+        dsp56k_step(&s_d);
+    }
+    CHECK("boot EPROM: 512 words from bytes", s_d.pram[0] == 0x45F400 && s_d.pram[1] == 0xABCDEF, 1);
+    CHECK("boot EPROM: the program ran", (uint32_t)s_d.x1 & 0xFFFFFF, 0xABCDEF);
+}
+
+/* Interrupts [6] */
+static void test_interrupts(void)
+{
+    /* a fast IRQA interrupt: the vector's two words ADD X0,A; NOP, the main
+       program a loop of NOPs (JMP <$100: 0C0100) */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x000000);
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x0C0100);
+    dsp56k_poke(&s_d, DSP56K_P, 0x08, 0x200040);                          /* ADD X0,A */
+    dsp56k_poke(&s_d, DSP56K_P, 0x09, 0x000000);
+    s_d.x0 = 0x010000;
+    s_d.ipr = 0x0001;                                   /* IRQA level 0, level-triggered */
+    s_d.sr = 0x0000;                                    /* (mask 0) */
+    run_insns(3);
+    CHECK("IRQA level: nothing while not asserted", s_d.a.v, 0);
+    dsp56k_set_irqa(&s_d, true);
+    run_insns(2);                                       /* (the vector's two words) */
+    CHECK("IRQA fast: the vector's ADD ran", dsp56k_acc(&s_d, 0), 0x00010000000000LL);
+    CHECK("IRQA fast: back in the program", s_d.pc >= 0x100 && s_d.pc <= 0x101, 1);
+    run_insns(3);
+    CHECK("IRQA level: again while asserted", dsp56k_acc(&s_d, 0) >= 0x00020000000000LL, 1);
+    dsp56k_set_irqa(&s_d, false);
+
+    /* edge-triggered: once per falling edge */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x000000);
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x0C0100);
+    dsp56k_poke(&s_d, DSP56K_P, 0x08, 0x200040);
+    s_d.x0 = 0x010000;
+    s_d.ipr = 0x0005;                                   /* IRQA level 0, edge */
+    s_d.sr = 0;
+    dsp56k_set_irqa(&s_d, true);
+    run_insns(20);
+    CHECK("IRQA edge: once", dsp56k_acc(&s_d, 0), 0x00010000000000LL);
+
+    /* a long interrupt: JSR in the vector, RTI back; SR's mask raised */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x000000);
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x0C0100);
+    dsp56k_poke(&s_d, DSP56K_P, 0x08, 0x0D0200);                          /* JSR <$200 */
+    dsp56k_poke(&s_d, DSP56K_P, 0x200, 0x200040);                              /* ADD X0,A */
+    dsp56k_poke(&s_d, DSP56K_P, 0x201, 0x000004);                              /* RTI */
+    s_d.x0 = 0x010000;
+    s_d.ipr = 0x0006;                                   /* IRQA level 1, edge */
+    s_d.sr = 0;
+    dsp56k_set_irqa(&s_d, true);
+    dsp56k_step(&s_d);                                  /* the vector's JSR */
+    CHECK("long interrupt: in the routine", s_d.pc, 0x200);
+    CHECK("long interrupt: the mask raised to 2 (IPL 1 + 1)", (s_d.sr >> 8) & 3, 2);
+    CHECK("long interrupt: SP 1", s_d.sp, 1);
+    run_insns(2);
+    CHECK("long interrupt: RTI back, mask restored", s_d.pc == 0x100 || s_d.pc == 0x101, 1);
+    CHECK("long interrupt: SR's mask 0 again", (s_d.sr >> 8) & 3, 0);
+    CHECK("long interrupt: SP 0", s_d.sp, 0);
+
+    /* masked: IPL 0 with mask 1 */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x0C0100);
+    dsp56k_poke(&s_d, DSP56K_P, 0x08, 0x200040);
+    s_d.x0 = 0x010000;
+    s_d.ipr = 0x0001;
+    s_d.sr = 0x0100;
+    dsp56k_set_irqa(&s_d, true);
+    run_insns(10);
+    CHECK("IRQA masked by I1 I0", s_d.a.v, 0);
+
+    /* SWI: level 3, mask 3 in the routine */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x000006);                              /* SWI */
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x000087);
+    dsp56k_poke(&s_d, DSP56K_P, 0x06, 0x0D0200);                          /* JSR <$200 */
+    dsp56k_poke(&s_d, DSP56K_P, 0x200, 0x000087);                              /* STOP */
+    s_d.sr = 0;
+    run_insns(3);
+    CHECK("SWI: its routine", s_d.pc, 0x201);
+    CHECK("SWI: mask 3", (s_d.sr >> 8) & 3, 3);
+    CHECK("SWI: the return address stacked", s_d.ssh[1], 0x101);
+
+    /* the illegal instruction */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x000005);                              /* ILLEGAL */
+    dsp56k_poke(&s_d, DSP56K_P, 0x3E, 0x0D0200);
+    dsp56k_poke(&s_d, DSP56K_P, 0x200, 0x000087);
+    run_insns(3);
+    CHECK("ILLEGAL: the exception at $3E", s_d.pc, 0x201);
+
+    /* a host command: HV 2 x $14 = $28, HCIE */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x000000);
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x0C0100);
+    dsp56k_poke(&s_d, DSP56K_P, 0x28, 0x200040);                          /* ADD X0,A */
+    s_d.x0 = 0x010000;
+    s_d.pbc = 1;
+    s_d.hi.hcr = 0x04;                                  /* HCIE */
+    s_d.ipr = 0x0400;                                   /* host level 0 */
+    s_d.sr = 0;
+    dsp56k_host_write(&s_d, DSP56K_HOST_CVR, 0x80 | 0x14);
+    CHECK("host command: HCP set", s_d.hi.hsr & 4, 4);
+    run_insns(4);
+    CHECK("host command: its vector ran", dsp56k_acc(&s_d, 0), 0x00010000000000LL);
+    CHECK("host command: HC cleared", dsp56k_host_read(&s_d, DSP56K_HOST_CVR) & 0x80, 0);
+
+    /* priority: IRQB at level 2 before IRQA at level 0 */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x0C0100);
+    dsp56k_poke(&s_d, DSP56K_P, 0x08, 0x200040);                          /* IRQA: ADD X0,A */
+    dsp56k_poke(&s_d, DSP56K_P, 0x0A, 0x200048);                          /* IRQB: ADD X0,B */
+    s_d.x0 = 0x010000;
+    s_d.ipr = 0x0001 | 0x0018 | 0x0004 | 0x0020;        /* IRQA IPL 0 edge, IRQB IPL 2 edge */
+    s_d.sr = 0;
+    dsp56k_set_irqa(&s_d, true);
+    dsp56k_set_irqb(&s_d, true);
+    dsp56k_step(&s_d);
+    dsp56k_step(&s_d);
+    CHECK("priority: IRQB (IPL 2) first", dsp56k_acc(&s_d, 1) != 0 && dsp56k_acc(&s_d, 0) == 0, 1);
+}
+
+/* The SCI timer and the SSI [7] */
+static void test_peripherals(void)
+{
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x000000);
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x0C0100);
+    dsp56k_poke(&s_d, DSP56K_P, 0x1C, 0x200040);                          /* the SCI timer's vector: ADD X0,A */
+    s_d.x0 = 0x010000;
+    s_d.sr = 0;
+    dsp56k_poke(&s_d, DSP56K_P, 0, 0);
+    /* through the program's own peripheral writes would need MOVEP; set the
+       registers as MOVEP leaves them */
+    s_d.ipr = 0xC000;                                   /* SCI level 2 */
+    s_d.pcc = 0x0003;                                   /* RXD, TXD: the SCI out of reset */
+    s_d.sci.sccr = 0x000F;                              /* CD 15: a period of 64 x 16 = 1024 clocks */
+    s_d.sci.scr = 0x2000;                               /* TMIE */
+    s_d.next_timer = s_d.clk + 1024;
+    s_d.until = s_d.clk + 1024 * 10 + 100;
+    dsp56k_run(&s_d);
+    CHECK("SCI timer: ten ticks in 10,240 clocks", dsp56k_acc(&s_d, 0), 0x000A0000000000LL);
+
+    /* SSI: a received word in normal mode, RDF, the receive interrupt */
+    fresh(0);
+    s_d.pcc = 0x1F8;                                    /* the SSI's pins */
+    s_d.ssi.crb = 0x3000;                               /* TE, RE */
+    s_d.ssi.tx = 0x123456;
+    s_d.ssi.sr &= (uint8_t)~0x40;                       /* (TX written: TDE clear) */
+    unsigned f;
+    uint32_t out = dsp56k_ssi_slot(&s_d, 0xABCDEF, DSP56K_SSI_RX_VALID | DSP56K_SSI_FIRST, &f);
+    CHECK("SSI: TX sent", out, 0x123456);
+    CHECK("SSI: TX valid", f & DSP56K_SSI_TX_VALID, DSP56K_SSI_TX_VALID);
+    CHECK("SSI: RX received, RDF", s_d.ssi.rx == 0xABCDEF && (s_d.ssi.sr & 0x80), 1);
+    out = dsp56k_ssi_slot(&s_d, 0x111111, DSP56K_SSI_RX_VALID, &f);
+    CHECK("SSI: underrun sends the last word again", out == 0x123456 && (f & DSP56K_SSI_TX_UNDERRUN), 1);
+    CHECK("SSI: overrun keeps the old word, ROE", s_d.ssi.rx == 0xABCDEF && (s_d.ssi.sr & 0x20), 1);
+
+    /* the host interface: a DSP word to the host (HTX -> RX), HF2/HF3 */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x08F4AB);                              /* MOVEP #$654321,X:$FFEB (HTX) */
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x654321);
+    dsp56k_poke(&s_d, DSP56K_P, 0x102, 0x08F4A8);                              /* MOVEP #$18,X:$FFE8 (HCR: HF2, HF3) */
+    dsp56k_poke(&s_d, DSP56K_P, 0x103, 0x000018);
+    dsp56k_poke(&s_d, DSP56K_P, 0x104, 0x000087);
+    s_d.pbc = 1;
+    run_insns(3);
+    CHECK("host: RXDF", dsp56k_host_read(&s_d, DSP56K_HOST_ISR) & 1, 1);
+    CHECK("host: HF2 HF3 in ISR", dsp56k_host_read(&s_d, DSP56K_HOST_ISR) & 0x18, 0x18);
+    uint32_t got = (uint32_t)dsp56k_host_read(&s_d, DSP56K_HOST_RXH) << 16 |
+                   (uint32_t)dsp56k_host_read(&s_d, DSP56K_HOST_RXM) << 8 | dsp56k_host_read(&s_d, DSP56K_HOST_RXL);
+    CHECK("host: the word", got, 0x654321);
+    CHECK("host: RXDF cleared by RXL", dsp56k_host_read(&s_d, DSP56K_HOST_ISR) & 1, 0);
+}
+
+/* The ROMs: the transcription's own checks (dsp56k_rom.c) */
+static void test_roms(void)
+{
+    int bad = 0;
+    for (int i = 0; i < 128; i++) {                     /* mu-law: G.711's expansion >> 2, << 10 */
+        unsigned c = ~(unsigned)i & 0xFF, e = (c >> 4) & 7, m = c & 15;
+        unsigned mag = ((((m << 3) + 0x84) << e) - 0x84) >> 2;
+        bad += dsp56k_xrom[i] != mag << 10;
+    }
+    CHECK("X ROM: mu-law", bad, 0);
+    CHECK("Y ROM: sine's quarter", dsp56k_yrom[0x40], 0x7FFFFF);
+    CHECK("boot ROM: its first word", dsp56k_bootrom[0], 0x62F400);
+}
+
+int main(void)
+{
+    test_roms();
+    test_boot_host();
+    test_boot_eprom();
+    test_interrupts();
+    test_peripherals();
+    printf("cases: %d checks, %d failed\n", s_checks, s_fail);
+    return s_fail ? 1 : 0;
+}

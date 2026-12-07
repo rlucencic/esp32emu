@@ -1,0 +1,9 @@
+# In internal RAM: the DSP runs every few microseconds of the machine's time
+# beside the host CPU, and on the Tab5 code from PSRAM is thrown out of the
+# caches by the emulated RAM streaming through them (esp32sgi's lesson);
+# the ROM tables too (the sine table is read in loops)
+[mapping:dsp56k]
+archive: libdsp56k.a
+entries:
+    dsp56k (noflash)
+    dsp56k_rom (noflash)

@@ -1,11 +1,8 @@
 /*
  * Motorola DSP56001 core (the DSP56000 family's 24-bit DSP), for the SGI
  * IRIS Indigo R3000's audio processor (../esp32sgi: IRIX's audio runs on
- * the IP12's DSP56001, 20 MHz) and a future Atari Falcon030 (its DSP56001
- * at 32 MHz).
- *
- * PROPOSED API ONLY (2026-12-07): no implementation exists yet. The design,
- * with every fact's source in Motorola's manuals, is
+ * the IP12's DSP56001) and a future Atari Falcon030 (its DSP56001 at 32
+ * MHz). The design, with every fact's source in Motorola's manuals, is
  * docs/dsp56001-sketch-2026-12-07.md ("the sketch" below, its section
  * numbers in brackets).
  *
@@ -15,10 +12,13 @@
  * A-14) with the bus control register's wait states, the data ALU exact to
  * the bit (fractional multiply, 56-bit accumulate, convergent rounding,
  * scaling, limiting, the CCR) [3], the AGU's linear, modulo and
- * reverse-carry arithmetic, the 15-level system stack, DO and REP loops,
- * the pipeline effects programs can see (an AGU register written by a move
- * is used one instruction later, a change of OMR's map one instruction
- * later) [5], fast and long interrupts with their priorities [6].
+ * reverse-carry arithmetic, the 15-level system stack, DO and REP loops, a
+ * change of OMR's memory map taking effect two and three instructions
+ * later [5 (2)], fast and long interrupts with their priorities [6]. Not
+ * modelled (2026-12-07): an AGU register written by a move being seen one
+ * instruction late by address generation [5 (1)] (programs from Motorola's
+ * assembler avoid relying on it), the interrupt mask's latency, port A's
+ * contention between program and data fetches [4.5].
  *
  * Time is counted in oscillator clocks (an instruction cycle is 2), since
  * power-on: `clk`. dsp56k_run() runs instructions until `until`.
@@ -30,16 +30,16 @@
  * per space (a host pointer to 256 words, 24 bits used in each uint32_t),
  * NULL to the bus callbacks: I/O (Y:$FFC0-$FFFF on both machines' DSPs) and
  * anything else the machine handles itself. Pages may alias each other (the
- * Indigo's one SRAM is X:, Y: and P: at once): the core checks the words it
- * decoded before it reuses them, so a write through any page, a host CPU's
- * write or a DMA into the memory is seen without telling the core [9.3].
+ * Indigo's one SRAM is X:, Y: and P: at once): instructions are decoded from
+ * memory each time, so a write through any page, a host CPU's write or a DMA
+ * into the memory is seen without telling the core.
  *
  * Peripherals [7]: the host interface (both sides: the DSP's HCR/HSR/HRX/
- * HTX, the host's eight byte registers, host commands, the HREQ pin; its
- * DMA modes by the HACK strobe), the SSI at the word level (the machine
- * delivers frames or time slots with external clocks; with an internal clock
- * the core times them and calls the bus), the SCI (its timer interrupt;
- * bytes in and out), ports B and C as general-purpose pins, the IPR and BCR.
+ * HTX, the host's eight byte registers, host commands, the HREQ pin), the
+ * SSI at the word level (the machine delivers frames or time slots with
+ * external clocks), the SCI (its timer interrupt; bytes in and out), ports B
+ * and C as general-purpose pins, the IPR and BCR. Not yet: the host
+ * interface's DMA modes, the SSI's internal clock.
  */
 #pragma once
 
@@ -72,6 +72,7 @@ enum {
     DSP56K_T = 0x2000,                              /* trace */
     DSP56K_LF = 0x8000,                             /* loop flag */
 };
+#define DSP56K_SR_MASK  0xAF7Fu
 
 /* OMR (only these bits; the 56001 has no stack extension bit) [UM 6.4.3] */
 enum {
@@ -80,6 +81,7 @@ enum {
     DSP56K_SD = 0x40,                               /* STOP delay */
     DSP56K_EA = 0x80,                               /* BS/WT instead of BR/BG */
 };
+#define DSP56K_OMR_MASK 0xC7u
 
 /* SP: the stack pointer (bits 3-0), stack error (4), underflow (5) */
 enum { DSP56K_SP_SE = 0x10, DSP56K_SP_UF = 0x20 };
@@ -96,6 +98,11 @@ enum {
     DSP56K_VEC_HOST_CMD = 0x24,                     /* the default (HV = $12): 2 x HV */
     DSP56K_VEC_ILLEGAL = 0x3E,
 };
+
+/* Interrupt sources: bit (vector / 2) of `pending`; the host command's is
+ * bit 18 whatever HV says (its vector is 2 x HV) */
+#define DSP56K_SRC(vec)     (1u << ((vec) >> 1))
+#define DSP56K_SRC_HC       (1u << 18)
 
 /* Host interface registers as the host sees them (HA2-HA0) [UM 10.2.3] */
 enum {
@@ -133,15 +140,9 @@ typedef struct {
     uint16_t (*port_in)(void *ctx, int port);
 
     /* The host interface's HREQ pin changed (asserted: the host should
-     * read, write, or in DMA mode strobe HACK) */
+     * read or write) */
     void (*hreq)(void *ctx, bool asserted);
 
-    /* SSI with an internal clock (CRB's SCKD/SCD2 set): the core reached a
-     * time slot; tx is the word STD sends (flags DSP56K_SSI_TX_*), and the
-     * callback returns the word received on SRD in the same slot (flags:
-     * DSP56K_SSI_RX_VALID if one was). NULL: nothing connected.
-     */
-    uint32_t (*ssi_slot)(void *ctx, uint32_t tx, unsigned tx_flags, unsigned *rx_flags);
     /* SSI output flags OF0/OF1 (SC0/SC1 as outputs in synchronous mode) */
     void (*ssi_flags)(void *ctx, unsigned of);
 
@@ -171,41 +172,55 @@ struct dsp56k {
     uint16_t r[8], n[8], m[8];      /* m: $FFFF linear, $0000 reverse carry, M-1 modulo M */
 
     /* ---- Program controller ---- */
-    uint16_t pc;                    /* the next instruction (between runs, and for the debugger) */
-    uint16_t sr;                    /* exact between runs; dsp56k_run() may keep the CCR lazily */
+    uint16_t pc;                    /* the next instruction */
+    uint16_t sr;
     uint8_t omr;
     uint8_t sp;                     /* SP with SE and UF */
     uint16_t la, lc;
     uint16_t ssh[16], ssl[16];      /* the system stack: locations 1-15 (0 is the overflow slot) */
-    uint16_t rep_lc;                /* REP: the LC to restore (the manual's TEMP) */
-    uint32_t rep_left;              /* REP: repeats left of the instruction at rep_pc (0: none;
-                                       LC = 0 repeats 65,536 times) */
-    uint16_t rep_pc;
     uint8_t mode_pins;              /* MODB:MODA, sampled when RESET is released */
     bool in_reset;                  /* RESET held: nothing runs */
     uint8_t wait_state;             /* 0 running, 1 WAIT, 2 STOP */
+    uint8_t omr_data_delay;         /* steps until a new OMR's map reaches data accesses (0: done) */
+    uint8_t omr_fetch_delay;        /* ... and program fetches [5 (2)] */
+    uint8_t map_omr;                /* the OMR the data pages were built for */
+
+    /* ---- REP ---- */
+    uint32_t rep_count;             /* REP's count for the next instruction (0: no REP; LC 0: 65,536) */
+    uint16_t rep_lc;                /* the LC to restore (the manual's TEMP) */
 
     /* ---- Interrupts ---- */
-    uint32_t pending;               /* sources latched or asserted: bit (vector / 2) */
-    uint32_t enabled;               /* sources the IPR and the peripherals' enables allow */
-    uint8_t ipl[32];                /* each source's level (3: not maskable), from the IPR */
+    uint32_t pending;               /* latched sources (edges, SWI, illegal, stack error, trace, timers):
+                                       bit (vector / 2); peripherals' level requests are worked out
+                                       from their flags at each arbitration */
     bool irqa, irqb;                /* the pins (true: low, asserted) */
-    uint8_t fast;                   /* in a fast interrupt's two words: not interruptible */
+    uint8_t in_vector;              /* 1 or 2: running an interrupt's first or second vector word */
+    uint16_t vec_addr;              /* the vector being run */
+    uint16_t vec_return;            /* the interrupted program's next instruction */
+    uint8_t vec_ipl;                /* its level (3: non-maskable) */
+    bool vec_long;                  /* a JSR in the vector made it a long interrupt */
 
     /* ---- Time ---- */
     uint64_t clk;                   /* oscillator clocks since power-on */
     uint64_t until;                 /* dsp56k_run() stops before an instruction at or after this */
-    uint64_t next_event;            /* the earliest SSI/SCI internal timing event */
+    uint64_t next_timer;            /* the SCI timer's next tick (UINT64_MAX: off) */
     uint32_t wait;                  /* bus callbacks: extra clocks for the access (the WT pin) */
+    uint32_t cyc;                   /* the instruction being run: its clocks so far */
     uint8_t ws[4];                  /* the BCR's wait states: X, Y, P, I/O */
+    uint8_t scale;                  /* SR's S1:S0 (0 none, 1 down, 2 up, 3 reserved: as none) */
     uint32_t insns;                 /* instructions run (statistics) */
+    uint32_t illegal_seen;          /* illegal or reserved words run (statistics) */
 
     /* ---- On-chip memory ---- */
     uint32_t pram[512];             /* P:$0000-$01FF (modes 0-2) */
     uint32_t xram[256], yram[256];  /* X:, Y: $0000-$00FF */
+    uint32_t boot_page[256];        /* the bootstrap ROM repeated (mode 1's P: reads of $0000-$01FF) */
 
-    /* ---- External memory: 256-word pages, NULL to the bus ---- */
-    uint32_t *page[3][DSP56K_PAGES];
+    /* ---- Memory pages: the machine's map, and the ones in use ---- */
+    uint32_t *ext[3][DSP56K_PAGES];         /* dsp56k_map(): external memory (NULL: the bus) */
+    uint32_t *rpage[3][DSP56K_PAGES];       /* data reads (internal memory, ROMs, external) */
+    uint32_t *wpage[3][DSP56K_PAGES];       /* data writes (NULL for the ROMs: dropped) */
+    uint32_t *fpage[DSP56K_PAGES];          /* program fetches */
     dsp56k_bus_t bus;
 
     /* ---- On-chip peripherals (X:$FFC0-$FFFF) ---- */
@@ -217,44 +232,33 @@ struct dsp56k {
         uint8_t icr, cvr, isr, ivr; /* host side */
         uint32_t hrx, htx;          /* the DSP's receive and transmit registers */
         uint8_t rx[3], tx[3];       /* the host's RXH/RXM/RXL, TXH/TXM/TXL */
-        uint8_t dma_byte;           /* DMA modes: the byte counter (HA1:HA0) */
         bool hreq;
     } hi;
     struct {                        /* SSI [UM 11.3] */
         uint16_t cra, crb;
         uint8_t sr;                 /* SSISR */
         uint32_t rx, tx;            /* RX and TX registers */
-        uint32_t rsr, tsr_word;     /* the shift registers' words */
-        bool tx_full, tx_tsr;       /* TX written since the last slot; TSR written (high-Z) */
-        uint8_t slot;               /* network mode: the time slot (0 at frame sync) */
-        uint64_t next_slot;         /* internal clock: when the next slot ends */
+        uint32_t last_tx;           /* the word sent last (an underrun sends it again) */
+        bool tsr;                   /* TSR written since the last slot (high-Z) */
     } ssi;
     struct {                        /* SCI [UM 11.2] */
         uint16_t scr, sccr;
         uint8_t ssr;
-        uint32_t srx, stx;
-        uint64_t next_timer;        /* the timer interrupt's next tick */
-        uint64_t next_bit;          /* the transmitter/receiver's next frame end */
+        uint16_t srx, stx;
+        uint8_t stxa;
     } sci;
-
-    /* ---- Decoded instructions (opaque to machines) [9.3] ---- */
-    void *dcache;                   /* direct-mapped, tagged with the address and the words decoded */
-    uint16_t dcache_mask;
 
     /* The debugger (emudbg.h): before an instruction whose P: address has
      * its bit set in dbg_map, dsp56k_run() calls emudbg_hit() with dbg (NULL:
-     * never). Set by emudbg_arch_dsp56k; dsp56k_init() clears them.
+     * never). Not wired yet.
      */
     const uint8_t *volatile dbg_map;
     void *dbg;
 };
 
-/* Set up: memory unmapped (every page NULL: the bus), the decode cache
- * allocated (internal RAM on the board), held in reset with mode pins 0.
- * dcache_entries: a power of two (0: the default, see the sketch [9.11]).
- */
-void dsp56k_init(dsp56k_t *d, const dsp56k_bus_t *bus, unsigned dcache_entries);
-void dsp56k_free(dsp56k_t *d);
+/* Set up: memory unmapped (every page NULL: the bus), held in reset with
+ * mode pins 0 */
+void dsp56k_init(dsp56k_t *d, const dsp56k_bus_t *bus);
 
 /* Map `words` words of external memory (a multiple of 256, page aligned)
  * from DSP address `addr` in `space` to host memory (24 bits used per
@@ -271,12 +275,12 @@ void dsp56k_map(dsp56k_t *d, int space, uint32_t addr, uint32_t words, uint32_t 
 void dsp56k_set_reset(dsp56k_t *d, bool asserted, int mode_pins);
 
 /* Run instructions (and interrupts) until d->until; WAIT and STOP spend
- * the time to the next interrupt or `until`. Bus callbacks may lower `until`
- * with dsp56k_end_run().
+ * the time to the next interrupt or `until`. Bus callbacks may end the run
+ * early with dsp56k_end_run().
  */
 void dsp56k_run(dsp56k_t *d);
 
-/* One instruction (or an interrupt's two words, or a wait); its clocks */
+/* One instruction (with a REP, the whole repeat; or a wait); its clocks */
 int dsp56k_step(dsp56k_t *d);
 
 /* From bus callbacks during dsp56k_run(): stop after this instruction */
@@ -286,23 +290,19 @@ static inline void dsp56k_end_run(dsp56k_t *d)
 }
 
 /* The external interrupt pins (asserted = low). IRQA/IRQB are level or
- * falling-edge triggered as the IPR says; called between runs, an edge
- * counts from the last run's `until`.
+ * falling-edge triggered as the IPR says. NMI: its edge.
  */
 void dsp56k_set_irqa(dsp56k_t *d, bool asserted);
 void dsp56k_set_irqb(dsp56k_t *d, bool asserted);
-void dsp56k_nmi(dsp56k_t *d);                   /* the NMI edge (10 V on IRQB on the chip) */
+void dsp56k_nmi(dsp56k_t *d);
 
 /* The host interface from the host's side (port B as host interface). Call
  * them between runs, with the DSP run up to the host's present (the
- * transfers between the two sides are immediate, see the sketch [7.1]):
- * reg is HA2-HA0 (DSP56K_HOST_*).
+ * transfers between the two sides are immediate [7.1]): reg is HA2-HA0
+ * (DSP56K_HOST_*).
  */
 uint8_t dsp56k_host_read(dsp56k_t *d, int reg);
 void dsp56k_host_write(dsp56k_t *d, int reg, uint8_t v);
-/* HACK strobed: in DMA mode the next byte's read (to_host) or write; in
- * interrupt mode the IVR read (a 68000-style vector fetch) */
-uint8_t dsp56k_host_ack(dsp56k_t *d, bool to_host, uint8_t v);
 
 /* SSI with external clocks: the machine's frame (normal mode) or time slot
  * (network mode) ends now. rx is the word shifted in on SRD (MSB-aligned to
@@ -327,9 +327,15 @@ static inline int64_t dsp56k_acc(const dsp56k_t *d, int which)
 }
 void dsp56k_set_acc(dsp56k_t *d, int which, int64_t v56);
 
+/* The data ROMs and the bootstrap ROM (dsp56k_rom.c): X:$0100-$01FF (mu-law
+ * then A-law), Y:$0100-$01FF (sine), P:$0000-$001F in mode 1 */
+extern const uint32_t dsp56k_xrom[256], dsp56k_yrom[256], dsp56k_bootrom[32];
+
 /* The instruction at P:addr as text, as Motorola's assembler writes it
  * ("MAC X0,Y0,A X:(R0)+,X0 Y:(R4)+,Y0"; upper case, $ hex) through
  * dsp56k_peek(); its length in words (1 or 2)
  */
 int dsp56k_disassemble(const dsp56k_t *d, uint16_t addr, char *buf, int len);
 int dsp56k_disassemble_words(uint32_t w0, uint32_t w1, uint16_t addr, char *buf, int len);
+/* An instruction word's length in words (1 or 2) */
+int dsp56k_insn_words(uint32_t w0);

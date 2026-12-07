@@ -1,0 +1,2379 @@
+/*
+ * Motorola DSP56001 core (dsp56k.h). Sections in brackets are the design
+ * sketch's (docs/dsp56001-sketch-2026-12-07.md), [UM]/[FM] Motorola's
+ * manuals as the sketch cites them.
+ *
+ * Accumulators hold the 56-bit value shifted left 8 in an int64_t ("s"
+ * below): a 56-bit overflow is a 64-bit one, the carry out of bit 55 the
+ * carry out of bit 63, A1 is bits 55-32 of s, A0 bits 31-8, A2 bits 63-56.
+ */
+#include <stdlib.h>
+#include <string.h>
+#include "dsp56k.h"
+
+#define W24         0xFFFFFFu
+#define W48         0xFFFFFFFFFFFFull
+
+static inline int32_t sx24(uint32_t v)
+{
+    return (int32_t)(v << 8) >> 8;
+}
+
+static inline int64_t sx48(uint64_t v)
+{
+    return (int64_t)(v << 16) >> 16;
+}
+
+/* ---- Interrupt sources (bit = vector / 2) ---- */
+enum {
+    SRC_STACK = 1, SRC_TRACE = 2, SRC_SWI = 3, SRC_IRQA = 4, SRC_IRQB = 5,
+    SRC_SSI_RX = 6, SRC_SSI_RXE = 7, SRC_SSI_TX = 8, SRC_SSI_TXE = 9,
+    SRC_SCI_RX = 10, SRC_SCI_RXE = 11, SRC_SCI_TX = 12, SRC_SCI_IDLE = 13, SRC_SCI_TIMER = 14,
+    SRC_NMI = 15, SRC_HOST_RX = 16, SRC_HOST_TX = 17, SRC_HOST_CMD = 18, SRC_ILLEGAL = 31,
+};
+
+/* ---- Peripheral register bits ---- */
+#define HCR_HRIE    0x01
+#define HCR_HTIE    0x02
+#define HCR_HCIE    0x04
+#define HSR_HRDF    0x01
+#define HSR_HTDE    0x02
+#define HSR_HCP     0x04
+#define ICR_RREQ    0x01
+#define ICR_TREQ    0x02
+#define ICR_HF0     0x08
+#define ICR_HF1     0x10
+#define ICR_HM      0x60
+#define ICR_INIT    0x80
+#define ISR_RXDF    0x01
+#define ISR_TXDE    0x02
+#define ISR_TRDY    0x04
+#define ISR_HF2     0x08
+#define ISR_HF3     0x10
+#define ISR_HREQ    0x80
+#define CVR_HC      0x80
+
+#define SSI_TE      0x1000
+#define SSI_RE      0x2000
+#define SSI_TIE     0x4000
+#define SSI_RIE     0x8000
+#define SSISR_TUE   0x10
+#define SSISR_ROE   0x20
+#define SSISR_TDE   0x40
+#define SSISR_RDF   0x80
+
+#define SCR_TE      0x0200
+#define SCR_RE      0x0100
+#define SCR_ILIE    0x0400
+#define SCR_RIE     0x0800
+#define SCR_TIE     0x1000
+#define SCR_TMIE    0x2000
+#define SSR_TRNE    0x01
+#define SSR_TDRE    0x02
+#define SSR_RDRF    0x04
+
+static void build_pages(dsp56k_t *d, bool data, bool fetch);
+static void push(dsp56k_t *d, uint16_t hi, uint16_t lo);
+static void host_update(dsp56k_t *d);
+
+/* ======================================================================
+ * Memory
+ * ====================================================================== */
+
+/* Which page entries the machine's map and OMR give [2.4, 9.6] */
+static void build_pages(dsp56k_t *d, bool data, bool fetch)
+{
+    uint8_t omr = data ? d->omr : d->map_omr;
+    int mode = d->omr & 3;
+    if (data) {
+        for (int s = 0; s < 3; s++) {
+            for (unsigned p = 0; p < DSP56K_PAGES; p++) {
+                d->rpage[s][p] = d->wpage[s][p] = d->ext[s][p];
+            }
+        }
+        d->rpage[DSP56K_X][0] = d->wpage[DSP56K_X][0] = d->xram;
+        d->rpage[DSP56K_Y][0] = d->wpage[DSP56K_Y][0] = d->yram;
+        if (omr & DSP56K_DE) {
+            d->rpage[DSP56K_X][1] = (uint32_t *)dsp56k_xrom;
+            d->rpage[DSP56K_Y][1] = (uint32_t *)dsp56k_yrom;
+            d->wpage[DSP56K_X][1] = d->wpage[DSP56K_Y][1] = NULL;      /* (writes dropped: the slow path) */
+        }
+        d->rpage[DSP56K_X][0xFF] = d->wpage[DSP56K_X][0xFF] = NULL;    /* the on-chip peripherals */
+        if (mode != 3) {
+            d->wpage[DSP56K_P][0] = d->pram;
+            d->wpage[DSP56K_P][1] = d->pram + 256;
+            d->rpage[DSP56K_P][0] = mode == 1 ? d->boot_page : d->pram;
+            d->rpage[DSP56K_P][1] = mode == 1 ? d->boot_page : d->pram + 256;
+        }
+        d->map_omr = d->omr;
+    }
+    if (fetch) {
+        for (unsigned p = 0; p < DSP56K_PAGES; p++) {
+            d->fpage[p] = d->ext[DSP56K_P][p];
+        }
+        if (mode != 3) {
+            d->fpage[0] = mode == 1 ? d->boot_page : d->pram;
+            d->fpage[1] = mode == 1 ? d->boot_page : d->pram + 256;
+        }
+    }
+}
+
+/* Wait states of an external access (the BCR's field; I/O: Y:$FFC0-$FFFF) */
+static inline unsigned ext_waits(const dsp56k_t *d, int space, uint16_t a)
+{
+    return (space == DSP56K_Y && a >= 0xFFC0) ? d->ws[3] : d->ws[space];
+}
+
+static inline bool internal_page(const dsp56k_t *d, int space, uint16_t a)
+{
+    if (space == DSP56K_P) {
+        return (d->omr & 3) != 3 && a < 0x200;
+    }
+    return a < 0x100 || (a < 0x200 && (d->omr & DSP56K_DE));
+}
+
+static uint32_t periph_read(dsp56k_t *d, uint16_t a);
+static void periph_write(dsp56k_t *d, uint16_t a, uint32_t v);
+
+static uint32_t slow_read(dsp56k_t *d, int space, uint16_t a)
+{
+    if (space == DSP56K_X && a >= 0xFFC0) {
+        return periph_read(d, a);
+    }
+    d->cyc += ext_waits(d, space, a);
+    uint32_t *p = d->ext[space][a >> 8];
+    if (p) {
+        return p[a & 255] & W24;
+    }
+    if (d->bus.read) {
+        d->wait = 0;
+        uint32_t v = d->bus.read(d->bus.ctx, space, a) & W24;
+        d->cyc += d->wait;
+        return v;
+    }
+    return 0;
+}
+
+static void slow_write(dsp56k_t *d, int space, uint16_t a, uint32_t v)
+{
+    if (space == DSP56K_X && a >= 0xFFC0) {
+        periph_write(d, a, v);
+        return;
+    }
+    if (space != DSP56K_P && a >= 0x100 && a < 0x200 && (d->omr & DSP56K_DE)) {
+        return;                                     /* the data ROMs */
+    }
+    d->cyc += ext_waits(d, space, a);
+    uint32_t *p = d->ext[space][a >> 8];
+    if (p) {
+        p[a & 255] = v & W24;
+    } else if (d->bus.write) {
+        d->wait = 0;
+        d->bus.write(d->bus.ctx, space, a, v & W24);
+        d->cyc += d->wait;
+    }
+}
+
+static inline uint32_t mem_read(dsp56k_t *d, int space, uint16_t a)
+{
+    uint32_t *p = d->rpage[space][a >> 8];
+    if (p) {
+        if (d->ws[space] && !internal_page(d, space, a)) {
+            d->cyc += d->ws[space];
+        }
+        return p[a & 255];
+    }
+    return slow_read(d, space, a);
+}
+
+static inline void mem_write(dsp56k_t *d, int space, uint16_t a, uint32_t v)
+{
+    uint32_t *p = d->wpage[space][a >> 8];
+    if (p) {
+        if (d->ws[space] && !internal_page(d, space, a)) {
+            d->cyc += d->ws[space];
+        }
+        p[a & 255] = v & W24;
+        return;
+    }
+    slow_write(d, space, a, v);
+}
+
+static inline uint32_t fetch(dsp56k_t *d, uint16_t a)
+{
+    uint32_t *p = d->fpage[a >> 8];
+    if (p) {
+        if (d->ws[2] && !((d->omr & 3) != 3 && a < 0x200)) {
+            d->cyc += d->ws[2];                     /* [FM A.8] note 3: fetches that wait */
+        }
+        return p[a & 255];
+    }
+    return slow_read(d, DSP56K_P, a);
+}
+
+uint32_t dsp56k_peek(const dsp56k_t *d, int space, uint16_t a)
+{
+    const uint32_t *p = space == DSP56K_P ? d->fpage[a >> 8] : d->rpage[space][a >> 8];
+    if (p) {
+        return p[a & 255] & W24;
+    }
+    if (space == DSP56K_X && a >= 0xFFC0) {
+        return 0;
+    }
+    p = d->ext[space][a >> 8];
+    return p ? p[a & 255] & W24 : 0;
+}
+
+void dsp56k_poke(dsp56k_t *d, int space, uint16_t a, uint32_t v)
+{
+    uint32_t *p = d->wpage[space][a >> 8];
+    if (!p && !(space == DSP56K_X && a >= 0xFFC0)) {
+        p = d->ext[space][a >> 8];
+    }
+    if (p) {
+        p[a & 255] = v & W24;
+    }
+}
+
+void dsp56k_map(dsp56k_t *d, int space, uint32_t addr, uint32_t words, uint32_t *host)
+{
+    for (uint32_t i = 0; i < words; i += DSP56K_PAGE_WORDS) {
+        uint32_t p = (addr + i) >> DSP56K_PAGE_SHIFT;
+        if (p < DSP56K_PAGES) {
+            d->ext[space][p] = host ? host + i : NULL;
+        }
+    }
+    build_pages(d, true, true);
+}
+
+/* ======================================================================
+ * Data ALU [3]
+ * ====================================================================== */
+
+static inline int64_t acc(const dsp56k_t *d, int b)
+{
+    return b ? d->b.v : d->a.v;
+}
+
+static inline void acc_set(dsp56k_t *d, int b, int64_t s)
+{
+    s &= ~(int64_t)0xFF;
+    if (b) {
+        d->b.v = s;
+    } else {
+        d->a.v = s;
+    }
+}
+
+void dsp56k_set_acc(dsp56k_t *d, int which, int64_t v56)
+{
+    acc_set(d, which, (int64_t)((uint64_t)v56 << 8));
+}
+
+/* The scaling mode's bit positions (in s): E's portion from bit e up, U
+ * compares bits u+1 and u, the 24-bit word read starts at bit w [3.5, 3.6] */
+static inline int e_bit(const dsp56k_t *d) { return d->scale == 1 ? 56 : d->scale == 2 ? 54 : 55; }
+static inline int u_bit(const dsp56k_t *d) { return d->scale == 1 ? 55 : d->scale == 2 ? 53 : 54; }
+static inline int w_bit(const dsp56k_t *d) { return d->scale == 1 ? 33 : d->scale == 2 ? 31 : 32; }
+/* the rounding position (p) in s: 23 + 8, 24 + 8, 22 + 8 */
+static inline int r_bit(const dsp56k_t *d) { return d->scale == 1 ? 32 : d->scale == 2 ? 30 : 31; }
+
+static inline bool ext_in_use(const dsp56k_t *d, int64_t s)
+{
+    int64_t t = s >> e_bit(d);
+    return !(t == 0 || t == -1);
+}
+
+/* E U N Z from a result; V and C as given (-1: unchanged); L |= V */
+static inline void flags_eunz(dsp56k_t *d, int64_t s)
+{
+    uint16_t f = 0;
+    if (ext_in_use(d, s)) {
+        f |= DSP56K_E;
+    }
+    int u = u_bit(d);
+    if (((s >> (u + 1)) & 1) == ((s >> u) & 1)) {
+        f |= DSP56K_U;
+    }
+    if (s < 0) {
+        f |= DSP56K_N;
+    }
+    if (s == 0) {
+        f |= DSP56K_Z;
+    }
+    d->sr = (uint16_t)((d->sr & ~(DSP56K_E | DSP56K_U | DSP56K_N | DSP56K_Z)) | f);
+}
+
+static inline void flag_v(dsp56k_t *d, bool v)
+{
+    d->sr = (uint16_t)((d->sr & ~DSP56K_V) | (v ? DSP56K_V | DSP56K_L : 0));
+}
+
+static inline void flag_c(dsp56k_t *d, bool c)
+{
+    d->sr = (uint16_t)((d->sr & ~DSP56K_C) | (c ? DSP56K_C : 0));
+}
+
+/* Reading A or B onto a data bus: scaled, limited [3.5] */
+static uint32_t acc_read24(dsp56k_t *d, int b)
+{
+    int64_t s = acc(d, b);
+    if (ext_in_use(d, s)) {
+        d->sr |= DSP56K_L;
+        return s < 0 ? 0x800000u : 0x7FFFFFu;
+    }
+    return (uint32_t)(s >> w_bit(d)) & W24;
+}
+
+static uint64_t acc_read48(dsp56k_t *d, int b)
+{
+    int64_t s = acc(d, b);
+    if (ext_in_use(d, s)) {
+        d->sr |= DSP56K_L;
+        return s < 0 ? 0x800000000000ull : 0x7FFFFFFFFFFFull;
+    }
+    return (uint64_t)(s >> (w_bit(d) - 24)) & W48;
+}
+
+/* A 24-bit register at bits 47-24 (sign-extended), X/Y as 48 bits */
+static inline int64_t align24(int32_t r)
+{
+    return (int64_t)r << 32;
+}
+
+static inline int64_t align48(int32_t hi, int32_t lo)
+{
+    return (int64_t)((uint64_t)(int64_t)hi << 32 | (uint64_t)((uint32_t)lo & W24) << 8);
+}
+
+/* s = a + b, its C and V */
+static inline int64_t add56(int64_t a, int64_t b, bool *c, bool *v)
+{
+    uint64_t r = (uint64_t)a + (uint64_t)b;
+    *c = r < (uint64_t)a;
+    *v = (~(a ^ b) & (a ^ (int64_t)r)) < 0;
+    return (int64_t)r;
+}
+
+static inline int64_t sub56(int64_t a, int64_t b, bool *c, bool *v)
+{
+    uint64_t r = (uint64_t)a - (uint64_t)b;
+    *c = (uint64_t)a < (uint64_t)b;
+    *v = ((a ^ b) & (a ^ (int64_t)r)) < 0;
+    return (int64_t)r;
+}
+
+/* Convergent rounding at the scaling mode's position [3.4]; V if it
+ * overflowed */
+static int64_t round56(const dsp56k_t *d, int64_t s, bool *v)
+{
+    int p = r_bit(d);
+    uint64_t one = 1ull << p, low = (2ull << p) - 1;
+    uint64_t r = (uint64_t)s + one;
+    *v = (~(s ^ (int64_t)one) & (s ^ (int64_t)r)) < 0;
+    if ((r & low) == 0) {
+        r &= ~(2ull << p);
+    }
+    return (int64_t)(r & ~low);
+}
+
+/* The multiplier pairs QQQ [4.1] */
+static inline void qqq(const dsp56k_t *d, unsigned q, int32_t *s1, int32_t *s2)
+{
+    switch (q & 7) {
+    case 0: *s1 = d->x0; *s2 = d->x0; break;
+    case 1: *s1 = d->y0; *s2 = d->y0; break;
+    case 2: *s1 = d->x1; *s2 = d->x0; break;
+    case 3: *s1 = d->y1; *s2 = d->y0; break;
+    case 4: *s1 = d->x0; *s2 = d->y1; break;
+    case 5: *s1 = d->y0; *s2 = d->x0; break;
+    case 6: *s1 = d->x1; *s2 = d->y0; break;
+    default: *s1 = d->y1; *s2 = d->x1; break;
+    }
+}
+
+/* The ALU's source for JJJ (the non-multiply table) */
+static inline int64_t alu_src(const dsp56k_t *d, unsigned jjj, int db)
+{
+    switch (jjj) {
+    case 0: case 1: return acc(d, !db);                 /* the other accumulator */
+    case 2: return align48(d->x1, d->x0);
+    case 3: return align48(d->y1, d->y0);
+    case 4: return align24(d->x0);
+    case 5: return align24(d->y0);
+    case 6: return align24(d->x1);
+    default: return align24(d->y1);
+    }
+}
+
+static inline int64_t abs56(int64_t s)
+{
+    return s < 0 ? (int64_t)(0 - (uint64_t)s) : s;
+}
+
+/* The 24-bit logical operations on D1 (bits 47-24): N from bit 47, Z from
+ * D1, V cleared */
+static void logic_flags(dsp56k_t *d, uint32_t d1)
+{
+    d->sr = (uint16_t)(d->sr & ~(DSP56K_N | DSP56K_Z | DSP56K_V));
+    if (d1 & 0x800000) {
+        d->sr |= DSP56K_N;
+    }
+    if (!(d1 & W24)) {
+        d->sr |= DSP56K_Z;
+    }
+}
+
+static inline uint32_t acc1(int64_t s)
+{
+    return (uint32_t)(s >> 32) & W24;
+}
+
+static inline int64_t with_acc1(int64_t s, uint32_t d1)
+{
+    return (int64_t)(((uint64_t)s & ~(0xFFFFFFull << 32)) | (uint64_t)(d1 & W24) << 32);
+}
+
+/* One data ALU operation (the low byte of a parallel-move instruction).
+ * False for a reserved code */
+static bool alu(dsp56k_t *d, unsigned op)
+{
+    int db = (op >> 3) & 1;
+    int64_t dv = acc(d, db), r;
+    bool c, v;
+    if (op & 0x80) {                                    /* multiply: 1QQQ dkkk [4.3] */
+        int32_t s1, s2;
+        qqq(d, (op >> 4) & 7, &s1, &s2);
+        int64_t p = (int64_t)s1 * s2 * 512;             /* the fractional product, shifted 8 */
+        if (op & 4) {
+            p = (int64_t)(0 - (uint64_t)p);
+        }
+        bool vr = false;
+        if (op & 2) {                                   /* MAC */
+            r = add56(dv, p, &c, &v);
+        } else {
+            r = p;
+            v = false;
+        }
+        if (op & 1) {                                   /* rounded */
+            r = round56(d, r, &vr);
+        }
+        acc_set(d, db, r);
+        flags_eunz(d, r);
+        if (op & 2) {
+            flag_v(d, v || vr);
+        } else {
+            d->sr = (uint16_t)(d->sr & ~DSP56K_V);      /* MPY: V cleared, L unchanged [3.2] */
+        }
+        return true;
+    }
+    unsigned jjj = (op >> 4) & 7, kkk = op & 7;
+    if (jjj == 0 || jjj == 1) {
+        int64_t s = acc(d, !db);
+        switch ((jjj << 3) | kkk) {
+        case 0x00:                                      /* MOVE (no ALU operation) */
+            if (db) {
+                return false;                           /* ($08: reserved) */
+            }
+            return true;
+        case 0x01:                                      /* TFR B,A */
+            acc_set(d, db, s);
+            return true;
+        case 0x02:                                      /* ADDR B,A: D/2 + S */
+            r = add56((dv >> 1) & ~(int64_t)0xFF, s, &c, &v);
+            break;
+        case 0x03:                                      /* TST */
+            flags_eunz(d, dv);
+            d->sr = (uint16_t)(d->sr & ~DSP56K_V);
+            return true;
+        case 0x05:                                      /* CMP B,A */
+            r = sub56(dv, s, &c, &v);
+            flags_eunz(d, r);
+            flag_v(d, v);
+            flag_c(d, c);
+            return true;
+        case 0x06:                                      /* SUBR: D/2 - S */
+            r = sub56((dv >> 1) & ~(int64_t)0xFF, s, &c, &v);
+            break;
+        case 0x07:                                      /* CMPM */
+            r = sub56(abs56(dv), abs56(s), &c, &v);
+            flags_eunz(d, r);
+            flag_v(d, v);
+            flag_c(d, c);
+            return true;
+        case 0x08:                                      /* ADD B,A */
+            r = add56(dv, s, &c, &v);
+            break;
+        case 0x09: {                                    /* RND */
+            r = round56(d, dv, &v);
+            acc_set(d, db, r);
+            flags_eunz(d, r);
+            flag_v(d, v);
+            return true;
+        }
+        case 0x0A: {                                    /* ADDL: 2D + S */
+            bool vs = ((dv ^ (dv << 1)) < 0);
+            r = add56((int64_t)((uint64_t)dv << 1), s, &c, &v);
+            v = v || vs;
+            break;
+        }
+        case 0x0B:                                      /* CLR */
+            acc_set(d, db, 0);
+            d->sr = (uint16_t)((d->sr & ~(DSP56K_E | DSP56K_N | DSP56K_V)) | DSP56K_U | DSP56K_Z);
+            return true;
+        case 0x0C:                                      /* SUB B,A */
+            r = sub56(dv, s, &c, &v);
+            break;
+        case 0x0E: {                                    /* SUBL: 2D - S */
+            bool vs = ((dv ^ (dv << 1)) < 0);
+            r = sub56((int64_t)((uint64_t)dv << 1), s, &c, &v);
+            v = v || vs;
+            break;
+        }
+        case 0x0F: {                                    /* NOT D1 */
+            uint32_t d1 = ~acc1(dv) & W24;
+            acc_set(d, db, with_acc1(dv, d1));
+            logic_flags(d, d1);
+            return true;
+        }
+        default:                                        /* $04, $0D (reserved) */
+            return false;
+        }
+        acc_set(d, db, r);
+        flags_eunz(d, r);
+        flag_v(d, v);
+        flag_c(d, c);
+        return true;
+    }
+    if (jjj == 2 || jjj == 3) {                         /* X or Y (48 bits), or one-operand ops */
+        int64_t s = alu_src(d, jjj, db);
+        switch (kkk) {
+        case 0:                                         /* ADD X,D */
+            r = add56(dv, s, &c, &v);
+            break;
+        case 1: {                                       /* ADC: D + S + C */
+            bool c1, c2, v1, v2;
+            int64_t t = add56(dv, s, &c1, &v1);
+            r = add56(t, (d->sr & DSP56K_C) ? 0x100 : 0, &c2, &v2);
+            c = c1 || c2;
+            v = (~(dv ^ s) & (dv ^ r)) < 0;
+            break;
+        }
+        case 2:
+            if (jjj == 2) {                             /* ASR */
+                c = (dv >> 8) & 1;
+                r = (dv >> 1) & ~(int64_t)0xFF;
+                acc_set(d, db, r);
+                flags_eunz(d, r);
+                d->sr = (uint16_t)(d->sr & ~DSP56K_V);
+                flag_c(d, c);
+                return true;
+            } else {                                    /* ASL */
+                c = dv < 0;
+                v = (dv ^ (dv << 1)) < 0;
+                r = (int64_t)((uint64_t)dv << 1);
+                acc_set(d, db, r);
+                flags_eunz(d, r);
+                flag_v(d, v);
+                flag_c(d, c);
+                return true;
+            }
+        case 3: {
+            uint32_t d1 = acc1(dv), nd;
+            if (jjj == 2) {                             /* LSR */
+                c = d1 & 1;
+                nd = d1 >> 1;
+            } else {                                    /* LSL */
+                c = (d1 >> 23) & 1;
+                nd = (d1 << 1) & W24;
+            }
+            acc_set(d, db, with_acc1(dv, nd));
+            logic_flags(d, nd);
+            flag_c(d, c);
+            return true;
+        }
+        case 4:                                         /* SUB X,D */
+            r = sub56(dv, s, &c, &v);
+            break;
+        case 5: {                                       /* SBC: D - S - C */
+            bool c1, c2, v1, v2;
+            int64_t t = sub56(dv, s, &c1, &v1);
+            r = sub56(t, (d->sr & DSP56K_C) ? 0x100 : 0, &c2, &v2);
+            c = c1 || c2;
+            v = ((dv ^ s) & (dv ^ r)) < 0;
+            break;
+        }
+        case 6:
+            if (jjj == 2) {                             /* ABS */
+                r = abs56(dv);
+                v = dv < 0 && r < 0;                    /* (the most negative value: unchanged, V) */
+            } else {                                    /* NEG */
+                r = (int64_t)(0 - (uint64_t)dv);
+                v = dv != 0 && r == dv;
+            }
+            acc_set(d, db, r);
+            flags_eunz(d, r);
+            flag_v(d, v);
+            return true;
+        default: {                                      /* ROR / ROL */
+            uint32_t d1 = acc1(dv), nd;
+            unsigned cin = (d->sr & DSP56K_C) ? 1 : 0;
+            if (jjj == 2) {
+                c = d1 & 1;
+                nd = (d1 >> 1) | (cin << 23);
+            } else {
+                c = (d1 >> 23) & 1;
+                nd = ((d1 << 1) | cin) & W24;
+            }
+            acc_set(d, db, with_acc1(dv, nd));
+            logic_flags(d, nd);
+            flag_c(d, c);
+            return true;
+        }
+        }
+        acc_set(d, db, r);
+        flags_eunz(d, r);
+        flag_v(d, v);
+        flag_c(d, c);
+        return true;
+    }
+    /* jjj 4-7: X0 Y0 X1 Y1 as the source */
+    int32_t reg = jjj == 4 ? d->x0 : jjj == 5 ? d->y0 : jjj == 6 ? d->x1 : d->y1;
+    int64_t s = align24(reg);
+    switch (kkk) {
+    case 0:                                             /* ADD */
+        r = add56(dv, s, &c, &v);
+        break;
+    case 1:                                             /* TFR */
+        acc_set(d, db, s);
+        return true;
+    case 2: case 3: case 6: {                           /* OR, EOR, AND */
+        uint32_t d1 = acc1(dv), sv = (uint32_t)reg & W24;
+        d1 = kkk == 2 ? (d1 | sv) : kkk == 3 ? (d1 ^ sv) : (d1 & sv);
+        acc_set(d, db, with_acc1(dv, d1));
+        logic_flags(d, d1);
+        return true;
+    }
+    case 4:                                             /* SUB */
+        r = sub56(dv, s, &c, &v);
+        break;
+    case 5:                                             /* CMP */
+        r = sub56(dv, s, &c, &v);
+        flags_eunz(d, r);
+        flag_v(d, v);
+        flag_c(d, c);
+        return true;
+    default:                                            /* CMPM */
+        r = sub56(abs56(dv), abs56(s), &c, &v);
+        flags_eunz(d, r);
+        flag_v(d, v);
+        flag_c(d, c);
+        return true;
+    }
+    acc_set(d, db, r);
+    flags_eunz(d, r);
+    flag_v(d, v);
+    flag_c(d, c);
+    return true;
+}
+
+/* The condition codes CCCC [3.6] */
+static bool cond(const dsp56k_t *d, unsigned cc)
+{
+    unsigned sr = d->sr;
+    bool c = sr & DSP56K_C, v = (sr & DSP56K_V) != 0, z = (sr & DSP56K_Z) != 0, n = (sr & DSP56K_N) != 0;
+    bool u = (sr & DSP56K_U) != 0, e = (sr & DSP56K_E) != 0, l = (sr & DSP56K_L) != 0;
+    bool t;
+    switch (cc & 7) {
+    case 0: t = !c; break;
+    case 1: t = !(n ^ v); break;
+    case 2: t = !z; break;
+    case 3: t = !n; break;
+    case 4: t = !(z || (!u && !e)); break;
+    case 5: t = !e; break;
+    case 6: t = !l; break;
+    default: t = !(z || (n ^ v)); break;
+    }
+    return (cc & 8) ? !t : t;
+}
+
+/* ======================================================================
+ * AGU [2.2]
+ * ====================================================================== */
+
+static inline uint16_t rev16(uint16_t v)
+{
+    v = (uint16_t)(((v >> 1) & 0x5555) | ((v & 0x5555) << 1));
+    v = (uint16_t)(((v >> 2) & 0x3333) | ((v & 0x3333) << 2));
+    v = (uint16_t)(((v >> 4) & 0x0F0F) | ((v & 0x0F0F) << 4));
+    return (uint16_t)((v >> 8) | (v << 8));
+}
+
+/* Rn + off by Mn's arithmetic */
+static uint16_t agu_add(const dsp56k_t *d, int rn, int32_t off)
+{
+    uint16_t m = d->m[rn], r = d->r[rn];
+    if (m == 0xFFFF || m >= 0x8000) {
+        return (uint16_t)(r + off);                     /* linear ($8000-$FFFE reserved: linear) */
+    }
+    if (m == 0) {                                       /* reverse carry */
+        uint16_t n = rev16((uint16_t)(off < 0 ? -off : off));
+        return rev16((uint16_t)(off < 0 ? rev16(r) - n : rev16(r) + n));
+    }
+    uint32_t size = 1, M = (uint32_t)m + 1;
+    while (size < M) {
+        size <<= 1;
+    }
+    uint16_t base = (uint16_t)(r & ~(size - 1));
+    int32_t aoff = off < 0 ? -off : off;
+    if (aoff > (int32_t)M) {
+        if ((aoff & (size - 1)) == 0) {
+            return (uint16_t)(r + off);                 /* a multiple of the block: jumps blocks */
+        }
+    }
+    int32_t i = (int32_t)(r - base) + off;
+    if (i >= (int32_t)M) {
+        i -= (int32_t)M;
+    } else if (i < 0) {
+        i += (int32_t)M;
+    }
+    return (uint16_t)(base + i);
+}
+
+/* An effective address MMMRRR (not 110: absolute/immediate, the caller's)
+ * with Rn's update [2.2]; extra clocks in *cyc */
+static uint16_t ea_addr(dsp56k_t *d, unsigned mmmrrr)
+{
+    unsigned mmm = (mmmrrr >> 3) & 7, rn = mmmrrr & 7;
+    uint16_t a = d->r[rn];
+    switch (mmm) {
+    case 0: d->r[rn] = agu_add(d, (int)rn, -(int32_t)d->n[rn]); break;
+    case 1: d->r[rn] = agu_add(d, (int)rn, d->n[rn]); break;
+    case 2: d->r[rn] = agu_add(d, (int)rn, -1); break;
+    case 3: d->r[rn] = agu_add(d, (int)rn, 1); break;
+    case 4: break;
+    case 5: a = agu_add(d, (int)rn, d->n[rn]); d->cyc += 2; break;
+    case 7: d->r[rn] = agu_add(d, (int)rn, -1); a = d->r[rn]; d->cyc += 2; break;
+    default: break;
+    }
+    return a;
+}
+
+/* An XY move's MM (00 (Rn), 01 (Rn)+Nn, 10 (Rn)-, 11 (Rn)+) */
+static uint16_t xy_addr(dsp56k_t *d, unsigned mm, unsigned rn)
+{
+    static const uint8_t to_mmm[4] = { 4, 1, 2, 3 };
+    return ea_addr(d, (unsigned)to_mmm[mm & 3] << 3 | rn);
+}
+
+/* ======================================================================
+ * Registers by code [4.1]: the 6-bit codes (the 5-bit ones are the same
+ * numbers below $20)
+ * ====================================================================== */
+
+static uint16_t stack_pop_ssh(dsp56k_t *d);
+static void stack_push_ssh(dsp56k_t *d, uint16_t v);
+static void set_sr(dsp56k_t *d, uint16_t v);
+static void set_omr(dsp56k_t *d, uint8_t v);
+
+static bool reg_valid(unsigned code)
+{
+    return (code >= 0x04 && code < 0x28) || (code >= 0x39 && code <= 0x3F);
+}
+
+/* A register's value on a data bus (24 bits; A and B limited) */
+static uint32_t reg_read(dsp56k_t *d, unsigned code)
+{
+    switch (code) {
+    case 0x04: return (uint32_t)d->x0 & W24;
+    case 0x05: return (uint32_t)d->x1 & W24;
+    case 0x06: return (uint32_t)d->y0 & W24;
+    case 0x07: return (uint32_t)d->y1 & W24;
+    case 0x08: return (uint32_t)(d->a.v >> 8) & W24;
+    case 0x09: return (uint32_t)(d->b.v >> 8) & W24;
+    case 0x0A: return (uint32_t)(d->a.v >> 56) & W24;   /* A2 sign-extended onto the bus */
+    case 0x0B: return (uint32_t)(d->b.v >> 56) & W24;
+    case 0x0C: return acc1(d->a.v);
+    case 0x0D: return acc1(d->b.v);
+    case 0x0E: return acc_read24(d, 0);
+    case 0x0F: return acc_read24(d, 1);
+    case 0x39: return d->sr & DSP56K_SR_MASK;
+    case 0x3A: return d->omr & DSP56K_OMR_MASK;
+    case 0x3B: return d->sp & 0x3F;
+    case 0x3C: return stack_pop_ssh(d);
+    case 0x3D: return d->ssl[d->sp & 15];
+    case 0x3E: return d->la;
+    case 0x3F: return d->lc;
+    default:
+        if (code >= 0x10 && code < 0x18) {
+            return d->r[code & 7];
+        }
+        if (code >= 0x18 && code < 0x20) {
+            return d->n[code & 7];
+        }
+        if (code >= 0x20 && code < 0x28) {
+            return d->m[code & 7];
+        }
+        return 0;
+    }
+}
+
+static void reg_write(dsp56k_t *d, unsigned code, uint32_t v)
+{
+    v &= W24;
+    switch (code) {
+    case 0x04: d->x0 = sx24(v); break;
+    case 0x05: d->x1 = sx24(v); break;
+    case 0x06: d->y0 = sx24(v); break;
+    case 0x07: d->y1 = sx24(v); break;
+    case 0x08: d->a.v = (int64_t)(((uint64_t)d->a.v & ~(0xFFFFFFull << 8)) | (uint64_t)v << 8); break;
+    case 0x09: d->b.v = (int64_t)(((uint64_t)d->b.v & ~(0xFFFFFFull << 8)) | (uint64_t)v << 8); break;
+    case 0x0A: d->a.v = (int64_t)(((uint64_t)d->a.v & ~(0xFFull << 56)) | (uint64_t)(v & 0xFF) << 56); break;
+    case 0x0B: d->b.v = (int64_t)(((uint64_t)d->b.v & ~(0xFFull << 56)) | (uint64_t)(v & 0xFF) << 56); break;
+    case 0x0C: d->a.v = with_acc1(d->a.v, v); break;
+    case 0x0D: d->b.v = with_acc1(d->b.v, v); break;
+    case 0x0E: d->a.v = align24(sx24(v)); break;
+    case 0x0F: d->b.v = align24(sx24(v)); break;
+    case 0x39: set_sr(d, (uint16_t)v); break;
+    case 0x3A: set_omr(d, (uint8_t)v); break;
+    case 0x3B: d->sp = (uint8_t)(v & 0x3F); break;
+    case 0x3C: stack_push_ssh(d, (uint16_t)v); break;
+    case 0x3D: d->ssl[d->sp & 15] = (uint16_t)v; break;
+    case 0x3E: d->la = (uint16_t)v; break;
+    case 0x3F: d->lc = (uint16_t)v; break;
+    default:
+        if (code >= 0x10 && code < 0x18) {
+            d->r[code & 7] = (uint16_t)v;
+        } else if (code >= 0x18 && code < 0x20) {
+            d->n[code & 7] = (uint16_t)v;
+        } else if (code >= 0x20 && code < 0x28) {
+            d->m[code & 7] = (uint16_t)v;
+        }
+        break;
+    }
+}
+
+/* The data ALU's registers take a short immediate (I: moves) as a
+ * fraction in the MS byte; the others as an integer [4.2] */
+static inline bool fraction_reg(unsigned code)
+{
+    return (code >= 0x04 && code <= 0x07) || code == 0x0E || code == 0x0F;
+}
+
+static void set_sr(dsp56k_t *d, uint16_t v)
+{
+    d->sr = v & DSP56K_SR_MASK;
+    d->scale = (uint8_t)((d->sr >> 10) & 3);
+    if (d->scale == 3) {
+        d->scale = 0;                                   /* (reserved: as no scaling) */
+    }
+}
+
+static void set_omr(dsp56k_t *d, uint8_t v)
+{
+    v &= DSP56K_OMR_MASK;
+    if (v != d->omr) {
+        d->omr = v;
+        d->omr_data_delay = 2;                          /* the map: data two instructions on, */
+        d->omr_fetch_delay = 3;                         /* fetches three [5 (2)] */
+    }
+}
+
+/* ======================================================================
+ * The system stack [2.3]
+ * ====================================================================== */
+
+static void stack_error(dsp56k_t *d, bool underflow)
+{
+    if (!(d->sp & DSP56K_SP_SE)) {
+        d->pending |= 1u << SRC_STACK;
+        d->sp |= DSP56K_SP_SE;
+        if (underflow) {
+            d->sp |= DSP56K_SP_UF;
+        }
+    }
+}
+
+static void push(dsp56k_t *d, uint16_t hi, uint16_t lo)
+{
+    unsigned p = (d->sp + 1) & 15;
+    if (p == 0) {
+        stack_error(d, false);
+    }
+    d->sp = (uint8_t)((d->sp & 0x30) | p);
+    d->ssh[p] = hi;
+    d->ssl[p] = lo;
+}
+
+static void pull(dsp56k_t *d)
+{
+    unsigned p = d->sp & 15;
+    if (p == 0) {
+        stack_error(d, true);
+    }
+    d->sp = (uint8_t)((d->sp & 0x30) | ((p - 1) & 15));
+}
+
+static uint16_t stack_pop_ssh(dsp56k_t *d)
+{
+    uint16_t v = d->ssh[d->sp & 15];
+    pull(d);
+    return v;
+}
+
+static void stack_push_ssh(dsp56k_t *d, uint16_t v)
+{
+    unsigned p = (d->sp + 1) & 15;
+    if (p == 0) {
+        stack_error(d, false);
+    }
+    d->sp = (uint8_t)((d->sp & 0x30) | p);
+    d->ssh[p] = v;
+}
+
+/* ======================================================================
+ * Parallel moves [4.2]: sources read first, the ALU, then the writes
+ * ====================================================================== */
+
+typedef struct {
+    int n;
+    struct { uint8_t kind, code; int8_t space; uint16_t addr; uint32_t v; } w[2];
+} moves_t;
+
+enum { MW_REG, MW_MEM, MW_L, MW_LACC };
+
+static inline void mv_reg(moves_t *m, unsigned code, uint32_t v)
+{
+    m->w[m->n].kind = MW_REG;
+    m->w[m->n].code = (uint8_t)code;
+    m->w[m->n++].v = v;
+}
+
+static inline void mv_mem(moves_t *m, int space, uint16_t a, uint32_t v)
+{
+    m->w[m->n].kind = MW_MEM;
+    m->w[m->n].space = (int8_t)space;
+    m->w[m->n].addr = a;
+    m->w[m->n++].v = v;
+}
+
+/* The L: registers LLL [4.1]: read as two words (hi, lo) */
+static void l_read(dsp56k_t *d, unsigned lll, uint32_t *hi, uint32_t *lo)
+{
+    uint64_t v;
+    switch (lll & 7) {
+    case 0: *hi = acc1(d->a.v); *lo = (uint32_t)(d->a.v >> 8) & W24; return;
+    case 1: *hi = acc1(d->b.v); *lo = (uint32_t)(d->b.v >> 8) & W24; return;
+    case 2: *hi = (uint32_t)d->x1 & W24; *lo = (uint32_t)d->x0 & W24; return;
+    case 3: *hi = (uint32_t)d->y1 & W24; *lo = (uint32_t)d->y0 & W24; return;
+    case 4: v = acc_read48(d, 0); *hi = (uint32_t)(v >> 24) & W24; *lo = (uint32_t)v & W24; return;
+    case 5: v = acc_read48(d, 1); *hi = (uint32_t)(v >> 24) & W24; *lo = (uint32_t)v & W24; return;
+    case 6: *hi = acc_read24(d, 0); *lo = acc_read24(d, 1); return;
+    default: *hi = acc_read24(d, 1); *lo = acc_read24(d, 0); return;
+    }
+}
+
+static void l_write(dsp56k_t *d, unsigned lll, uint32_t hi, uint32_t lo)
+{
+    uint64_t v48 = (uint64_t)(hi & W24) << 24 | (lo & W24);
+    switch (lll & 7) {
+    case 0: d->a.v = (int64_t)(((uint64_t)d->a.v & ~(W48 << 8)) | v48 << 8); return;
+    case 1: d->b.v = (int64_t)(((uint64_t)d->b.v & ~(W48 << 8)) | v48 << 8); return;
+    case 2: d->x1 = sx24(hi); d->x0 = sx24(lo); return;
+    case 3: d->y1 = sx24(hi); d->y0 = sx24(lo); return;
+    case 4: d->a.v = sx48(v48) << 8; return;
+    case 5: d->b.v = sx48(v48) << 8; return;
+    case 6: d->a.v = align24(sx24(hi)); d->b.v = align24(sx24(lo)); return;
+    default: d->b.v = align24(sx24(hi)); d->a.v = align24(sx24(lo)); return;
+    }
+}
+
+static void moves_commit(dsp56k_t *d, const moves_t *m)
+{
+    for (int i = 0; i < m->n; i++) {
+        if (m->w[i].kind == MW_REG) {
+            reg_write(d, m->w[i].code, m->w[i].v);
+        } else if (m->w[i].kind == MW_MEM) {
+            mem_write(d, m->w[i].space, m->w[i].addr, m->w[i].v);
+        }
+    }
+}
+
+/* An extension word (absolute address or immediate data) at PC */
+static inline uint32_t ext_word(dsp56k_t *d)
+{
+    uint32_t v = fetch(d, d->pc);
+    d->pc++;
+    d->cyc += 2;
+    return v;
+}
+
+/* X:/Y:/L: with MMMRRR: the address (absolute: the extension word); true
+ * with *imm for the immediate form */
+static uint16_t move_ea(dsp56k_t *d, unsigned mmmrrr, bool *imm, uint32_t *immv)
+{
+    *imm = false;
+    if ((mmmrrr >> 3) == 6) {
+        uint32_t e = ext_word(d);
+        if (mmmrrr & 4) {
+            *imm = true;
+            *immv = e;
+            return 0;
+        }
+        return (uint16_t)e;
+    }
+    return ea_addr(d, mmmrrr);
+}
+
+/* The parallel move of a word with bits 23-20 != 0 (or the class II forms
+ * 0000 100x); false for a reserved encoding */
+static bool parallel_move(dsp56k_t *d, uint32_t w, moves_t *m)
+{
+    m->n = 0;
+    unsigned top = w >> 20;
+    if (top == 0) {                                     /* class II: 0000 100d x0MM MRRR */
+        int db = (w >> 16) & 1;
+        unsigned ea = (w >> 8) & 0x3F;
+        bool imm;
+        uint32_t iv;
+        uint16_t a = move_ea(d, ea, &imm, &iv);
+        if (imm) {
+            return false;
+        }
+        if (!(w & 0x8000)) {                            /* A,X:ea X0,A */
+            mv_mem(m, DSP56K_X, a, acc_read24(d, db));
+            mv_reg(m, 0x0E + (unsigned)db, (uint32_t)d->x0 & W24);
+        } else {                                        /* Y0,A A,Y:ea */
+            mv_mem(m, DSP56K_Y, a, acc_read24(d, db));
+            mv_reg(m, 0x0E + (unsigned)db, (uint32_t)d->y0 & W24);
+        }
+        return true;
+    }
+    if (top == 1) {                                     /* class I X:R / R:Y */
+        unsigned ea = (w >> 8) & 0x3F;
+        bool write = (w >> 15) & 1, imm;
+        uint32_t iv;
+        if (!(w & 0x4000)) {                            /* X:R 0001 ffdF W0MM MRRR */
+            static const uint8_t ff[4] = { 0x04, 0x05, 0x0E, 0x0F };
+            unsigned xr = ff[(w >> 18) & 3];
+            int s2 = (w >> 17) & 1;
+            unsigned d2 = (w & 0x10000) ? 0x07 : 0x06;
+            uint32_t s2v = acc_read24(d, s2);
+            uint16_t a = move_ea(d, ea, &imm, &iv);
+            if (write) {
+                mv_reg(m, xr, imm ? iv : mem_read(d, DSP56K_X, a));
+            } else {
+                if (imm) {
+                    return false;
+                }
+                mv_mem(m, DSP56K_X, a, reg_read(d, xr));
+            }
+            mv_reg(m, d2, s2v);
+        } else {                                        /* R:Y 0001 deff W1MM MRRR */
+            static const uint8_t ff[4] = { 0x06, 0x07, 0x0E, 0x0F };
+            int s1 = (w >> 19) & 1;
+            unsigned d1 = (w & 0x40000) ? 0x05 : 0x04;
+            unsigned yr = ff[(w >> 16) & 3];
+            uint32_t s1v = acc_read24(d, s1);
+            uint16_t a = move_ea(d, ea, &imm, &iv);
+            if (write) {
+                mv_reg(m, yr, imm ? iv : mem_read(d, DSP56K_Y, a));
+            } else {
+                if (imm) {
+                    return false;
+                }
+                mv_mem(m, DSP56K_Y, a, reg_read(d, yr));
+            }
+            mv_reg(m, d1, s1v);
+        }
+        return true;
+    }
+    if (top == 2 || top == 3) {
+        if ((w >> 18) & 7 || top == 3) {                /* I: 001d dddd iiii iiii */
+            unsigned code = (w >> 16) & 0x1F;
+            uint32_t i = (w >> 8) & 0xFF;
+            if (!reg_valid(code) || code >= 0x20) {
+                return false;
+            }
+            mv_reg(m, code, fraction_reg(code) ? i << 16 : i);
+            return true;
+        }
+        unsigned e = (w >> 13) & 0x1F, dd = (w >> 8) & 0x1F;
+        if (e == 0 && dd == 0) {
+            return true;                                /* no move */
+        }
+        if (e == 2) {                                   /* U: 0010 0000 010M MRRR */
+            static const uint8_t to_mmm[4] = { 0, 1, 2, 3 };
+            if ((w >> 13) != 0x102) {
+                return false;
+            }
+            ea_addr(d, (unsigned)to_mmm[(w >> 11) & 3] << 3 | ((w >> 8) & 7));
+            return true;
+        }
+        if (!reg_valid(e) || !reg_valid(dd) || e >= 0x20 || dd >= 0x20) {
+            return false;
+        }
+        mv_reg(m, dd, reg_read(d, e));                  /* R: 0010 00ee eeed dddd */
+        return true;
+    }
+    if (top >= 4 && top <= 7) {
+        unsigned ea = (w >> 8) & 0x3F;
+        bool write = (w >> 15) & 1, imm = false;
+        uint32_t iv = 0;
+        if (top == 4 && !(w & 0x40000)) {               /* L: 0100 L0LL W1MM MRRR / W0aa aaaa */
+            unsigned lll = ((w >> 17) & 4) | ((w >> 16) & 3);
+            uint16_t a;
+            if (w & 0x4000) {
+                a = move_ea(d, ea, &imm, &iv);
+                if (imm) {
+                    return false;
+                }
+            } else {
+                a = (uint16_t)ea;
+            }
+            if (write) {
+                uint32_t hi = mem_read(d, DSP56K_X, a), lo = mem_read(d, DSP56K_Y, a);
+                m->w[0].kind = MW_L;                    /* (a pair: hi in slot 0, lo in slot 1) */
+                m->w[0].code = (uint8_t)lll;
+                m->w[0].v = hi;
+                m->w[1].kind = MW_L;
+                m->w[1].v = lo;
+                m->n = 2;
+            } else {
+                uint32_t hi, lo;
+                l_read(d, lll, &hi, &lo);
+                mv_mem(m, DSP56K_X, a, hi);
+                mv_mem(m, DSP56K_Y, a, lo);
+            }
+            return true;
+        }
+        int space = (w >> 19) & 1 ? DSP56K_Y : DSP56K_X;   /* X:/Y: 01dd sddd W1MM MRRR / W0aa aaaa */
+        unsigned code = ((w >> 17) & 0x18) | ((w >> 16) & 7);
+        if (!reg_valid(code) || code >= 0x20) {
+            return false;
+        }
+        uint16_t a;
+        if (w & 0x4000) {
+            a = move_ea(d, ea, &imm, &iv);
+        } else {
+            a = (uint16_t)ea;
+        }
+        if (write) {
+            mv_reg(m, code, imm ? iv : mem_read(d, space, a));
+        } else {
+            if (imm) {
+                return false;
+            }
+            mv_mem(m, space, a, reg_read(d, code));
+        }
+        return true;
+    }
+    /* XY: 1wmm eeff WrrM MRRR */
+    static const uint8_t ee[4] = { 0x04, 0x05, 0x0E, 0x0F }, ff[4] = { 0x06, 0x07, 0x0E, 0x0F };
+    unsigned xrn = (w >> 8) & 7, yrn = ((w >> 13) & 3) | (xrn < 4 ? 4 : 0);
+    unsigned xreg = ee[(w >> 18) & 3], yreg = ff[(w >> 16) & 3];
+    bool xw = (w >> 15) & 1, yw = (w >> 22) & 1;
+    uint16_t xa = xy_addr(d, (w >> 11) & 3, xrn);
+    uint16_t ya = xy_addr(d, (w >> 20) & 3, yrn);
+    uint32_t xv = xw ? mem_read(d, DSP56K_X, xa) : reg_read(d, xreg);
+    uint32_t yv = yw ? mem_read(d, DSP56K_Y, ya) : reg_read(d, yreg);
+    if (xw) {
+        mv_reg(m, xreg, xv);
+    } else {
+        mv_mem(m, DSP56K_X, xa, xv);
+    }
+    if (yw) {
+        mv_reg(m, yreg, yv);
+    } else {
+        mv_mem(m, DSP56K_Y, ya, yv);
+    }
+    return true;
+}
+
+static void moves_finish(dsp56k_t *d, const moves_t *m)
+{
+    if (m->n == 2 && m->w[0].kind == MW_L) {
+        l_write(d, m->w[0].code, m->w[0].v, m->w[1].v);
+        return;
+    }
+    moves_commit(d, m);
+}
+
+/* ======================================================================
+ * Interrupts [6]
+ * ====================================================================== */
+
+static inline unsigned ipl_of(const dsp56k_t *d, int src)
+{
+    unsigned f;
+    switch (src) {
+    case SRC_IRQA: f = d->ipr & 3; break;
+    case SRC_IRQB: f = (d->ipr >> 3) & 3; break;
+    case SRC_HOST_RX: case SRC_HOST_TX: case SRC_HOST_CMD: f = (d->ipr >> 10) & 3; break;
+    case SRC_SSI_RX: case SRC_SSI_RXE: case SRC_SSI_TX: case SRC_SSI_TXE: f = (d->ipr >> 12) & 3; break;
+    case SRC_SCI_RX: case SRC_SCI_RXE: case SRC_SCI_TX: case SRC_SCI_IDLE: case SRC_SCI_TIMER:
+        f = (d->ipr >> 14) & 3;
+        break;
+    default: return 3;
+    }
+    return f ? f - 1 : 4;                               /* 4: disabled */
+}
+
+/* The sources asking now: latched ones and the peripherals' levels */
+static uint32_t requests(const dsp56k_t *d)
+{
+    uint32_t r = d->pending;
+    if (d->irqa && !(d->ipr & 4)) {
+        r |= 1u << SRC_IRQA;                            /* level-triggered */
+    }
+    if (d->irqb && !(d->ipr & 0x20)) {
+        r |= 1u << SRC_IRQB;
+    }
+    if (d->pbc & 1) {
+        if ((d->hi.hcr & HCR_HRIE) && (d->hi.hsr & HSR_HRDF)) {
+            r |= 1u << SRC_HOST_RX;
+        }
+        if ((d->hi.hcr & HCR_HTIE) && (d->hi.hsr & HSR_HTDE)) {
+            r |= 1u << SRC_HOST_TX;
+        }
+        if ((d->hi.hcr & HCR_HCIE) && (d->hi.hsr & HSR_HCP)) {
+            r |= 1u << SRC_HOST_CMD;
+        }
+    }
+    if ((d->ssi.crb & SSI_RIE) && (d->ssi.sr & SSISR_RDF)) {
+        r |= 1u << ((d->ssi.sr & SSISR_ROE) ? SRC_SSI_RXE : SRC_SSI_RX);
+    }
+    if ((d->ssi.crb & SSI_TIE) && (d->ssi.sr & SSISR_TDE)) {
+        r |= 1u << ((d->ssi.sr & SSISR_TUE) ? SRC_SSI_TXE : SRC_SSI_TX);
+    }
+    if ((d->sci.scr & SCR_RIE) && (d->sci.ssr & SSR_RDRF)) {
+        r |= 1u << SRC_SCI_RX;
+    }
+    if ((d->sci.scr & SCR_TIE) && (d->sci.ssr & SSR_TDRE)) {
+        r |= 1u << SRC_SCI_TX;
+    }
+    return r;
+}
+
+/* Arbitration [6.2]: the source to take now, or -1 */
+static int arbitrate(const dsp56k_t *d)
+{
+    uint32_t r = requests(d);
+    if (!r) {
+        return -1;
+    }
+    static const int8_t level3[] = { SRC_ILLEGAL, SRC_NMI, SRC_STACK, SRC_TRACE, SRC_SWI };
+    for (unsigned i = 0; i < sizeof(level3); i++) {
+        if (r & (1u << level3[i])) {
+            return level3[i];
+        }
+    }
+    static const int8_t order[] = { SRC_IRQA, SRC_IRQB, SRC_HOST_CMD, SRC_HOST_RX, SRC_HOST_TX,
+                                    SRC_SSI_RXE, SRC_SSI_RX, SRC_SSI_TXE, SRC_SSI_TX,
+                                    SRC_SCI_RXE, SRC_SCI_RX, SRC_SCI_TX, SRC_SCI_IDLE, SRC_SCI_TIMER };
+    unsigned mask = (d->sr >> 8) & 3;
+    int best = -1;
+    unsigned best_ipl = 0;
+    for (unsigned i = 0; i < sizeof(order); i++) {
+        int s = order[i];
+        if (!(r & (1u << s))) {
+            continue;
+        }
+        unsigned ipl = ipl_of(d, s);
+        if (ipl > 2 || ipl < mask) {
+            continue;
+        }
+        if (best < 0 || ipl > best_ipl) {
+            best = s;
+            best_ipl = ipl;
+        }
+    }
+    return best;
+}
+
+/* Start an interrupt's vector words: the PC frozen, its two words next */
+static void take_interrupt(dsp56k_t *d, int src)
+{
+    uint16_t vec = src == SRC_HOST_CMD ? (uint16_t)((d->hi.cvr & 0x1F) * 2) : (uint16_t)(src * 2);
+    d->vec_ipl = (uint8_t)(src == SRC_HOST_CMD ? ipl_of(d, src) : ipl_of(d, src));
+    if (d->vec_ipl > 3) {
+        d->vec_ipl = 3;
+    }
+    /* acknowledge-cleared sources [6.3 (6)] */
+    d->pending &= ~(1u << src);
+    if (src == SRC_HOST_CMD) {
+        d->hi.hsr &= (uint8_t)~HSR_HCP;
+        d->hi.cvr &= (uint8_t)~CVR_HC;
+    }
+    if (src == SRC_IRQA || src == SRC_IRQB) {
+        /* edge mode: the latch cleared above; level mode re-asserts from the pin */
+    }
+    d->vec_return = d->pc;
+    d->vec_addr = vec;
+    d->vec_long = false;
+    d->in_vector = 1;
+    d->pc = vec;
+    d->wait_state = 0;
+}
+
+/* A JSR run as an interrupt's vector word: the long interrupt [6.3 (5)] */
+static void long_interrupt(dsp56k_t *d)
+{
+    push(d, d->vec_return, d->sr);
+    unsigned mask = d->vec_ipl >= 3 ? 3 : d->vec_ipl + 1u;
+    d->sr = (uint16_t)((d->sr & ~(DSP56K_LF | DSP56K_T | DSP56K_S1 | DSP56K_S0 | DSP56K_I1 | DSP56K_I0)) |
+                       mask << 8);
+    d->scale = 0;
+    d->vec_long = true;
+}
+
+void dsp56k_set_irqa(dsp56k_t *d, bool asserted)
+{
+    if (asserted && !d->irqa && (d->ipr & 4)) {
+        d->pending |= 1u << SRC_IRQA;                   /* the falling edge latched */
+    }
+    d->irqa = asserted;
+    if (asserted && d->wait_state == 2) {
+        d->wait_state = 0;                              /* STOP ends at IRQA */
+    }
+}
+
+void dsp56k_set_irqb(dsp56k_t *d, bool asserted)
+{
+    if (asserted && !d->irqb && (d->ipr & 0x20)) {
+        d->pending |= 1u << SRC_IRQB;
+    }
+    d->irqb = asserted;
+}
+
+void dsp56k_nmi(dsp56k_t *d)
+{
+    d->pending |= 1u << SRC_NMI;
+}
+
+/* ======================================================================
+ * Peripherals [7]
+ * ====================================================================== */
+
+static uint16_t port_read(dsp56k_t *d, int port)
+{
+    uint16_t ddr = port ? d->pcddr : d->pbddr, latch = port ? d->pcd : d->pbd;
+    uint16_t in = d->bus.port_in ? d->bus.port_in(d->bus.ctx, port) : 0;
+    return (uint16_t)((latch & ddr) | (in & ~ddr));
+}
+
+static void port_changed(dsp56k_t *d, int port)
+{
+    if (d->bus.port_out) {
+        if (port) {
+            d->bus.port_out(d->bus.ctx, 1, (uint16_t)(d->pcd & d->pcddr & ~d->pcc & 0x1FF),
+                            (uint16_t)(d->pcddr & ~d->pcc & 0x1FF));
+        } else if (!(d->pbc & 1)) {
+            d->bus.port_out(d->bus.ctx, 0, (uint16_t)(d->pbd & d->pbddr & 0x7FFF), (uint16_t)(d->pbddr & 0x7FFF));
+        }
+    }
+}
+
+/* The host interface's state after a change on either side [7.1] */
+static void host_update(dsp56k_t *d)
+{
+    /* the host's TX to the DSP's HRX when HRX is free */
+    if (!(d->hi.isr & ISR_TXDE) && !(d->hi.hsr & HSR_HRDF)) {
+        d->hi.hrx = (uint32_t)d->hi.tx[0] << 16 | (uint32_t)d->hi.tx[1] << 8 | d->hi.tx[2];
+        d->hi.hsr |= HSR_HRDF;
+        d->hi.isr |= ISR_TXDE;
+    }
+    /* the DSP's HTX to the host's RX when RX is free */
+    if (!(d->hi.hsr & HSR_HTDE) && !(d->hi.isr & ISR_RXDF)) {
+        d->hi.rx[0] = (uint8_t)(d->hi.htx >> 16);
+        d->hi.rx[1] = (uint8_t)(d->hi.htx >> 8);
+        d->hi.rx[2] = (uint8_t)d->hi.htx;
+        d->hi.isr |= ISR_RXDF;
+        d->hi.hsr |= HSR_HTDE;
+    }
+    if ((d->hi.isr & ISR_TXDE) && !(d->hi.hsr & HSR_HRDF)) {
+        d->hi.isr |= ISR_TRDY;
+    } else {
+        d->hi.isr &= (uint8_t)~ISR_TRDY;
+    }
+    d->hi.isr = (uint8_t)((d->hi.isr & ~(ISR_HF2 | ISR_HF3)) | ((d->hi.hcr & 0x18)));
+    d->hi.hsr = (uint8_t)((d->hi.hsr & ~0x18) | (d->hi.icr & (ICR_HF0 | ICR_HF1)));
+    bool hreq = (d->pbc & 1) && (((d->hi.icr & ICR_RREQ) && (d->hi.isr & ISR_RXDF)) ||
+                                 ((d->hi.icr & ICR_TREQ) && (d->hi.isr & ISR_TXDE)));
+    if (hreq) {
+        d->hi.isr |= ISR_HREQ;
+    } else {
+        d->hi.isr &= (uint8_t)~ISR_HREQ;
+    }
+    if (hreq != d->hi.hreq) {
+        d->hi.hreq = hreq;
+        if (d->bus.hreq) {
+            d->bus.hreq(d->bus.ctx, hreq);
+        }
+    }
+}
+
+static void host_reset(dsp56k_t *d)
+{
+    d->hi.hcr = 0;
+    d->hi.hsr = HSR_HTDE;
+    d->hi.icr = 0;
+    d->hi.cvr = 0x12;
+    d->hi.isr = ISR_TXDE | ISR_TRDY;
+    d->hi.ivr = 0x0F;
+    d->hi.hrx = d->hi.htx = 0;
+    memset(d->hi.rx, 0, sizeof(d->hi.rx));
+    memset(d->hi.tx, 0, sizeof(d->hi.tx));
+    host_update(d);
+}
+
+uint8_t dsp56k_host_read(dsp56k_t *d, int reg)
+{
+    switch (reg & 7) {
+    case DSP56K_HOST_ICR: return d->hi.icr;
+    case DSP56K_HOST_CVR: return d->hi.cvr;
+    case DSP56K_HOST_ISR: return d->hi.isr;
+    case DSP56K_HOST_IVR: return d->hi.ivr;
+    case DSP56K_HOST_UNUSED: return 0;
+    case DSP56K_HOST_RXH: return d->hi.rx[0];
+    case DSP56K_HOST_RXM: return d->hi.rx[1];
+    default: {
+        uint8_t v = d->hi.rx[2];
+        if (d->hi.isr & ISR_RXDF) {
+            d->hi.isr &= (uint8_t)~ISR_RXDF;
+            host_update(d);
+        }
+        return v;
+    }
+    }
+}
+
+void dsp56k_host_write(dsp56k_t *d, int reg, uint8_t v)
+{
+    switch (reg & 7) {
+    case DSP56K_HOST_ICR:
+        d->hi.icr = v & 0x7B;
+        if (v & ICR_INIT) {                             /* [UM T10-4]: the modes' initialisation */
+            if (v & ICR_TREQ) {
+                d->hi.isr |= ISR_TXDE;
+                d->hi.hsr &= (uint8_t)~HSR_HRDF;
+            }
+            if (v & ICR_RREQ) {
+                d->hi.isr &= (uint8_t)~ISR_RXDF;
+                d->hi.hsr |= HSR_HTDE;
+            }
+        }
+        break;
+    case DSP56K_HOST_CVR:
+        d->hi.cvr = v & 0x9F;
+        if (v & CVR_HC) {
+            d->hi.hsr |= HSR_HCP;
+        } else {
+            d->hi.hsr &= (uint8_t)~HSR_HCP;
+        }
+        break;
+    case DSP56K_HOST_IVR:
+        d->hi.ivr = v;
+        break;
+    case DSP56K_HOST_RXH:
+        d->hi.tx[0] = v;
+        break;
+    case DSP56K_HOST_RXM:
+        d->hi.tx[1] = v;
+        break;
+    case DSP56K_HOST_RXL:
+        d->hi.tx[2] = v;
+        d->hi.isr &= (uint8_t)~ISR_TXDE;
+        break;
+    default:
+        break;
+    }
+    host_update(d);
+}
+
+static void ssi_reset(dsp56k_t *d)
+{
+    d->ssi.cra = d->ssi.crb = 0;
+    d->ssi.sr = SSISR_TDE;
+    d->ssi.tsr = false;
+}
+
+uint32_t dsp56k_ssi_slot(dsp56k_t *d, uint32_t rx, unsigned rx_flags, unsigned *tx_flags)
+{
+    unsigned f = 0;
+    uint32_t tx = 0;
+    if ((d->pcc & 0x1F8) == 0) {                        /* the SSI held in reset */
+        *tx_flags = 0;
+        return 0;
+    }
+    if (rx_flags & DSP56K_SSI_FIRST) {
+        d->ssi.sr |= 0x0C;                              /* TFS, RFS */
+    } else {
+        d->ssi.sr &= (uint8_t)~0x0C;
+    }
+    if (d->ssi.crb & SSI_TE) {
+        if (d->ssi.tsr) {
+            d->ssi.tsr = false;
+        } else if (d->ssi.sr & SSISR_TDE) {
+            d->ssi.sr |= SSISR_TUE;                     /* underrun: the last word again */
+            tx = d->ssi.last_tx;
+            f = DSP56K_SSI_TX_VALID | DSP56K_SSI_TX_UNDERRUN;
+        } else {
+            tx = d->ssi.tx;
+            d->ssi.last_tx = tx;
+            d->ssi.sr |= SSISR_TDE;
+            f = DSP56K_SSI_TX_VALID;
+        }
+    }
+    if ((d->ssi.crb & SSI_RE) && (rx_flags & DSP56K_SSI_RX_VALID)) {
+        if (d->ssi.sr & SSISR_RDF) {
+            d->ssi.sr |= SSISR_ROE;                     /* overrun: the new word lost */
+        } else {
+            d->ssi.rx = rx & W24;
+            d->ssi.sr |= SSISR_RDF;
+        }
+    }
+    *tx_flags = f;
+    return tx;
+}
+
+static void sci_reset(dsp56k_t *d)
+{
+    d->sci.scr = d->sci.sccr = 0;
+    d->sci.ssr = SSR_TRNE | SSR_TDRE;
+    d->next_timer = UINT64_MAX;
+}
+
+/* The SCI timer's period in clocks: the async rate [7.3] */
+static uint64_t sci_timer_period(const dsp56k_t *d)
+{
+    uint32_t cd = (d->sci.sccr & 0xFFF) + 1u, scp = (d->sci.sccr & 0x2000) ? 8u : 1u;
+    return 64ull * scp * cd;
+}
+
+static void sci_timer_update(dsp56k_t *d)
+{
+    bool on = (d->sci.scr & SCR_TMIE) && (d->pcc & 7);
+    if (!on) {
+        d->next_timer = UINT64_MAX;
+    } else if (d->next_timer == UINT64_MAX) {
+        d->next_timer = d->clk + sci_timer_period(d);
+    }
+}
+
+void dsp56k_sci_receive(dsp56k_t *d, uint16_t data)
+{
+    if (!(d->sci.scr & SCR_RE)) {
+        return;
+    }
+    if (d->sci.ssr & SSR_RDRF) {
+        d->sci.ssr |= 0x10;                             /* OR */
+        return;
+    }
+    d->sci.srx = data;
+    d->sci.ssr |= SSR_RDRF;
+}
+
+static void periph_reset(dsp56k_t *d)
+{
+    d->ipr = 0;
+    d->bcr = 0xFFFF;
+    for (int i = 0; i < 4; i++) {
+        d->ws[i] = 15;
+    }
+    d->pbc = 0;
+    d->pbddr = 0;
+    d->pcc = 0;
+    d->pcddr = 0;
+    host_reset(d);
+    ssi_reset(d);
+    sci_reset(d);
+}
+
+static uint32_t periph_read(dsp56k_t *d, uint16_t a)
+{
+    switch (a) {
+    case 0xFFFF: return d->ipr;
+    case 0xFFFE: return d->bcr;
+    case 0xFFE0: return d->pbc;
+    case 0xFFE1: return d->pcc;
+    case 0xFFE2: return d->pbddr;
+    case 0xFFE3: return d->pcddr;
+    case 0xFFE4: return port_read(d, 0);
+    case 0xFFE5: return port_read(d, 1);
+    case 0xFFE8: return d->hi.hcr;
+    case 0xFFE9: return d->hi.hsr;
+    case 0xFFEB: {
+        uint32_t v = d->hi.hrx;
+        if (d->hi.hsr & HSR_HRDF) {
+            d->hi.hsr &= (uint8_t)~HSR_HRDF;
+            host_update(d);
+        }
+        return v;
+    }
+    case 0xFFEC: return d->ssi.cra;
+    case 0xFFED: return d->ssi.crb;
+    case 0xFFEE: return d->ssi.sr;
+    case 0xFFEF: {
+        uint32_t v = d->ssi.rx;
+        d->ssi.sr &= (uint8_t)~(SSISR_RDF | SSISR_ROE);
+        return v;
+    }
+    case 0xFFF0: return d->sci.scr;
+    case 0xFFF1: return d->sci.ssr;
+    case 0xFFF2: return d->sci.sccr;
+    case 0xFFF4: case 0xFFF5: case 0xFFF6: {
+        uint32_t v = (uint32_t)(d->sci.srx & 0xFF) << (8 * (a - 0xFFF4));
+        d->sci.ssr &= (uint8_t)~(SSR_RDRF | 0x10);
+        return v;
+    }
+    default: return 0;
+    }
+}
+
+static void periph_write(dsp56k_t *d, uint16_t a, uint32_t v)
+{
+    switch (a) {
+    case 0xFFFF:
+        d->ipr = (uint16_t)(v & 0xFC3F);
+        break;
+    case 0xFFFE:
+        d->bcr = (uint16_t)v;
+        d->ws[0] = (uint8_t)((v >> 12) & 15);
+        d->ws[1] = (uint8_t)((v >> 8) & 15);
+        d->ws[2] = (uint8_t)((v >> 4) & 15);
+        d->ws[3] = (uint8_t)(v & 15);
+        break;
+    case 0xFFE0:
+        if ((d->pbc & 1) && !(v & 1)) {
+            host_reset(d);                              /* the host interface back in reset */
+        }
+        d->pbc = (uint16_t)(v & 1);
+        host_update(d);
+        port_changed(d, 0);
+        break;
+    case 0xFFE1:
+        if ((v & 0x1F8) == 0 && (d->pcc & 0x1F8)) {
+            ssi_reset(d);
+        }
+        if ((v & 7) == 0 && (d->pcc & 7)) {
+            sci_reset(d);
+        }
+        d->pcc = (uint16_t)(v & 0x1FF);
+        sci_timer_update(d);
+        port_changed(d, 1);
+        break;
+    case 0xFFE2: d->pbddr = (uint16_t)(v & 0x7FFF); port_changed(d, 0); break;
+    case 0xFFE3: d->pcddr = (uint16_t)(v & 0x1FF); port_changed(d, 1); break;
+    case 0xFFE4: d->pbd = (uint16_t)(v & 0x7FFF); port_changed(d, 0); break;
+    case 0xFFE5: d->pcd = (uint16_t)(v & 0x1FF); port_changed(d, 1); break;
+    case 0xFFE8:
+        d->hi.hcr = (uint8_t)(v & 0x1F);
+        host_update(d);
+        break;
+    case 0xFFEB:
+        d->hi.htx = v & W24;
+        d->hi.hsr &= (uint8_t)~HSR_HTDE;
+        host_update(d);
+        break;
+    case 0xFFEC: d->ssi.cra = (uint16_t)v; break;
+    case 0xFFED:
+        d->ssi.crb = (uint16_t)v;
+        if (d->bus.ssi_flags) {
+            d->bus.ssi_flags(d->bus.ctx, v & 3);
+        }
+        break;
+    case 0xFFEE:                                        /* TSR: the next slot high-Z */
+        d->ssi.tsr = true;
+        d->ssi.sr &= (uint8_t)~(SSISR_TDE | SSISR_TUE);
+        break;
+    case 0xFFEF:
+        d->ssi.tx = v & W24;
+        d->ssi.sr &= (uint8_t)~(SSISR_TDE | SSISR_TUE);
+        break;
+    case 0xFFF0:
+        d->sci.scr = (uint16_t)v;
+        sci_timer_update(d);
+        break;
+    case 0xFFF2:
+        d->sci.sccr = (uint16_t)v;
+        if (d->next_timer != UINT64_MAX) {
+            d->next_timer = d->clk + sci_timer_period(d);
+        }
+        break;
+    case 0xFFF3: d->sci.stxa = (uint8_t)v; break;
+    case 0xFFF4: case 0xFFF5: case 0xFFF6:
+        d->sci.stx = (uint16_t)((v >> (8 * (a - 0xFFF4))) & 0xFF);
+        if ((d->sci.scr & SCR_TE) && d->bus.sci_tx) {
+            d->bus.sci_tx(d->bus.ctx, d->sci.stx);
+        }
+        d->sci.ssr |= SSR_TDRE | SSR_TRNE;              /* (sent at once) */
+        break;
+    default:
+        break;
+    }
+}
+
+/* ======================================================================
+ * Reset
+ * ====================================================================== */
+
+void dsp56k_init(dsp56k_t *d, const dsp56k_bus_t *bus)
+{
+    memset(d, 0, sizeof(*d));
+    if (bus) {
+        d->bus = *bus;
+    }
+    for (int i = 0; i < 256; i++) {
+        d->boot_page[i] = dsp56k_bootrom[i & 31];
+    }
+    d->next_timer = UINT64_MAX;
+    dsp56k_set_reset(d, true, 0);
+}
+
+void dsp56k_set_reset(dsp56k_t *d, bool asserted, int mode_pins)
+{
+    if (asserted) {
+        d->in_reset = true;
+        for (int i = 0; i < 8; i++) {
+            d->m[i] = 0xFFFF;
+        }
+        d->sp = 0;
+        set_sr(d, 0x0300);
+        d->omr &= (uint8_t)~(DSP56K_DE | DSP56K_SD | DSP56K_EA);
+        d->la = 0xFFFF;                                 /* (unspecified; ours) */
+        d->rep_count = 0;
+        d->in_vector = 0;
+        d->wait_state = 0;
+        d->pending = 0;
+        d->omr_data_delay = d->omr_fetch_delay = 0;
+        periph_reset(d);
+        build_pages(d, true, true);
+        return;
+    }
+    if (!d->in_reset) {
+        return;
+    }
+    d->in_reset = false;
+    d->mode_pins = (uint8_t)(mode_pins & 3);
+    d->omr = (uint8_t)((d->omr & ~3) | d->mode_pins);
+    d->pc = d->mode_pins == 2 ? 0xE000 : 0x0000;
+    build_pages(d, true, true);
+}
+
+/* ======================================================================
+ * Instructions [4.4]
+ * ====================================================================== */
+
+static void illegal(dsp56k_t *d)
+{
+    d->pending |= 1u << SRC_ILLEGAL;
+    d->illegal_seen++;
+}
+
+static void jump(dsp56k_t *d, uint16_t target)
+{
+    d->pc = target;
+    if (d->ws[2] && !((d->omr & 3) != 3 && target < 0x200)) {
+        d->cyc += 2u * d->ws[2];                        /* the pipeline's refill [FM TA-11] */
+    }
+}
+
+static void jsr(dsp56k_t *d, uint16_t target)
+{
+    if (d->in_vector) {
+        long_interrupt(d);
+    } else {
+        push(d, d->pc, d->sr);
+    }
+    jump(d, target);
+}
+
+/* A bit instruction's or J*bit's operand: aa / ea / pp / register; *space
+ * -1 for a register (code in *addr) */
+static bool bit_operand(dsp56k_t *d, uint32_t w, int *space, uint16_t *addr)
+{
+    unsigned form = (w >> 14) & 3, f6 = (w >> 8) & 0x3F;
+    int s = (w >> 6) & 1 ? DSP56K_Y : DSP56K_X;
+    switch (form) {
+    case 0: *space = s; *addr = (uint16_t)f6; return true;
+    case 1: {
+        bool imm;
+        uint32_t iv;
+        *space = s;
+        *addr = move_ea(d, f6, &imm, &iv);
+        return !imm;
+    }
+    case 2: *space = s; *addr = (uint16_t)(0xFFC0 + f6); return true;
+    default: *space = -1; *addr = (uint16_t)f6; return reg_valid(f6);
+    }
+}
+
+static uint32_t operand_read(dsp56k_t *d, int space, uint16_t addr)
+{
+    return space < 0 ? reg_read(d, addr) : mem_read(d, space, addr);
+}
+
+static void operand_write(dsp56k_t *d, int space, uint16_t addr, uint32_t v)
+{
+    if (space < 0) {
+        reg_write(d, addr, v);
+    } else {
+        mem_write(d, space, addr, v);
+    }
+}
+
+/* DO and REP's count source: #xxx / register / X:Y:ea / aa */
+static bool loop_count(dsp56k_t *d, uint32_t w, uint32_t *count)
+{
+    if (w & 0x80) {
+        *count = ((w >> 8) & 0xFF) | ((w & 0xF) << 8);
+        return true;
+    }
+    unsigned form = (w >> 14) & 3, f6 = (w >> 8) & 0x3F;
+    int s = (w >> 6) & 1 ? DSP56K_Y : DSP56K_X;
+    switch (form) {
+    case 0: *count = mem_read(d, s, (uint16_t)f6) & 0xFFFF; return true;
+    case 1: {
+        bool imm;
+        uint32_t iv;
+        uint16_t a = move_ea(d, f6, &imm, &iv);
+        if (imm) {
+            return false;
+        }
+        *count = mem_read(d, s, a) & 0xFFFF;
+        return true;
+    }
+    case 3:
+        if (!reg_valid(f6)) {
+            return false;
+        }
+        *count = reg_read(d, f6) & 0xFFFF;              /* (A/B limited; SSH pops) */
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* One instruction word w at d->pc - 1 (the PC already past it) */
+static void execute(dsp56k_t *d, uint32_t w)
+{
+    unsigned top = w >> 20;
+    d->cyc += 2;
+    if (top != 0 || ((w >> 17) == 4 && !(w & 0x4000))) {
+        moves_t m;
+        uint8_t op = (uint8_t)w;
+        if (!parallel_move(d, w, &m)) {
+            illegal(d);
+            return;
+        }
+        if (!alu(d, op)) {
+            illegal(d);
+            return;
+        }
+        moves_finish(d, &m);
+        return;
+    }
+    unsigned b19_16 = (w >> 16) & 0xF;
+    switch (b19_16) {
+    case 0x0:
+        switch (w) {
+        case 0x000000: return;                          /* NOP */
+        case 0x000004:                                  /* RTI */
+            d->pc = d->ssh[d->sp & 15];
+            set_sr(d, d->ssl[d->sp & 15]);
+            pull(d);
+            jump(d, d->pc);
+            d->cyc += 2;
+            return;
+        case 0x000005: illegal(d); d->illegal_seen--; d->cyc += 6; return;   /* ILLEGAL */
+        case 0x000006: d->pending |= 1u << SRC_SWI; d->cyc += 6; return;      /* SWI */
+        case 0x00000C:                                  /* RTS */
+            d->pc = d->ssh[d->sp & 15];
+            pull(d);
+            jump(d, d->pc);
+            d->cyc += 2;
+            return;
+        case 0x000084:                                  /* RESET: the peripherals */
+            periph_reset(d);
+            d->cyc += 2;
+            return;
+        case 0x000086: d->wait_state = 1; return;       /* WAIT */
+        case 0x000087: d->wait_state = 2; return;       /* STOP */
+        case 0x00008C:                                  /* ENDDO */
+            d->sr = (uint16_t)((d->sr & ~DSP56K_LF) | (d->ssl[d->sp & 15] & DSP56K_LF));
+            pull(d);
+            d->la = d->ssh[d->sp & 15];
+            d->lc = d->ssl[d->sp & 15];
+            pull(d);
+            return;
+        default:
+            break;
+        }
+        if ((w & 0xFF00FC) == 0x0000B8 || (w & 0xFF00FC) == 0x0000F8) {   /* ANDI / ORI */
+            uint8_t i = (uint8_t)(w >> 8);
+            bool or = (w & 0x40) != 0;
+            switch (w & 3) {
+            case 0: set_sr(d, (uint16_t)(or ? d->sr | (unsigned)i << 8 : d->sr & ((unsigned)i << 8 | 0xFF))); return;
+            case 1: set_sr(d, (uint16_t)(or ? d->sr | i : d->sr & (0xFF00u | i))); return;
+            case 2: set_omr(d, (uint8_t)(or ? d->omr | i : d->omr & i)); return;
+            default: break;
+            }
+        }
+        illegal(d);
+        return;
+    case 0x1:
+        if ((w & 0xFFFFC7) == 0x018040) {               /* DIV S,D */
+            int db = (w >> 3) & 1;
+            static const uint8_t jj[4] = { 0, 2, 1, 3 };   /* X0 Y0 X1 Y1 */
+            unsigned j = jj[(w >> 4) & 3];
+            int32_t s = j == 0 ? d->x0 : j == 1 ? d->x1 : j == 2 ? d->y0 : d->y1;
+            int64_t dv = acc(d, db);
+            bool x = (dv < 0) != (s < 0);
+            bool v = (dv ^ (dv << 1)) < 0;
+            int64_t r = (int64_t)(((uint64_t)dv << 1) | ((d->sr & DSP56K_C) ? 0x100u : 0));
+            r = x ? (int64_t)((uint64_t)r + ((uint64_t)(int64_t)s << 32)) :
+                    (int64_t)((uint64_t)r - ((uint64_t)(int64_t)s << 32));
+            acc_set(d, db, r);
+            flag_v(d, v);
+            flag_c(d, r >= 0);
+            return;
+        }
+        if ((w & 0xFFF8F7) == 0x01D815) {               /* NORM Rn,D */
+            int db = (w >> 3) & 1;
+            unsigned rn = (w >> 8) & 7;
+            int64_t dv = acc(d, db), r;
+            uint16_t sr = d->sr;
+            bool e = sr & DSP56K_E, u = sr & DSP56K_U, z = sr & DSP56K_Z;
+            if (!e && u && !z) {
+                bool v = (dv ^ (dv << 1)) < 0;
+                r = (int64_t)((uint64_t)dv << 1);
+                d->r[rn]--;
+                acc_set(d, db, r);
+                flags_eunz(d, r);
+                flag_v(d, v);
+            } else if (e) {
+                r = (dv >> 1) & ~(int64_t)0xFF;
+                d->r[rn]++;
+                acc_set(d, db, r);
+                flags_eunz(d, r);
+                flag_v(d, false);
+            }
+            return;
+        }
+        illegal(d);
+        return;
+    case 0x2: case 0x3: {                               /* Tcc */
+        if ((w & 0x0880) || (b19_16 == 2 && (w & 0x0707))) {
+            illegal(d);
+            return;
+        }
+        unsigned jd = (w >> 3) & 0xF;
+        int db = jd & 1;
+        int64_t s;
+        switch (jd >> 1) {
+        case 0: s = acc(d, !db); break;                 /* B,A / A,B */
+        case 4: s = align24(d->x0); break;
+        case 5: s = align24(d->y0); break;
+        case 6: s = align24(d->x1); break;
+        case 7: s = align24(d->y1); break;
+        default: illegal(d); return;
+        }
+        if (cond(d, (w >> 12) & 0xF)) {
+            acc_set(d, db, s);
+            if (b19_16 == 3) {
+                d->r[w & 7] = d->r[(w >> 8) & 7];
+            }
+        }
+        return;
+    }
+    case 0x4:
+        if ((w & 0xFFE0F0) == 0x044010) {               /* LUA */
+            static const uint8_t to_mmm[4] = { 0, 1, 2, 3 };
+            unsigned rn = (w >> 8) & 7, mm = (w >> 11) & 3;
+            int32_t off = mm == 0 ? -(int32_t)d->n[rn] : mm == 1 ? d->n[rn] : mm == 2 ? -1 : 1;
+            (void)to_mmm;
+            uint16_t v = agu_add(d, (int)rn, off);
+            if (w & 8) {
+                d->n[w & 7] = v;
+            } else {
+                d->r[w & 7] = v;
+            }
+            d->cyc += 2;
+            return;
+        }
+        if ((w & 0xFF40E0) == 0x0440A0) {               /* MOVEC S1,D2 / S2,D1 (registers) */
+            unsigned e = (w >> 8) & 0x3F, c = 0x20 | (w & 0x1F);
+            if (!reg_valid(e) || !reg_valid(c)) {
+                illegal(d);
+                return;
+            }
+            if (w & 0x8000) {
+                reg_write(d, c, reg_read(d, e));
+            } else {
+                reg_write(d, e, reg_read(d, c));
+            }
+            return;
+        }
+        illegal(d);
+        return;
+    case 0x5: {                                         /* MOVEC */
+        unsigned c = 0x20 | (w & 0x1F);
+        if (!reg_valid(c) || (w & 0x20) == 0) {
+            illegal(d);
+            return;
+        }
+        if (w & 0x80) {                                 /* MOVEC #xx,D1 */
+            reg_write(d, c, (w >> 8) & 0xFF);
+            return;
+        }
+        int s = (w >> 6) & 1 ? DSP56K_Y : DSP56K_X;
+        bool write = (w >> 15) & 1, imm = false;
+        uint32_t iv = 0;
+        uint16_t a;
+        if (w & 0x4000) {
+            a = move_ea(d, (w >> 8) & 0x3F, &imm, &iv);
+        } else {
+            a = (uint16_t)((w >> 8) & 0x3F);
+        }
+        if (write) {
+            reg_write(d, c, imm ? iv : mem_read(d, s, a));
+        } else if (!imm) {
+            mem_write(d, s, a, reg_read(d, c));
+        } else {
+            illegal(d);
+        }
+        return;
+    }
+    case 0x6: {                                         /* DO / REP */
+        uint32_t count;
+        bool rep = (w & 0x20) != 0;
+        bool ok = (w & 0x80) ? ((w & 0xF0) == 0x80 || (w & 0xF0) == 0xA0)
+                             : (((w >> 14) & 3) == 3 ? (w & 0xDF) == 0 : (w & 0x9F) == 0);
+        if (!ok || ((w >> 14) & 3) == 2 || (!rep && !(w & 0x80) && ((w >> 14) & 3) == 1 && ((w >> 11) & 7) == 6)) {
+            illegal(d);                                 /* (DO's ea: no absolute: its LA is the second word) */
+            return;
+        }
+        if (!loop_count(d, w, &count)) {
+            illegal(d);
+            return;
+        }
+        if (rep) {
+            d->rep_lc = d->lc;
+            d->rep_count = count ? count : 65536;
+            d->lc = (uint16_t)count;
+            d->cyc += 2;
+            return;
+        }
+        uint16_t la = (uint16_t)ext_word(d);
+        push(d, d->la, d->lc);
+        d->lc = (uint16_t)count;
+        push(d, d->pc, d->sr);
+        d->la = la;
+        d->sr |= DSP56K_LF;
+        d->cyc += 2;
+        return;
+    }
+    case 0x7: {                                         /* MOVEM */
+        unsigned code = w & 0x3F;
+        bool write = (w >> 15) & 1, imm = false;
+        uint32_t iv = 0;
+        uint16_t a;
+        if (!reg_valid(code) || ((w & 0x4000) ? (w & 0xC0) != 0x80 : (w & 0xC0) != 0) ||
+            ((w & 0x4000) && ((w >> 8) & 0x3F) == 0x34)) {
+            illegal(d);                                 /* (no immediate: P: memory only) */
+            return;
+        }
+        if (w & 0x4000) {
+            a = move_ea(d, (w >> 8) & 0x3F, &imm, &iv);
+        } else {
+            a = (uint16_t)((w >> 8) & 0x3F);
+        }
+        if (write) {
+            reg_write(d, code, mem_read(d, DSP56K_P, a));
+        } else if (!imm) {
+            mem_write(d, DSP56K_P, a, reg_read(d, code));
+        } else {
+            illegal(d);
+            return;
+        }
+        d->cyc += 4;
+        return;
+    }
+    case 0x8: case 0x9: {                               /* MOVEP (bit 14 set; else class II moves above) */
+        int ps = (w >> 16) & 1 ? DSP56K_Y : DSP56K_X;
+        uint16_t pp = (uint16_t)(0xFFC0 + (w & 0x3F));
+        bool write = (w >> 15) & 1;
+        unsigned kind = (w >> 6) & 3, f6 = (w >> 8) & 0x3F;
+        if (kind == 0) {                                /* a register */
+            if (!reg_valid(f6)) {
+                illegal(d);
+                return;
+            }
+            if (write) {
+                mem_write(d, ps, pp, reg_read(d, f6));
+            } else {
+                reg_write(d, f6, mem_read(d, ps, pp));
+            }
+            if (f6 >= 0x10) {
+                d->cyc += 2;
+            }
+            return;
+        }
+        int ms = kind == 1 ? DSP56K_P : (kind == 3 ? DSP56K_Y : DSP56K_X);
+        bool imm;
+        uint32_t iv;
+        uint16_t a = move_ea(d, f6, &imm, &iv);
+        if (write) {
+            uint32_t v = imm ? iv : mem_read(d, ms, a);
+            mem_write(d, ps, pp, v);
+        } else {
+            if (imm) {
+                illegal(d);
+                return;
+            }
+            mem_write(d, ms, a, mem_read(d, ps, pp));
+        }
+        d->cyc += ms == DSP56K_P ? 4 : 2;
+        return;
+    }
+    case 0xA: case 0xB: {                               /* bit ops, J*bit, Jcc/JMP/JScc/JSR ea */
+        bool sub = b19_16 == 0xB;
+        unsigned form = (w >> 14) & 3;
+        if (form == 3 && (w & 0x80)) {                  /* Jcc/JMP/JScc/JSR ea */
+            bool imm;
+            uint32_t iv;
+            uint16_t target = move_ea(d, (w >> 8) & 0x3F, &imm, &iv);
+            if (imm || ((w & 0xF0) != 0x80 && (w & 0xF0) != 0xA0) || ((w & 0xF0) == 0x80 && (w & 0xF))) {
+                illegal(d);
+                return;
+            }
+            d->cyc += 2;
+            if ((w & 0xF0) == 0x80 || cond(d, w & 0xF)) {
+                if (sub) {
+                    jsr(d, target);
+                } else {
+                    jump(d, target);
+                }
+            }
+            return;
+        }
+        int space;
+        uint16_t addr;
+        unsigned bit = w & 0x1F;
+        bool jbit = form == 3 ? (w & 0x40) == 0 : (w & 0x80) != 0;
+        if (bit > 23 || (jbit && form == 1 && ((w >> 11) & 7) == 6)) {
+            illegal(d);
+            return;
+        }
+        if (!bit_operand(d, w, &space, &addr)) {
+            illegal(d);
+            return;
+        }
+        uint32_t v = operand_read(d, space, addr);
+        bool was = (v >> bit) & 1;
+        flag_c(d, was);
+        if (jbit) {                                     /* JCLR/JSET/JSCLR/JSSET #n,op,xxxx */
+            uint16_t target = (uint16_t)ext_word(d);
+            bool want = (w >> 5) & 1;
+            d->cyc += 2;
+            if (was == want) {
+                if (sub) {
+                    jsr(d, target);
+                } else {
+                    jump(d, target);
+                }
+            }
+            return;
+        }
+        /* BCLR (A, bit 5 0) BSET (A, 1) BCHG (B, 0) BTST (B, 1) */
+        bool set = (w >> 5) & 1;
+        d->cyc += 2;
+        if (sub && set) {
+            return;                                     /* BTST */
+        }
+        uint32_t nv = sub ? v ^ (1u << bit) : set ? v | (1u << bit) : v & ~(1u << bit);
+        operand_write(d, space, addr, nv);
+        return;
+    }
+    case 0xC: case 0xD: {                               /* JMP / JSR xxx */
+        if (w & 0xF000) {
+            illegal(d);
+            return;
+        }
+        d->cyc += 2;
+        if (b19_16 == 0xD) {
+            jsr(d, (uint16_t)(w & 0xFFF));
+        } else {
+            jump(d, (uint16_t)(w & 0xFFF));
+        }
+        return;
+    }
+    default: {                                          /* Jcc / JScc xxx */
+        d->cyc += 2;
+        if (cond(d, (w >> 12) & 0xF)) {
+            if (b19_16 == 0xF) {
+                jsr(d, (uint16_t)(w & 0xFFF));
+            } else {
+                jump(d, (uint16_t)(w & 0xFFF));
+            }
+        }
+        return;
+    }
+    }
+}
+
+/* The loop's end: after the instruction at LA with LF set [4.4 DO] */
+static void loop_end(dsp56k_t *d)
+{
+    if (d->lc == 1) {
+        d->sr = (uint16_t)((d->sr & ~DSP56K_LF) | (d->ssl[d->sp & 15] & DSP56K_LF));
+        pull(d);
+        d->la = d->ssh[d->sp & 15];
+        d->lc = d->ssl[d->sp & 15];
+        pull(d);
+    } else {
+        d->lc--;
+        d->pc = d->ssh[d->sp & 15];
+    }
+}
+
+/* The SCI timer and other timed events up to now */
+static void events(dsp56k_t *d)
+{
+    while (d->clk >= d->next_timer) {
+        d->pending |= 1u << SRC_SCI_TIMER;
+        d->next_timer += sci_timer_period(d);
+    }
+}
+
+DSP56K_HOT int dsp56k_step(dsp56k_t *d)
+{
+    if (d->in_reset) {
+        return 0;
+    }
+    uint64_t start = d->clk;
+    if (d->omr_data_delay && --d->omr_data_delay == 0) {
+        build_pages(d, true, false);
+    }
+    if (d->omr_fetch_delay && --d->omr_fetch_delay == 0) {
+        build_pages(d, false, true);
+    }
+    events(d);
+    /* interrupts between instructions (not in REP, not between a vector's words) */
+    if (!d->in_vector && !d->rep_count) {
+        int src = arbitrate(d);
+        if (src >= 0) {
+            take_interrupt(d, src);
+        } else if (d->wait_state) {
+            /* WAIT/STOP: to the next event or the run's end */
+            uint64_t to = d->until > d->clk ? d->until : d->clk + 2;
+            if (d->next_timer < to) {
+                to = d->next_timer;
+            }
+            d->clk = to > d->clk ? to : d->clk + 2;
+            return (int)(d->clk - start);
+        }
+    }
+    uint16_t at = d->pc;
+    uint8_t vec_word = d->in_vector;
+    d->cyc = 0;
+    uint32_t w = fetch(d, d->pc);
+    d->pc++;
+    if (d->rep_count) {
+        /* REP: this instruction run LC times, fetched once, uninterrupted */
+        uint32_t n = d->rep_count;
+        d->rep_count = 0;
+        uint16_t next = d->pc;
+        for (uint32_t i = 0; i < n; i++) {
+            d->pc = next;
+            execute(d, w);
+            d->lc = (uint16_t)(n - i - 1);
+        }
+        d->lc = d->rep_lc;
+        d->insns += n;
+    } else {
+        execute(d, w);
+        d->insns++;
+    }
+    d->clk += d->cyc;
+    if (vec_word) {
+        if (d->vec_long || d->pc != (uint16_t)(at + 1 + (dsp56k_insn_words(w) - 1))) {
+            d->in_vector = 0;                           /* long, or a jump: no return here */
+        } else if (vec_word == 1 && d->pc == (uint16_t)(d->vec_addr + 1)) {
+            d->in_vector = 2;                           /* the second word next */
+        } else {
+            d->pc = d->vec_return;                      /* a fast interrupt's end */
+            d->in_vector = 0;
+        }
+    } else if ((d->sr & DSP56K_LF) && at == d->la && d->pc == (uint16_t)(at + 1)) {
+        loop_end(d);
+    }
+    if ((d->sr & DSP56K_T) && !vec_word) {
+        d->pending |= 1u << SRC_TRACE;
+    }
+    return (int)(d->clk - start);
+}
+
+DSP56K_HOT void dsp56k_run(dsp56k_t *d)
+{
+    while (d->clk < d->until) {
+        if (d->in_reset) {
+            d->clk = d->until;
+            return;
+        }
+        dsp56k_step(d);
+    }
+}
+
+/* ======================================================================
+ * Instruction lengths (for the vector logic and the disassembler)
+ * ====================================================================== */
+
+static bool ea_ext(unsigned mmmrrr)
+{
+    return (mmmrrr >> 3) == 6;
+}
+
+int dsp56k_insn_words(uint32_t w)
+{
+    unsigned top = w >> 20;
+    if (top >= 8) {
+        return 1;                                       /* XY moves */
+    }
+    if (top == 1 || (top >= 4 && top <= 7)) {
+        bool eamode = top == 1 || (w & 0x4000);
+        return eamode && ea_ext((w >> 8) & 0x3F) ? 2 : 1;
+    }
+    if (top == 2 || top == 3) {
+        return 1;
+    }
+    unsigned b = (w >> 16) & 0xF;
+    switch (b) {
+    case 0x5: case 0x7:
+        return !(w & 0x80) && (w & 0x4000) && ea_ext((w >> 8) & 0x3F) ? 2 : 1;
+    case 0x6:
+        if (w & 0x20) {                                 /* REP */
+            return !(w & 0x80) && ((w >> 14) & 3) == 1 && ea_ext((w >> 8) & 0x3F) ? 2 : 1;
+        }
+        return 2;
+    case 0x8: case 0x9:
+        if (!(w & 0x4000)) {                            /* class II moves */
+            return ea_ext((w >> 8) & 0x3F) ? 2 : 1;
+        }
+        return ((w >> 6) & 3) != 0 && ea_ext((w >> 8) & 0x3F) ? 2 : 1;
+    case 0xA: case 0xB: {
+        unsigned form = (w >> 14) & 3;
+        if (form == 3 && (w & 0x80)) {
+            return ea_ext((w >> 8) & 0x3F) ? 2 : 1;
+        }
+        bool jbit = form == 3 ? (w & 0x40) == 0 : (w & 0x80) != 0;
+        if (jbit) {
+            return 2;
+        }
+        return form == 1 && ea_ext((w >> 8) & 0x3F) ? 2 : 1;
+    }
+    default:
+        return 1;
+    }
+}
