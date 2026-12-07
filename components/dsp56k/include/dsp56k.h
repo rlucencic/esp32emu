@@ -18,7 +18,13 @@
  * modelled (2026-12-07): an AGU register written by a move being seen one
  * instruction late by address generation [5 (1)] (programs from Motorola's
  * assembler avoid relying on it), the interrupt mask's latency, port A's
- * contention between program and data fetches [4.5].
+ * contention between program and data fetches [4.5]. Checked against
+ * Motorola's SIM56000 (test/diff_sim.py, 2026-12-07); what still differs
+ * besides those: on a DO loop's last pass the instructions at LA-1 and LA
+ * already see LF, LA, LC, SP restored (the end is taken at LA's fetch), a REP
+ * at LA-2 repeating a multi-cycle instruction (SIM56000 ends the loop early),
+ * OMR's data map (one instruction late here as UM 8.1.1 says, at once in
+ * SIM56000), and reserved encodings (duplicate destinations, reserved bits).
  *
  * Time is counted in oscillator clocks (an instruction cycle is 2), since
  * power-on: `clk`. dsp56k_run() runs instructions until `until`.
@@ -177,7 +183,7 @@ struct dsp56k {
     uint8_t omr;
     uint8_t sp;                     /* SP with SE and UF */
     uint16_t la, lc;
-    uint16_t ssh[16], ssl[16];      /* the system stack: locations 1-15 (0 is the overflow slot) */
+    uint16_t ssh[16], ssl[16];      /* the system stack: locations 1-15 (0: not implemented, reads 0) */
     uint8_t mode_pins;              /* MODB:MODA, sampled when RESET is released */
     bool in_reset;                  /* RESET held: nothing runs */
     uint8_t wait_state;             /* 0 running, 1 WAIT, 2 STOP */

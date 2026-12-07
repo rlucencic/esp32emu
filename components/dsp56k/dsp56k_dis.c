@@ -155,8 +155,8 @@ static bool move_text(out_t *o, unsigned w, unsigned ext, bool *used)
     unsigned ea = (w >> 8) & 0x3F;
     if (top == 0) {                                     /* class II */
         const char *acc = (w >> 16) & 1 ? "B" : "A";
-        if (ea == 0x34) {
-            return false;
+        if ((ea >> 3) == 6) {
+            return false;                               /* (register indirect only) */
         }
         if (!(w & 0x8000)) {
             put(o, "%s,X:", acc);

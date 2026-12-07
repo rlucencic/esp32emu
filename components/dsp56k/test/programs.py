@@ -235,6 +235,65 @@ case('OMR: the map one instruction late', '\tori\t#4,omr\n\tmove\tx:$100,x0', {}
      expect={'X0': 0x111111})
 
 
+# ---- the AGU's modulo arithmetic against SIM56000 (diff_sim.py, 2026-12-07): Nn signed, the wrap
+# decided by the k low bits, Mn $8000-$FFFE (reserved) as plain modulo ----
+case('modulo 8: (R5)+N5 with N5 = -2 steps back', '\tmove\t(r5)+n5', {'R5': 0x2A, 'M5': 7, 'N5': 0xFFFE},
+     expect={'R5': 0x28})
+case('modulo 8: (R6)-N6 with N6 = -2 steps forward', '\tmove\t(r6)-n6', {'R6': 0x2A, 'M6': 7, 'N6': 0xFFFE},
+     expect={'R6': 0x2C})
+case('modulo 8: LUA (R1)+N1, N1 = -3, wraps', '\tlua\t(r1)+n1,r2', {'R1': 0x41, 'M1': 7, 'N1': 0xFFFD},
+     expect={'R1': 0x41, 'R2': 0x46})
+case('modulo 38: R0 above the buffer, (R0)- just decrements', '\tmove\t(r0)-', {'R0': 0x132D, 'M0': 0x25},
+     expect={'R0': 0x132C})
+case('modulo 6: R0=6 M0=5 N0=0, (R0)+N0 -> 0 [FM 4.4.2.2]', '\tmove\t(r0)+n0', {'R0': 6, 'M0': 5, 'N0': 0},
+     expect={'R0': 0})
+case('modulo 8: N = 8 = 2^k jumps to the next block [FM 4.4.2.2]', '\tmove\t(r3)+n3',
+     {'R3': 0x4387, 'M3': 7, 'N3': 8}, expect={'R3': 0x438F})
+case('reserved M $AE3F: modulo $AE40 (SIM56000)', '\tmove\t(r4)+', {'R4': 0xF65E, 'M4': 0xAE3F},
+     expect={'R4': 0x481F})
+
+# ---- found by diff_sim.py against Motorola's SIM56000 (2026-12-07) ----
+case('JSET leaves C alone [FM Table A-5]', '\tjset\t#0,x0,k1\n\tnop\nk1', {'X0': 1, 'SR': I}, expect={'SR': I})
+case('JSCLR leaves C alone', '\tjsclr\t#0,x1,fn1\n\tjmp\tk1\nfn1\n\trts\nk1', {'X1': 0, 'SR': I | C},
+     expect={'SR': I | C, 'SP': 0})
+case('JCLR on A: L if limited, C alone', '\tjclr\t#0,a,k1\n\tnop\nk1', {'A': 0x01000000000000, 'SR': I},
+     expect={'SR': I | L})
+case('DO: a two-word last instruction (LA its second word)', '\tdo\t#3,lend\n\tadd\tx1,a\n\tmove\ta,x:$1234\nlend',
+     {'X1': 0x000100, 'A': 0}, expect={'A': 0x00000300000000, 'SP': 0, 'SR': I | U}, dumps=['X:1234:1'])
+case('DO: MOVEM P:$300 (two words) last', '\tdo\t#3,lend\n\tadd\tx1,a\n\tmovem\ta1,p:$300\nlend',
+     {'X1': 0x000100, 'A': 0}, expect={'A': 0x00000300000000, 'SP': 0})
+case('MOVE R0,X:(R0)+ stores the old R0, MOVE R1,X:-(R1) the new R1', '\tmove\tr0,x:(r0)+\n\tmove\tr1,x:-(r1)\n'
+     '\tmovem\tr2,p:(r2)+\n\tmove\tn3,y:(r3)+n3', {'R0': 0x20, 'R1': 0x30, 'R2': 0x340, 'R3': 0x40, 'N3': 5},
+     dumps=['X:20:1', 'X:2F:1', 'P:340:1', 'Y:40:1'],
+     expect={'X:0020': 0x20, 'X:002F': 0x2F, 'P:0340': 0x340, 'Y:0040': 5, 'R0': 0x21, 'R1': 0x2F, 'R2': 0x341,
+             'R3': 0x45})
+case('NORM without a shift: E U N Z from D, V cleared', '\tnorm\tr0,a', {'A': 0x00400000000000, 'SR': I | V | Z | C},
+     expect={'SR': I | C, 'R0': 0, 'A': 0x00400000000000})
+case('stack location 0 is not implemented: SSL at SP 0 reads 0 [UM 6.4.7.1]', '\tmovec\tx0,ssl\n\tmovec\tssl,y0',
+     {'X0': 0x1234, 'SP': 0}, expect={'Y0': 0, 'SP': 0})
+case('CMPM: |-1.0 (56 bits)| - |B| does not overflow', '\tcmpm\tb,a', {'A': 0x80000000000000, 'B': 0x00000001000000,
+     'SR': I}, expect={'SR': I | E | U})
+case('CMPM: |-1.0 (56 bits)| - 0 overflows', '\tcmpm\tb,a', {'A': 0x80000000000000, 'B': 0, 'SR': I},
+     expect={'SR': I | V | L | N | E | U})
+# reserved encodings (SIM56000 refuses them; the manual's tables don't have them): the illegal-instruction trap
+case('class II move with an absolute address: reserved, illegal [FM A.7 X:R class II]', '\tdc\t$0830A2', {'A': 0},
+     expect={'ILLEGAL': 1, 'A': 0})
+case('ea 110010 (neither absolute nor immediate): reserved, illegal [FM Table A-3]', '\tdc\t$56F2A0', {'A': 0},
+     expect={'ILLEGAL': 1, 'A': 0})
+case('MOVEC #xx with bits 7-5 111 (not 101): reserved, illegal, OMR untouched', '\tdc\t$05E3FA', {'A': 0},
+     expect={'ILLEGAL': 1, 'OMR': 0})
+case('RESET (the instruction) leaves the BCR [UM Table 8-11]', '\tmovep\t#$1234,x:$fffe\n\treset\n'
+     '\tmovep\tx:$fffe,x0', {}, expect={'X0': 0x1234})
+# clocks (CLK: the run's, the STOP's 2 included) [UM Tables A-6 to A-14]
+case('MOVEP X0,X:<<$FFFE: 4 clocks, a data ALU register too [UM A-9]', '\tmovep\tx0,x:$fffe', {'X0': 0},
+     expect={'CLK': 6})
+case('XY move, both external: 2 more clocks [UM A-14]', '\tmove\tx:(r0),x0\ty:(r4),y0', {'R0': 0x1000, 'R4': 0x1000},
+     expect={'CLK': 6})
+case('L: move, both external: 2 more clocks [UM A-14]', '\tmove\tl:$1000,a', {}, expect={'CLK': 8})
+case('Y:$FFC0 (I/O): the BCR\'s I/O wait states [UM A-14]', '\tmove\ty:$ffc0,x0', {}, expect={'CLK': 7},
+     extra=('--bcr', '0001'))
+
+
 # ---- the 16 conditions [3.6], against this independent table, over random CCRs ----
 CC_NAMES = ['cc', 'ge', 'ne', 'pl', 'nn', 'ec', 'lc', 'gt', 'cs', 'lt', 'eq', 'mi', 'nr', 'es', 'ls', 'le']
 
@@ -267,11 +326,15 @@ def main():
     for name, src, regs, mem, expect, dumps, extra in CASES:
         r = run(src, regs, mem, dumps, extra)
         errs = []
-        if r.get('illegal'):
+        if r.get('illegal') and 'ILLEGAL' not in expect:
             errs.append('illegal instruction')
         for k, v in expect.items():
             if k == 'A0':
                 got = int(r['A'], 16) & 0xFFFFFF
+            elif k == 'CLK':
+                got = r['clk']
+            elif k == 'ILLEGAL':
+                got = r['illegal']
             else:
                 got = int(r[k], 16)
             if got != v:
