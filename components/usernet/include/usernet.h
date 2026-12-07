@@ -18,8 +18,10 @@
  *   default route by RIP version 1 every 30 s (a routed or in.routed in the
  *   guest picks it up: no configuration);
  * - .3, the DNS server: queries go to the host's (usernet_config_t.dns),
- *   but reverse lookups in the virtual network, answered at once (no such
- *   name: a host's resolver may never answer those);
+ *   but those about the virtual network answered at once (a host's
+ *   resolver may never answer them): reverse lookups (.2 gateway.usernet,
+ *   .3 dns.usernet, else no such name), inverse queries (the same names,
+ *   else not implemented), the two names' addresses;
  * - the guest: any other address, learned from its frames (cfg.guest until
  *   then).
  * TCP: the guest's connections end in usernet's own TCP (a 64 KB window

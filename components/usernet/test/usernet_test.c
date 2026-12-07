@@ -321,11 +321,44 @@ int main(void)
         n += 4;
         send_udp(0xC0000203u, 3333, 53, q, n);
         check(next(&fr) && fr.proto == 17 && fr.src == 0xC0000203u && g16(fr.l4) == 53 && g16(fr.l4 + 2) == 3333 &&
-                  g16(fr.l4 + 8) == 0xBEEF && (fr.l4[10] & 0x84) == 0x84 && (fr.l4[11] & 15) == 3 &&
-                  g16(fr.l4 + 12) == 1 && g16(fr.l4 + 14) == 0 && fr.l4_ok,
-              "DNS: a reverse lookup in the network: no such name, at once");
+                  g16(fr.l4 + 8) == 0xBEEF && (fr.l4[10] & 0x84) == 0x84 && (fr.l4[11] & 15) == 0 &&
+                  g16(fr.l4 + 12) == 1 && g16(fr.l4 + 14) == 1 && fr.l4_ok &&
+                  !memcmp(fr.l4 + 8 + n + 12, "\x07gateway\x07usernet\x00", 17),
+              "DNS: the gateway's reverse lookup: gateway.usernet, at once");
+        q[12 + 1] = '9';                                /* 9.2.0.192: nobody */
+        send_udp(0xC0000203u, 3333, 53, q, n);
+        check(next(&fr) && fr.proto == 17 && (fr.l4[11] & 15) == 3 && g16(fr.l4 + 14) == 0 && fr.l4_ok,
+              "DNS: another address in the network: no such name, at once");
+        q[12 + 1] = '2';
         usernet_stats(u, &st);
         check(st.udp_open == 0, "DNS: not forwarded");
+        /* an inverse query (SunOS 4.1.4's nslookup asks its server's name so):
+           not implemented, at once */
+        uint8_t iq[27] = { 0x00, 0x01, 0x09, 0x00, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4,
+                           0xC0, 0x00, 0x02, 0x03 };
+        send_udp(0xC0000203u, 3335, 53, iq, sizeof(iq));
+        check(next(&fr) && fr.proto == 17 && g16(fr.l4 + 2) == 3335 && g16(fr.l4 + 8) == 1 &&
+                  (fr.l4[10] & 0xF8) == 0x88 && (fr.l4[11] & 15) == 0 && g16(fr.l4 + 12) == 1 &&
+                  !memcmp(fr.l4 + 8 + 12, "\x03" "dns" "\x07usernet\x00", 13) && fr.l4_ok,
+              "DNS: an inverse query for 192.0.2.3: dns.usernet, at once");
+        iq[26] = 9;                                     /* 192.0.2.9: nobody's */
+        send_udp(0xC0000203u, 3335, 53, iq, sizeof(iq));
+        check(next(&fr) && fr.proto == 17 && (fr.l4[11] & 15) == 4 && fr.l4_ok,
+              "DNS: an inverse query for another address: not implemented");
+        /* our own names' addresses */
+        uint8_t aq[64];
+        memcpy(aq, q, 12);
+        int an = 12 + 13;
+        memcpy(aq + 12, "\x03" "DNS" "\x07usernet\x00", 13);
+        p16(aq + an, 1);
+        p16(aq + an + 2, 1);
+        an += 4;
+        send_udp(0xC0000203u, 3336, 53, aq, an);
+        check(next(&fr) && fr.proto == 17 && (fr.l4[11] & 15) == 0 && g16(fr.l4 + 14) == 1 &&
+                  g32(fr.l4 + 8 + an + 12) == 0xC0000203u && fr.l4_ok,
+              "DNS: dns.usernet's address, at once");
+        usernet_stats(u, &st);
+        check(st.udp_open == 0, "DNS: the inverse query not forwarded");
         p16(q + n - 4, 1);                              /* the same name as an A query: forwarded */
         send_udp(0xC0000203u, 3334, 53, q, n);
         usernet_stats(u, &st);

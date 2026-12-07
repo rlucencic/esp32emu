@@ -380,22 +380,40 @@ static void rip_announce(usernet_t *u)
     udp_out(u, true, u->gw, 520, u->net | 0xFF, 520, r, sizeof(r));
 }
 
-/* A DNS query to .3 that's ours to answer: a reverse lookup in the virtual
- * network (x.<c>.<b>.<a>.in-addr.arpa), answered at once as a name that
- * doesn't exist (authoritative). The host's resolver may not answer those
- * at all: systemd-resolved let them time out (10 s each), and IRIX's
- * telnetd, looking up its caller, took 35-75 s to say login: (2026-12-07) */
-static bool dns_local(usernet_t *u, uint16_t sport, const uint8_t *q, int n)
+/* ---- DNS: what .3 answers itself ---- */
+
+/* The names of the gateway and the DNS server (for a guest whose tools
+   want its server named: SunOS 4.1.4's nslookup) */
+static const char *own_name(const usernet_t *u, uint32_t addr)
 {
-    if (n < 12 + 5 || (q[2] & 0x80) || get16(q + 4) != 1) {
-        return false;                                   /* (not a query of one question) */
+    return addr == u->gw ? "gateway.usernet." : addr == u->dnsaddr ? "dns.usernet." : NULL;
+}
+
+/* A name in DNS's form (labels) from dotted text; its length */
+static int dns_labels(uint8_t *out, const char *name)
+{
+    int n = 0;
+    while (*name) {
+        const char *dot = strchr(name, '.');
+        int len = dot ? (int)(dot - name) : (int)strlen(name);
+        out[n++] = (uint8_t)len;
+        memcpy(out + n, name, (size_t)len);
+        n += len;
+        name += len + (dot ? 1 : 0);
     }
-    char name[256];
+    out[n++] = 0;
+    return n;
+}
+
+/* The question's name as lowercase dotted text (ending in '.'); the offset
+   after it, 0 if it doesn't parse */
+static int dns_qname(const uint8_t *q, int n, char *name, int size)
+{
     int o = 12, k = 0;
     while (o < n && q[o]) {
         int len = q[o];
-        if (len > 63 || o + 1 + len > n || k + len + 1 >= (int)sizeof(name)) {
-            return false;
+        if (len > 63 || o + 1 + len > n || k + len + 2 >= size) {
+            return 0;
         }
         for (int i = 0; i < len; i++) {
             char c = (char)q[o + 1 + i];
@@ -405,28 +423,119 @@ static bool dns_local(usernet_t *u, uint16_t sport, const uint8_t *q, int n)
         o += 1 + len;
     }
     name[k] = 0;
-    if (o + 5 > n || get16(q + o + 1) != 12) {
-        return false;                                   /* (PTR only) */
+    return o < n ? o + 1 : 0;
+}
+
+static void dns_reply(usernet_t *u, uint16_t sport, const uint8_t *r, int len)
+{
+    udp_out(u, false, u->dnsaddr, 53, u->guest, sport, r, len);
+}
+
+/* A DNS query to .3 that's ours to answer, at once (the host's resolver may
+ * never answer these: systemd-resolved let them time out, 10 s each):
+ * - a reverse lookup in the virtual network: the gateway's and the DNS
+ *   server's names, else no such name (authoritative). IRIX's telnetd,
+ *   looking up its caller, took 35-75 s to say login: (2026-12-07);
+ * - an inverse query (IQUERY, opcode 1): the two names, else not
+ *   implemented (what servers say since RFC 3425 retired it). SunOS 4.1.4's
+ *   nslookup asks for its server's name so, and without one fell back to a
+ *   server at 127.0.0.1 (2026-12-07);
+ * - the two names' addresses (an A query)
+ */
+static bool dns_local(usernet_t *u, uint16_t sport, const uint8_t *q, int n)
+{
+    uint8_t r[512];
+    if (n < 12 || n > 400 || (q[2] & 0x80)) {
+        return false;
+    }
+    if (((q[2] >> 3) & 15) == 1) {                      /* IQUERY: one answer RR, an address */
+        const char *name = NULL;
+        int o = 12;
+        if (get16(q + 4) == 0 && get16(q + 6) == 1) {
+            while (o < n && q[o] && (q[o] & 0xC0) == 0) {
+                o += 1 + q[o];
+            }
+            o += (o < n && (q[o] & 0xC0) == 0xC0) ? 2 : 1;
+            if (o + 14 <= n && get16(q + o) == 1 && get16(q + o + 8) == 4) {
+                name = own_name(u, get32(q + o + 10));
+            }
+        }
+        if (!name) {
+            memcpy(r, q, (size_t)n);
+            r[2] = (uint8_t)(0x80 | (q[2] & 0x79));
+            r[3] = 0x80 | 4;                            /* NOTIMP */
+            dns_reply(u, sport, r, n);
+            return true;
+        }
+        memcpy(r, q, 12);                               /* the question: the name found; the answer echoed */
+        r[2] = (uint8_t)(0x80 | (q[2] & 0x79) | 0x04);
+        r[3] = 0x80;
+        put16(r + 4, 1);
+        int k = 12 + dns_labels(r + 12, name);
+        put16(r + k, 1);
+        put16(r + k + 2, 1);
+        k += 4;
+        memcpy(r + k, q + 12, (size_t)(n - 12));
+        dns_reply(u, sport, r, k + n - 12);
+        return true;
+    }
+    if (get16(q + 4) != 1) {
+        return false;                                   /* (not a query of one question) */
+    }
+    char name[256];
+    int o = dns_qname(q, n, name, sizeof(name));
+    if (!o || o + 4 > n) {
+        return false;
+    }
+    uint16_t qtype = get16(q + o), qclass = get16(q + o + 2);
+    int len = o + 4;                                    /* (the header and the question) */
+    memcpy(r, q, (size_t)len);
+    r[2] = (uint8_t)(0x80 | (q[2] & 0x79) | 0x04);      /* QR, the opcode and RD kept, AA */
+    r[3] = 0x80;                                        /* RA */
+    put16(r + 6, 0);
+    put16(r + 8, 0);
+    put16(r + 10, 0);
+    uint32_t addr = 0;
+    if ((qtype == 1 || qtype == 255) && qclass == 1) {  /* A: our own names */
+        addr = !strcmp(name, "gateway.usernet.") ? u->gw : !strcmp(name, "dns.usernet.") ? u->dnsaddr : 0;
+        if (!addr) {
+            return false;
+        }
+        put16(r + 6, 1);
+        put16(r + len, 0xC00C);
+        put16(r + len + 2, 1);
+        put16(r + len + 4, 1);
+        put32(r + len + 6, 3600);
+        put16(r + len + 10, 4);
+        put32(r + len + 12, addr);
+        dns_reply(u, sport, r, len + 16);
+        return true;
     }
     char zone[48];
     snprintf(zone, sizeof(zone), "%u.%u.%u.in-addr.arpa.", (unsigned)((u->net >> 8) & 255),
              (unsigned)((u->net >> 16) & 255), (unsigned)(u->net >> 24));
-    int zl = (int)strlen(zone);
-    if (k <= zl || strcmp(name + k - zl, zone) || name[k - zl - 1] != '.') {
+    int nl = (int)strlen(name), zl = (int)strlen(zone);
+    if (qtype != 12 || nl <= zl || strcmp(name + nl - zl, zone) || name[nl - zl - 1] != '.') {
         return false;
     }
-    uint8_t r[512];
-    int len = o + 5;                                    /* (the header and the question) */
-    if (len > (int)sizeof(r)) {
-        return false;
+    const char *own = NULL;
+    unsigned host;
+    if (sscanf(name, "%u.", &host) == 1 && host < 256) {
+        own = own_name(u, u->net | host);
     }
-    memcpy(r, q, (size_t)len);
-    r[2] = (uint8_t)(0x80 | (q[2] & 0x79) | 0x04);      /* QR, the opcode and RD kept, AA */
-    r[3] = 0x80 | 3;                                    /* RA, NXDOMAIN */
-    put16(r + 6, 0);
-    put16(r + 8, 0);
-    put16(r + 10, 0);
-    udp_out(u, false, u->dnsaddr, 53, u->guest, sport, r, len);
+    if (!own) {
+        r[3] = 0x80 | 3;                                /* NXDOMAIN */
+        dns_reply(u, sport, r, len);
+        return true;
+    }
+    put16(r + 6, 1);                                    /* the PTR */
+    put16(r + len, 0xC00C);
+    put16(r + len + 2, 12);
+    put16(r + len + 4, 1);
+    put32(r + len + 6, 3600);
+    int nb = dns_labels(r + len + 12, own);
+    put16(r + len + 10, (uint32_t)nb);
+    dns_reply(u, sport, r, len + 12 + nb);
     return true;
 }
 
