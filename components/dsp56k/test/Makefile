@@ -2,6 +2,10 @@
 # peripherals), programs.py (assembled programs, exact
 # results), roundtrip.py (the decoder and disassembler against a56). a56
 # (Quinn C. Jensen's assembler) is built from its archive by build_a56.sh.
+# diff_sim.py (make diff): random programs against Motorola's SIM56000
+# through the oracle at $SIM56_ORACLE (DOSBox and Motorola's tools: not in
+# the repository, oracle/setup_oracle.sh <folder> fetches them there; without
+# them it says so and passes).
 CC ?= cc
 CFLAGS ?= -O2 -g -Wall -Wextra -std=c11
 PYTHON ?= python3
@@ -24,6 +28,9 @@ test: all
 	./build/cases
 	$(PYTHON) -I programs.py
 	$(PYTHON) -I roundtrip.py
+
+diff: build/dsprun
+	$(PYTHON) -I diff_sim.py -n $(or $(N),2000) --seed $(or $(SEED),1)
 
 clean:
 	rm -rf build

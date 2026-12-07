@@ -6,12 +6,19 @@
  *
  *   dsprun [options] a56.out
  *     --set REG=HEX     a register before the run (A, B as 56-bit hex; X0 X1
- *                       Y0 Y1 A0 A1 A2 B0 B1 B2 R0-7 N0-7 M0-7 SR OMR LA LC SP)
+ *                       Y0 Y1 R0-7 N0-7 M0-7 SR OMR LA LC SP IPR; OMR's map
+ *                       at once)
  *     --mem S:ADDR=HEX  a memory word before the run (S: X, Y, P)
  *     --dump S:ADDR:N   memory words to print after it
  *     --pc HEX          the start (default 100)
  *     --mode N          the mode pins (default 0)
  *     --bcr HEX         the BCR (default 0: no wait states)
+ *     --stack N=HI:LO   system stack level N (1-15) before the run (hex)
+ *     --dump-stack      print the 15 stack levels ("stack": [[SSH, SSL], ...])
+ *     --changed S:A:N   print the words written outside these windows
+ *                       ("changed": ["X:0123", ...], at most 64), any number
+ *     --stop-illegal    stop before the first illegal word (the state as before it,
+ *                       "illegal_at": its address; SIM56000 halts so)
  *     --max N           instructions at most (default 1000000)
  *     --trace           each instruction on stderr
  *     --irqa CLK        assert IRQA at that clock (level) ...
@@ -25,6 +32,8 @@
 #include "dsp56k.h"
 
 static uint32_t s_x[65536], s_y[65536], s_p[65536];
+static uint32_t s_x0[65536], s_y0[65536], s_p0[65536];   /* before the run (--changed) */
+static dsp56k_t s_snap;                                     /* before each instruction (--stop-illegal) */
 static dsp56k_t s_d;
 
 static int space_of(char c)
@@ -47,7 +56,12 @@ static void set_reg(const char *name, const char *hex)
     if (!strcmp(name, "Y0")) { d->y0 = (int32_t)((uint32_t)v << 8) >> 8; return; }
     if (!strcmp(name, "Y1")) { d->y1 = (int32_t)((uint32_t)v << 8) >> 8; return; }
     if (!strcmp(name, "SR")) { d->sr = (uint16_t)v; d->scale = (uint8_t)((v >> 10) & 3); if (d->scale == 3) d->scale = 0; return; }
-    if (!strcmp(name, "OMR")) { d->omr = (uint8_t)v; return; }
+    if (!strcmp(name, "OMR")) {
+        d->omr = (uint8_t)v;
+        dsp56k_map(d, DSP56K_X, 0, 0, s_x);                /* (no pages: the map rebuilt for OMR) */
+        return;
+    }
+    if (!strcmp(name, "IPR")) { d->ipr = (uint16_t)v; return; }
     if (!strcmp(name, "LA")) { d->la = (uint16_t)v; return; }
     if (!strcmp(name, "LC")) { d->lc = (uint16_t)v; return; }
     if (!strcmp(name, "SP")) { d->sp = (uint8_t)v; return; }
@@ -103,8 +117,10 @@ int main(int argc, char **argv)
     long max = 1000000;
     bool trace = false;
     uint16_t bcr = 0;
-    const char *sets[64], *mems[64], *dumps[64], *prog = NULL;
-    int nsets = 0, nmems = 0, ndumps = 0;
+    const char *sets[128], *mems[64], *dumps[64], *stacks[16], *windows[16], *prog = NULL;
+    int nsets = 0, nmems = 0, ndumps = 0, nstacks = 0, nwindows = 0;
+    bool dump_stack = false, changed = false, stop_illegal = false;
+    long illegal_at = -1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--set") && i + 1 < argc) {
             sets[nsets++] = argv[++i];
@@ -122,6 +138,15 @@ int main(int argc, char **argv)
             max = atol(argv[++i]);
         } else if (!strcmp(argv[i], "--trace")) {
             trace = true;
+        } else if (!strcmp(argv[i], "--stack") && i + 1 < argc && nstacks < 16) {
+            stacks[nstacks++] = argv[++i];
+        } else if (!strcmp(argv[i], "--stop-illegal")) {
+            stop_illegal = true;
+        } else if (!strcmp(argv[i], "--dump-stack")) {
+            dump_stack = true;
+        } else if (!strcmp(argv[i], "--changed") && i + 1 < argc && nwindows < 16) {
+            changed = true;
+            windows[nwindows++] = argv[++i];
         } else {
             prog = argv[i];
         }
@@ -156,6 +181,18 @@ int main(int argc, char **argv)
         name[eq - sets[i]] = 0;
         set_reg(name, eq + 1);
     }
+    for (int i = 0; i < nstacks; i++) {
+        unsigned lvl, hi, lo;
+        if (sscanf(stacks[i], "%u=%x:%x", &lvl, &hi, &lo) == 3 && lvl < 16) {
+            s_d.ssh[lvl] = (uint16_t)hi;
+            s_d.ssl[lvl] = (uint16_t)lo;
+        }
+    }
+    if (changed) {
+        memcpy(s_x0, s_x, sizeof(s_x));
+        memcpy(s_y0, s_y, sizeof(s_y));
+        memcpy(s_p0, s_p, sizeof(s_p));
+    }
     s_d.pc = pc;
     long n = 0;
     while (n < max && s_d.wait_state != 2) {
@@ -166,8 +203,21 @@ int main(int argc, char **argv)
                     (uint64_t)dsp56k_acc(&s_d, 0) & UINT64_C(0xFFFFFFFFFFFFFF),
                     (uint64_t)dsp56k_acc(&s_d, 1) & UINT64_C(0xFFFFFFFFFFFFFF), s_d.sr);
         }
+        uint32_t ill = s_d.illegal_seen, trap = s_d.pending & DSP56K_SRC(DSP56K_VEC_ILLEGAL);
+        uint16_t at = s_d.pc;
+        if (stop_illegal) {
+            memcpy(&s_snap, &s_d, sizeof(s_d));
+        }
         dsp56k_step(&s_d);
         n++;
+        if ((s_d.illegal_seen != ill || (!trap && (s_d.pending & DSP56K_SRC(DSP56K_VEC_ILLEGAL)))) &&
+            illegal_at < 0) {                           /* (an undefined word, or ILLEGAL) */
+            illegal_at = at;
+            if (stop_illegal) {
+                memcpy(&s_d, &s_snap, sizeof(s_d));
+                break;
+            }
+        }
     }
     dsp56k_t *d = &s_d;
     printf("{\"A\":\"%014" PRIX64 "\",\"B\":\"%014" PRIX64 "\"", (uint64_t)dsp56k_acc(d, 0) & UINT64_C(0xFFFFFFFFFFFFFF),
@@ -191,6 +241,41 @@ int main(int argc, char **argv)
             }
         }
     }
+    if (dump_stack) {
+        printf(",\"stack\":[");
+        for (int i = 1; i < 16; i++) {
+            printf("%s[\"%04X\",\"%04X\"]", i > 1 ? "," : "", d->ssh[i], d->ssl[i]);
+        }
+        printf("]");
+    }
+    if (changed) {
+        static const char names[] = "XYP";
+        const uint32_t *now[3] = { s_x, s_y, s_p }, *was[3] = { s_x0, s_y0, s_p0 };
+        int n = 0;
+        printf(",\"changed\":[");
+        for (int sp = 0; sp < 3; sp++) {
+            for (unsigned a = 0; a < 65536 && n < 64; a++) {
+                if (((now[sp][a] ^ was[sp][a]) & 0xFFFFFF) == 0) {
+                    continue;
+                }
+                bool inside = false;
+                for (int w = 0; w < nwindows && !inside; w++) {
+                    char wsp;
+                    unsigned wa, wn;
+                    if (sscanf(windows[w], "%c:%x:%u", &wsp, &wa, &wn) == 3 && space_of(wsp) == sp &&
+                        a >= wa && a < wa + wn) {
+                        inside = true;
+                    }
+                }
+                if (!inside) {
+                    printf("%s\"%c:%04X\"", n ? "," : "", names[sp], a);
+                    n++;
+                }
+            }
+        }
+        printf("]");
+    }
+    printf(",\"IPR\":\"%04X\",\"BCR\":\"%04X\",\"illegal_at\":%ld", d->ipr, d->bcr, illegal_at);
     printf("}\n");
     return 0;
 }
