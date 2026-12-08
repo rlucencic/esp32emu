@@ -121,7 +121,7 @@ static void test_interrupts(void)
     run_insns(3);
     CHECK("IRQA level: nothing while not asserted", s_d.a.v, 0);
     dsp56k_set_irqa(&s_d, true);
-    run_insns(2);                                       /* (the vector's two words) */
+    run_insns(1);                                       /* (the vector's two words: one step) */
     CHECK("IRQA fast: the vector's ADD ran", dsp56k_acc(&s_d, 0), 0x00010000000000LL);
     CHECK("IRQA fast: back in the program", s_d.pc >= 0x100 && s_d.pc <= 0x101, 1);
     run_insns(3);
@@ -224,9 +224,40 @@ static void test_interrupts(void)
     s_d.sr = 0;
     dsp56k_set_irqa(&s_d, true);
     dsp56k_set_irqb(&s_d, true);
-    dsp56k_step(&s_d);
-    dsp56k_step(&s_d);
+    dsp56k_step(&s_d);                                  /* (the first interrupt's two words) */
     CHECK("priority: IRQB (IPL 2) first", dsp56k_acc(&s_d, 1) != 0 && dsp56k_acc(&s_d, 0) == 0, 1);
+
+    /* the same level: IRQA before IRQB (the order within a level) */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x0C0100);
+    dsp56k_poke(&s_d, DSP56K_P, 0x08, 0x200040);                          /* IRQA: ADD X0,A */
+    dsp56k_poke(&s_d, DSP56K_P, 0x0A, 0x200048);                          /* IRQB: ADD X0,B */
+    s_d.x0 = 0x010000;
+    s_d.ipr = 0x0002 | 0x0010 | 0x0004 | 0x0020;        /* both IPL 1, edge */
+    s_d.sr = 0;
+    dsp56k_set_irqa(&s_d, true);
+    dsp56k_set_irqb(&s_d, true);
+    dsp56k_step(&s_d);
+    CHECK("priority: the same level, IRQA first", dsp56k_acc(&s_d, 0) != 0 && dsp56k_acc(&s_d, 1) == 0, 1);
+
+    /* the IPR changed by the program between interrupts: its new levels count */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x08F4BF);       /* MOVEP #$000008,X:$FFFF: IRQA off, IRQB IPL 0 level */
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x000008);
+    dsp56k_poke(&s_d, DSP56K_P, 0x102, 0x0C0102);       /* JMP $0102 */
+    dsp56k_poke(&s_d, DSP56K_P, 0x08, 0x200040);        /* IRQA: ADD X0,A */
+    dsp56k_poke(&s_d, DSP56K_P, 0x0A, 0x200048);        /* IRQB: ADD X0,B */
+    s_d.x0 = 0x010000;
+    s_d.ipr = 0x0001;                                   /* IRQA IPL 0 level, IRQB off */
+    s_d.sr = 0;
+    dsp56k_set_irqb(&s_d, true);
+    dsp56k_step(&s_d);                                  /* (arbitrated under the old IPR: IRQB asks, off) */
+    CHECK("IPR: IRQB off under the old one", dsp56k_acc(&s_d, 1), 0);
+    dsp56k_set_irqa(&s_d, true);
+    run_insns(6);
+    CHECK("IPR written: IRQB taken, IRQA no longer", dsp56k_acc(&s_d, 1) != 0 && dsp56k_acc(&s_d, 0) == 0, 1);
 }
 
 /* The SCI timer and the SSI [7] */
@@ -360,6 +391,70 @@ static void test_spin(void)
     CHECK("spin: a memory bit's poll runs turn by turn", s_d.clk < t0 + 100 && s_d.pc == 0x100, 1);
 }
 
+/* dsp56k_idle_until(): a machine's waiting loop passes its time at once, at
+ * its first instruction, while A stays as it was; interrupts still taken
+ * and back to it; A changed, the clock reached or a reset ends it */
+static void test_idle(void)
+{
+    /* the loop: NOP; JMP $0100 (any loop: the machine has matched its code) */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x000000);
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x0C0100);
+    dsp56k_set_acc(&s_d, 0, 0x00123456000000LL);
+    uint64_t t0 = s_d.clk;
+    dsp56k_idle_until(&s_d, 0x100, t0 + 5000);
+    int n = steps_to(t0 + 3000);
+    CHECK("idle: to the run's end in one step", n, 1);
+    CHECK("idle: ... at the loop's start", s_d.clk == t0 + 3000 && s_d.pc == 0x100, 1);
+    n = steps_to(t0 + 8000);
+    CHECK("idle: to its clock, then the loop runs", s_d.idle_clk == 0 && s_d.clk >= t0 + 8000 && n > 100, 1);
+
+    /* elsewhere in the loop: runs to its start, then waits */
+    fresh(0);
+    s_d.pc = 0x101;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x000000);
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x0C0100);
+    t0 = s_d.clk;
+    dsp56k_idle_until(&s_d, 0x100, t0 + 5000);
+    n = steps_to(t0 + 4000);
+    CHECK("idle: from inside the loop: one turn's end, then waits", n, 2);
+    CHECK("idle: ... to the run's end", s_d.clk == t0 + 4000 && s_d.pc == 0x100, 1);
+
+    /* the SCI timer's fast interrupt (ADD X0,B): taken each tick, back to waiting */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x000000);
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x0C0100);
+    dsp56k_poke(&s_d, DSP56K_P, 0x1C, 0x200048);        /* ADD X0,B */
+    s_d.x0 = 0x010000;
+    s_d.sr = 0;
+    s_d.ipr = 0xC000;
+    s_d.pcc = 0x0003;
+    s_d.sci.sccr = 0x000F;
+    s_d.sci.scr = 0x2000;
+    s_d.next_timer = s_d.clk + 1024;
+    dsp56k_set_acc(&s_d, 0, 0x00123456000000LL);
+    t0 = s_d.clk;
+    dsp56k_idle_until(&s_d, 0x100, t0 + 1000000);
+    n = steps_to(t0 + 1024 * 10 + 100);
+    CHECK("idle: the SCI timer's ten ticks taken", dsp56k_acc(&s_d, 1), 0x000A0000000000LL);
+    CHECK("idle: ... in few steps, still waiting", n < 40 && s_d.idle_clk != 0 && s_d.pc == 0x100, 1);
+    CHECK("idle: ... A as it was", dsp56k_acc(&s_d, 0), 0x00123456000000LL);
+
+    /* a handler that changes A (ADD X0,A): the wait ends, the loop runs */
+    dsp56k_poke(&s_d, DSP56K_P, 0x1C, 0x200040);        /* ADD X0,A */
+    t0 = s_d.clk;
+    n = steps_to(t0 + 1024 * 2 + 100);
+    CHECK("idle: A changed by an interrupt: the loop runs turn by turn", s_d.idle_clk == 0 && n > 100, 1);
+
+    /* a reset ends it */
+    fresh(0);
+    dsp56k_idle_until(&s_d, 0x100, s_d.clk + 5000);
+    dsp56k_set_reset(&s_d, true, 0);
+    CHECK("idle: a reset ends it", s_d.idle_clk, 0);
+}
+
 /* The ROMs: the transcription's own checks (dsp56k_rom.c) */
 static void test_roms(void)
 {
@@ -382,6 +477,7 @@ int main(void)
     test_interrupts();
     test_peripherals();
     test_spin();
+    test_idle();
     printf("cases: %d checks, %d failed\n", s_checks, s_fail);
     return s_fail ? 1 : 0;
 }

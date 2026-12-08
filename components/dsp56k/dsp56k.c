@@ -1314,40 +1314,56 @@ static uint32_t requests(const dsp56k_t *d)
     return r;
 }
 
-/* Arbitration [6.2]: the source to take now, or -1 */
-static int arbitrate(const dsp56k_t *d)
+/* Arbitration [6.2]: the source to take now, or -1. Level 3's first, then
+ * the highest level at or above SR's mask with a request, the first of its
+ * sources in the order below (the sources of each level kept for the IPR:
+ * this runs before nearly every instruction) */
+static const int8_t s_order[] = { SRC_IRQA, SRC_IRQB, SRC_HOST_CMD, SRC_HOST_RX, SRC_HOST_TX,
+                                  SRC_SSI_RXE, SRC_SSI_RX, SRC_SSI_TXE, SRC_SSI_TX,
+                                  SRC_SCI_RXE, SRC_SCI_RX, SRC_SCI_TX, SRC_SCI_IDLE, SRC_SCI_TIMER };
+#define LEVEL3_SOURCES ((1u << SRC_ILLEGAL) | (1u << SRC_NMI) | (1u << SRC_STACK) | (1u << SRC_TRACE) | \
+                        (1u << SRC_SWI))
+
+static void levels(dsp56k_t *d)
+{
+    d->lvl[0] = d->lvl[1] = d->lvl[2] = 0;
+    for (unsigned i = 0; i < sizeof(s_order); i++) {
+        unsigned ipl = ipl_of(d, s_order[i]);
+        if (ipl <= 2) {
+            d->lvl[ipl] |= 1u << s_order[i];
+        }
+    }
+    d->lvl_ipr = d->ipr;
+}
+
+static int arbitrate(dsp56k_t *d)
 {
     uint32_t r = requests(d);
     if (!r) {
         return -1;
     }
-    static const int8_t level3[] = { SRC_ILLEGAL, SRC_NMI, SRC_STACK, SRC_TRACE, SRC_SWI };
-    for (unsigned i = 0; i < sizeof(level3); i++) {
-        if (r & (1u << level3[i])) {
-            return level3[i];
+    if (r & LEVEL3_SOURCES) {
+        static const int8_t level3[] = { SRC_ILLEGAL, SRC_NMI, SRC_STACK, SRC_TRACE, SRC_SWI };
+        for (unsigned i = 0; i < sizeof(level3); i++) {
+            if (r & (1u << level3[i])) {
+                return level3[i];
+            }
         }
     }
-    static const int8_t order[] = { SRC_IRQA, SRC_IRQB, SRC_HOST_CMD, SRC_HOST_RX, SRC_HOST_TX,
-                                    SRC_SSI_RXE, SRC_SSI_RX, SRC_SSI_TXE, SRC_SSI_TX,
-                                    SRC_SCI_RXE, SRC_SCI_RX, SRC_SCI_TX, SRC_SCI_IDLE, SRC_SCI_TIMER };
-    unsigned mask = (d->sr >> 8) & 3;
-    int best = -1;
-    unsigned best_ipl = 0;
-    for (unsigned i = 0; i < sizeof(order); i++) {
-        int s = order[i];
-        if (!(r & (1u << s))) {
-            continue;
-        }
-        unsigned ipl = ipl_of(d, s);
-        if (ipl > 2 || ipl < mask) {
-            continue;
-        }
-        if (best < 0 || ipl > best_ipl) {
-            best = s;
-            best_ipl = ipl;
+    if (d->lvl_ipr != d->ipr) {
+        levels(d);
+    }
+    for (int l = 2; l >= (int)((d->sr >> 8) & 3); l--) {
+        uint32_t c = r & d->lvl[l];
+        if (c) {
+            for (unsigned i = 0;; i++) {
+                if (c & (1u << s_order[i])) {
+                    return s_order[i];
+                }
+            }
         }
     }
-    return best;
+    return -1;
 }
 
 /* Start an interrupt's vector words: the PC frozen, its two words next */
@@ -1803,6 +1819,7 @@ void dsp56k_set_reset(dsp56k_t *d, bool asserted, int mode_pins)
         d->in_vector = 0;
         d->wait_state = 0;
         d->pending = 0;
+        d->idle_clk = 0;
         d->omr_data_delay = d->omr_fetch_delay = 0;
         d->bcr = 0xFFFF;                                /* (port A: 15 wait states everywhere) */
         for (int i = 0; i < 4; i++) {
@@ -2346,6 +2363,7 @@ DSP56K_HOT int dsp56k_step(dsp56k_t *d)
         return 0;
     }
     uint64_t start = d->clk;
+again:
     if (d->omr_data_delay && --d->omr_data_delay == 0) {
         build_pages(d, true, false);
     }
@@ -2366,6 +2384,20 @@ DSP56K_HOT int dsp56k_step(dsp56k_t *d)
             }
             d->clk = to > d->clk ? to : d->clk + 2;
             return (int)(d->clk - start);
+        } else if (d->idle_clk && d->pc == d->idle_pc) {
+            /* a machine's waiting loop (dsp56k_idle_until()): its turns pass */
+            if (d->clk >= d->idle_clk || d->a.v != d->idle_a) {
+                d->idle_clk = 0;                        /* reached, or A changed: the loop runs */
+            } else {
+                uint64_t to = d->until < d->idle_clk ? d->until : d->idle_clk;
+                if (d->next_timer < to) {
+                    to = d->next_timer;
+                }
+                if (to > d->clk) {
+                    d->clk = to;
+                    return (int)(d->clk - start);
+                }
+            }
         }
     }
     uint16_t at = d->pc;
@@ -2417,6 +2449,9 @@ DSP56K_HOT int dsp56k_step(dsp56k_t *d)
     }
     if ((d->sr & DSP56K_T) && !vec_word) {
         d->pending |= 1u << SRC_TRACE;
+    }
+    if (d->in_vector == 2) {
+        goto again;                                     /* (a fast interrupt's second word: nothing between) */
     }
     return (int)(d->clk - start);
 }

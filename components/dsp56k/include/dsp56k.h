@@ -205,6 +205,8 @@ struct dsp56k {
     uint16_t vec_return;            /* the interrupted program's next instruction */
     uint8_t vec_ipl;                /* its level (3: non-maskable) */
     bool vec_long;                  /* a JSR in the vector made it a long interrupt */
+    uint16_t lvl_ipr;               /* the IPR lvl[] was worked out for (arbitration) */
+    uint32_t lvl[3];                /* the maskable sources at levels 0-2 under that IPR */
 
     /* ---- Time ---- */
     uint64_t clk;                   /* oscillator clocks since power-on */
@@ -213,6 +215,10 @@ struct dsp56k {
     uint32_t wait;                  /* bus callbacks: extra clocks for the access (the WT pin) */
     bool spin;                      /* the instruction jumped to itself polling an on-chip register (or
                                        JMP *): nothing changes before the next event, its time passes */
+    uint64_t idle_clk;              /* dsp56k_idle_until(): the machine's loop at idle_pc waits until
+                                       then while A is idle_a (0: no such loop) */
+    int64_t idle_a;
+    uint16_t idle_pc;
     uint32_t cyc;                   /* the instruction being run: its clocks so far */
     uint8_t ws[4];                  /* the BCR's wait states: X, Y, P, I/O */
     uint8_t scale;                  /* SR's S1:S0 (0 none, 1 down, 2 up, 3 reserved: as none) */
@@ -288,8 +294,29 @@ void dsp56k_set_reset(dsp56k_t *d, bool asserted, int mode_pins);
  */
 void dsp56k_run(dsp56k_t *d);
 
-/* One instruction (with a REP, the whole repeat; or a wait); its clocks */
+/* One instruction (with a REP, the whole repeat; a fast interrupt's two
+ * words; or a wait); its clocks */
 int dsp56k_step(dsp56k_t *d);
+
+/* A machine's word on a loop whose code it has matched (from a bus callback
+ * as the loop reads the machine's counter, or between runs): the loop
+ * starting at P:pc does nothing but wait for that counter to pass a value
+ * worked out from accumulator A, and the machine knows the clock it will:
+ * clk. Whenever the core is at pc between instructions with A unchanged,
+ * nothing to take and clk not reached, the time passes at once (to clk,
+ * the run's end or the SCI timer: whole turns of the loop, not run).
+ * Interrupts are taken as usual and return to pc, where the wait goes on;
+ * a change to A, reaching clk, or a reset ends it, and the loop runs again
+ * (its next read lets the machine say it again). Esp32sgi's Indigo: the
+ * 1 ms round of IRIX's hdsp.lod polling HPC1.5's COUNTER, 6 instructions
+ * every SSI word otherwise (most of what the DSP runs while IRIX idles).
+ */
+static inline void dsp56k_idle_until(dsp56k_t *d, uint16_t pc, uint64_t clk)
+{
+    d->idle_pc = pc;
+    d->idle_clk = clk;
+    d->idle_a = d->a.v;
+}
 
 /* From bus callbacks during dsp56k_run(): stop after this instruction */
 static inline void dsp56k_end_run(dsp56k_t *d)
