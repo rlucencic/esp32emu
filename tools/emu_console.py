@@ -13,7 +13,8 @@
                                            presenter, WiFi, ...): N samples at 20 kHz
                                            (default 8000, up to 32000), the TOP
                                            functions (default 25), by the build's ELF
-                                           and the chip's ROM ELF (its toolchain's nm)
+                                           and the chip's ROM (its toolchain's nm; the
+                                           Tab5's ROM by rom/esp32p4_rev100_rom.txt)
 """
 import base64
 import bisect
@@ -171,16 +172,39 @@ def rom_elf(elf):
     return found[-1] if chip and found else None
 
 
-def profile(port, elf, samples, top, core=1):
+# The Tab5's P4 (v1.0) has a ROM of its own, not the rev0 image above: its
+# functions from its jump table (rom_map.py, rom/esp32p4_rev100_rom.txt)
+P4_ROM_MAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rom", "esp32p4_rev100_rom.txt")
+
+
+def rom_syms(elf):
+    """The ROM's functions as (start, size, name): the P4's from P4_ROM_MAP, else the ROM's ELF"""
+    with open(elf, "rb") as f:
+        machine = int.from_bytes(f.read(20)[18:20], "little")
+    if machine == 243 and os.path.exists(P4_ROM_MAP):
+        starts = []
+        for line in open(P4_ROM_MAP):
+            addr, name = line.split()
+            starts.append((int(addr, 16), name))
+        return [(a, (starts[i + 1][0] if i + 1 < len(starts) else a + 0x1000) - a, name)
+                for i, (a, name) in enumerate(starts)]
+    path = rom_elf(elf)
+    return elf_syms(elf, path) if path else []
+
+
+def elf_syms(elf, path):
+    """An ELF's functions as (start, size, name)"""
     syms = []
-    for path in (elf, rom_elf(elf)):
-        if path is None:
-            continue
-        out = subprocess.run([find_nm(elf), "-S", "--defined-only", path], capture_output=True, text=True).stdout
-        for line in out.splitlines():
-            f = line.split()
-            if len(f) == 4 and f[2].lower() in "tw":
-                syms.append((int(f[0], 16), int(f[1], 16), f[3]))
+    out = subprocess.run([find_nm(elf), "-S", "--defined-only", path], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) == 4 and f[2].lower() in "tw":
+            syms.append((int(f[0], 16), int(f[1], 16), f[3]))
+    return syms
+
+
+def profile(port, elf, samples, top, core=1):
+    syms = elf_syms(elf, elf) + rom_syms(elf)
     syms.sort()
     starts = [s[0] for s in syms]
     port.reset_input_buffer()

@@ -298,7 +298,8 @@ core 1 from 64% to 44% at the BASIC prompt); `linker.lf` keeps its jump table in
 | `boards/m5stack_tab5/sdkconfig.defaults` | The Tab5's settings (PSRAM, esp_hosted SDIO pins, NimBLE over VHCI, fonts, speaker on) |
 | `boards/matouch_120mhz/sdkconfig.defaults` | The MaTouch's flash and PSRAM at 120 MHz (the flash's High Performance Mode, a DC-aware bootloader), taken by the projects PSRAM holds back: the ST, PC, IIgs |
 | `components/emu/json.c` | Small JSON builder for the web API |
-| `tools/emu_console.py` | Console client (run with the IDF venv's Python, `-I`); `profile ELF [N [TOP [CORE]]]` runs `p` and names the hottest functions (the ROM's too, from the chip's ROM ELF; a static name in several files gets its file) |
+| `tools/emu_console.py` | Console client (run with the IDF venv's Python, `-I`); `profile ELF [N [TOP [CORE]]]` runs `p` and names the hottest functions (the ROM's too: the S3's from its ROM ELF, the Tab5's P4 from `tools/rom/esp32p4_rev100_rom.txt`; a static name in several files gets its file) |
+| `tools/rom_map.py`, `tools/rom/` | The P4's ROM functions where a chip's own ROM has them (`rom_map.py ROM.bin ROM_ELF`): its jump table (`__call_<name>`, the addresses ESP-IDF's rom.ld files use) read from the chip's ROM, dumped over the board's USB JTAG by OpenOCD with the machine running (the command in the script). `esp32p4_rev100_rom.txt` is the Tab5's v1.0 (see the lessons) |
 | `tools/disk_api_check.py` | The web API's disk operations on a board in whatever state it is (`--state setup\|running\|paused`): `/api/info`, `/api/status`, `/api/disks` parse and agree, an empty drive's eject and a missing name's insert (409 while paused), `--new` every blank size `/api/info` offers (made, listed, deleted), `--unavailable` sizes refused with its reason, `--upload-mb N` an upload (by curl) under polling every 0.2 s, downloaded back and compared; it deletes only what it made |
 | `tools/sd_soak.py` | SD reliability under load: `--boots N` restarts of a board (the MaTouch by opening its UART, the Tab5 by esptool's watchdog reset), each with the machine started (`--start`), console lines typed (`--type`, the console's T: a disk-heavy loop) and for `--minutes` uploads of `--upload-mb` random bytes downloaded back and compared, `/api/status` every second (the internal and DMA heap's lows, the uptime: a drop is an unexpected restart); `--before` console lines just before the transfers (e.g. `h 1`), `--stop` lines after; a JSON line a boot (`--log`), a table, `--console FILE` everything the console printed |
 | `tools/heap_decode.py` | The console's `h` output (`HEAPGRP` lines) with the callers named through addr2line: `heap_decode.py CONSOLE.txt ELF ADDR2LINE` |
@@ -581,6 +582,19 @@ boards send none of them and their page reads as before.
   arbitration done twice. esp32sgi's console `D` prints RISC-V instructions
   a DSP instruction. Measure on the board: the PC's profile pointed
   elsewhere.
+- **The Tab5's ROM isn't the one ESP-IDF ships an ELF for** (2026-12-08):
+  esp-rom-elfs has the P4's rev0 and rev300 images; the Tab5's v1.0 chip
+  (read over its USB JTAG) matches neither, only the jump table at the
+  ROM's start stays put. Named by rev0's symbols, its `ets_delay_us`
+  (ESP-IDF's SD driver polling the card after a write) showed as
+  `ets_ds_enable`, 3-15% of core 1, which made no sense and sent the
+  search elsewhere; two of the sampled addresses fell mid-instruction in
+  rev0's code. The profiler names the P4's ROM from its jump table now
+  (`tools/rom_map.py`). A sample in a function that couldn't be running
+  says the names are wrong, not the code. Sampling core 1's PC and return
+  address through OpenOCD (halting the cores ~2,500 times in 20 s) found
+  a caller the profiler can't show, but made the panel flash while it
+  ran: not while the user is watching.
 - **Handing work to the other core: spin before blocking** (2026-12-08,
   esp32sgi's DSP56001 on core 0 while the MIPS runs on core 1): a FreeRTOS
   task notification and the wake that follows cost ~10 us on each side,
