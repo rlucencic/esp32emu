@@ -7,7 +7,7 @@
 # before, went to flash as the instructions' code was inlined into them.
 # A machine maps them noflash in a fragment of its own only if its profile
 # says so
-idf_component_register(SRCS "dsp56k.c" "dsp56k_dis.c" "dsp56k_rom.c"
+idf_component_register(SRCS "dsp56k.c" "dsp56k_dis.c" "dsp56k_rom.c" "dsp56k_bench.c"
                        INCLUDE_DIRS "include")
 
 # Runs in the emulation loop: jump tables for the instruction switches (the
