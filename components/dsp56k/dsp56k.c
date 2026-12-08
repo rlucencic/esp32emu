@@ -236,6 +236,18 @@ static inline void mem_write(dsp56k_t *d, int space, uint16_t a, uint32_t v)
     slow_write(d, space, a, v);
 }
 
+/* mem_write() always inline (the decoded forms': GCC called it from them) */
+static inline __attribute__((always_inline)) void mem_write_q(dsp56k_t *d, int space, uint16_t a, uint32_t v)
+{
+    uint32_t *p = d->wpage[space][a >> 8];
+    if (p) {
+        page_waits(d, space, a);
+        p[a & 255] = v & W24;
+        return;
+    }
+    slow_write(d, space, a, v);
+}
+
 static inline uint32_t fetch(dsp56k_t *d, uint16_t a)
 {
     uint32_t *p = d->fpage[a >> 8];
@@ -734,6 +746,7 @@ static __attribute__((noinline)) bool alu(dsp56k_t *d, unsigned op)
     return true;
 }
 
+
 /* The condition codes CCCC [3.6] */
 static bool cond(const dsp56k_t *d, unsigned cc)
 {
@@ -785,7 +798,9 @@ static inline __attribute__((always_inline)) uint16_t agu_update(const dsp56k_t 
     if (m == 0) {                                       /* reverse carry */
         return rev16((uint16_t)(minus ? rev16(r) - rev16(v) : rev16(r) + rev16(v)));
     }
-    uint32_t size = 1u << (32 - __builtin_clz(m)), mask = size - 1, M = (uint32_t)m + 1;
+    uint32_t mask = m;                                  /* 2^k - 1 >= Mn: no clz on the P4 (a ROM call) */
+    mask |= mask >> 1; mask |= mask >> 2; mask |= mask >> 4; mask |= mask >> 8;
+    uint32_t size = mask + 1, M = (uint32_t)m + 1;
     uint32_t low = (r & mask) + (minus ? ((~v & mask) + 1) : (v & mask));
     bool dec = minus ? (int16_t)v >= 0 : (int16_t)v < 0;
     uint32_t t = (uint32_t)r + (minus ? (uint32_t)-v : v);
@@ -875,6 +890,7 @@ static uint32_t reg_read(dsp56k_t *d, unsigned code)
     }
 }
 
+
 static void reg_write(dsp56k_t *d, unsigned code, uint32_t v)
 {
     v &= W24;
@@ -913,6 +929,7 @@ static void reg_write(dsp56k_t *d, unsigned code, uint32_t v)
         break;
     }
 }
+
 
 /* The data ALU's registers take a short immediate (I: moves) as a
  * fraction in the MS byte; the others as an integer [4.2] */
@@ -1421,14 +1438,14 @@ static int arbitrate(dsp56k_t *d)
     return -1;
 }
 
+
 /* Start an interrupt's vector words: the PC frozen, its two words next */
 static void take_interrupt(dsp56k_t *d, int src)
 {
     uint16_t vec = src == SRC_HOST_CMD ? (uint16_t)((d->hi.cvr & 0x1F) * 2) : (uint16_t)(src * 2);
-    d->vec_ipl = (uint8_t)(src == SRC_HOST_CMD ? ipl_of(d, src) : ipl_of(d, src));
-    if (d->vec_ipl > 3) {
-        d->vec_ipl = 3;
-    }
+    uint32_t bit = 1u << src;                           /* (its level: arbitrate()'s masks, fresh for a
+                                                           maskable source; level 3's are in none) */
+    d->vec_ipl = (uint8_t)((d->lvl[2] & bit) ? 2 : (d->lvl[1] & bit) ? 1 : (d->lvl[0] & bit) ? 0 : 3);
     /* acknowledge-cleared sources [6.3 (6)] */
     d->pending &= ~(1u << src);
     if (src == SRC_HOST_CMD) {
@@ -1445,6 +1462,7 @@ static void take_interrupt(dsp56k_t *d, int src)
     d->pc = vec;
     d->wait_state = 0;
 }
+
 
 /* A JSR run as an interrupt's vector word: the long interrupt [6.3 (5)] */
 static void long_interrupt(dsp56k_t *d)
@@ -1674,6 +1692,7 @@ uint32_t dsp56k_ssi_slot(dsp56k_t *d, uint32_t rx, unsigned rx_flags, unsigned *
     return tx;
 }
 
+
 static void sci_reset(dsp56k_t *d)
 {
     d->sci.scr = d->sci.sccr = 0;
@@ -1769,6 +1788,7 @@ static uint32_t periph_read(dsp56k_t *d, uint16_t a)
     }
 }
 
+
 static void periph_write(dsp56k_t *d, uint16_t a, uint32_t v)
 {
     d->attn = true;
@@ -1854,9 +1874,32 @@ static void periph_write(dsp56k_t *d, uint16_t a, uint32_t v)
     }
 }
 
+
 /* ======================================================================
  * Reset
  * ====================================================================== */
+
+/* A decode table afresh: every entry W24 (word $FFFFFF by execute(): a fresh
+ * entry's word that matches runs right, only slower) */
+static void ops_clear(uint32_t *ops, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        ops[i] = W24;
+    }
+}
+
+void dsp56k_set_ops(dsp56k_t *d, uint32_t *ops)
+{
+    if (ops) {
+        ops_clear(ops, DSP56K_OPS_FULL);
+        d->ops = ops;
+        d->ops_mask = DSP56K_OPS_FULL - 1;
+    } else {
+        ops_clear(d->ops_own, DSP56K_OPS);
+        d->ops = d->ops_own;
+        d->ops_mask = DSP56K_OPS - 1;
+    }
+}
 
 void dsp56k_set_bcr(dsp56k_t *d, uint16_t bcr)
 {
@@ -1871,6 +1914,9 @@ void dsp56k_set_bcr(dsp56k_t *d, uint16_t bcr)
 void dsp56k_init(dsp56k_t *d, const dsp56k_bus_t *bus)
 {
     memset(d, 0, sizeof(*d));
+    ops_clear(d->ops_own, DSP56K_OPS);
+    d->ops = d->ops_own;
+    d->ops_mask = DSP56K_OPS - 1;
     if (bus) {
         d->bus = *bus;
     }
@@ -2019,6 +2065,205 @@ static bool loop_count(dsp56k_t *d, uint32_t w, uint32_t *count)
     }
 }
 
+/* NOP, RTI, ILLEGAL, SWI, RTS, RESET, WAIT, STOP, ENDDO, ANDI, ORI (execute()'s and the short way's) */
+static void exec_c0(dsp56k_t *d, uint32_t w)
+{
+    unsigned b19_16 = (w >> 16) & 0xF;
+    (void)b19_16;
+    switch (w) {
+    case 0x000000: return;                          /* NOP */
+    case 0x000004:                                  /* RTI */
+        d->pc = d->ssh[d->sp & 15];
+        set_sr(d, d->ssl[d->sp & 15]);
+        pull(d);
+        jump(d, d->pc);
+        d->cyc += 2;
+        return;
+    case 0x000005: illegal(d); d->illegal_seen--; d->cyc += 6; return;   /* ILLEGAL */
+    case 0x000006: d->pending |= 1u << SRC_SWI; d->attn = true; d->cyc += 6; return;   /* SWI */
+    case 0x00000C:                                  /* RTS */
+        d->pc = d->ssh[d->sp & 15];
+        pull(d);
+        jump(d, d->pc);
+        d->cyc += 2;
+        return;
+    case 0x000084:                                  /* RESET: the peripherals */
+        periph_reset(d);
+        d->cyc += 2;
+        return;
+    case 0x000086: d->wait_state = 1; d->attn = true; return;      /* WAIT */
+    case 0x000087: d->wait_state = 2; d->attn = true; return;      /* STOP */
+    case 0x00008C:                                  /* ENDDO */
+        d->sr = (uint16_t)((d->sr & ~DSP56K_LF) | (d->ssl[d->sp & 15] & DSP56K_LF));
+        pull(d);
+        d->la = d->ssh[d->sp & 15];
+        d->lc = d->ssl[d->sp & 15];
+        pull(d);
+        return;
+    default:
+        break;
+    }
+    if ((w & 0xFF00FC) == 0x0000B8 || (w & 0xFF00FC) == 0x0000F8) {   /* ANDI / ORI */
+        uint8_t i = (uint8_t)(w >> 8);
+        bool or = (w & 0x40) != 0;
+        switch (w & 3) {
+        case 0: set_sr(d, (uint16_t)(or ? d->sr | (unsigned)i << 8 : d->sr & ((unsigned)i << 8 | 0xFF))); return;
+        case 1: set_sr(d, (uint16_t)(or ? d->sr | i : d->sr & (0xFF00u | i))); return;
+        case 2: set_omr(d, (uint8_t)(or ? d->omr | i : d->omr & i)); return;
+        default: break;
+        }
+    }
+    illegal(d);
+    return;
+}
+
+/* MOVEC (execute()'s and the short way's) */
+static void exec_movec(dsp56k_t *d, uint32_t w)
+{
+    unsigned b19_16 = (w >> 16) & 0xF;
+    (void)b19_16;
+    unsigned c = 0x20 | (w & 0x1F);
+    if (!reg_valid(c) || (w & 0x20) == 0) {
+        illegal(d);
+        return;
+    }
+    if (w & 0x80) {                                 /* MOVEC #xx,D1: 101d dddd */
+        if (w & 0x40) {
+            illegal(d);                             /* (111d dddd: reserved) */
+            return;
+        }
+        reg_write(d, c, (w >> 8) & 0xFF);
+        return;
+    }
+    int s = (w >> 6) & 1 ? DSP56K_Y : DSP56K_X;
+    bool write = (w >> 15) & 1, imm = false;
+    uint32_t iv = 0;
+    uint16_t a;
+    if ((w & 0x4000) && ea_reserved((w >> 8) & 0x3F)) {
+        illegal(d);
+        return;
+    }
+    if (w & 0x4000) {
+        a = move_ea(d, (w >> 8) & 0x3F, &imm, &iv);
+    } else {
+        a = (uint16_t)((w >> 8) & 0x3F);
+    }
+    if (write) {
+        reg_write(d, c, imm ? iv : mem_read(d, s, a));
+    } else if (!imm) {
+        mem_write(d, s, a, reg_read(d, c));
+    } else {
+        illegal(d);
+    }
+    return;
+}
+
+/* Bit operations, J*bit, Jcc/JMP/JScc/JSR ea (execute()'s and the short way's) */
+static void exec_bits(dsp56k_t *d, uint32_t w)
+{
+    unsigned b19_16 = (w >> 16) & 0xF;
+    (void)b19_16;
+    bool sub = b19_16 == 0xB;
+    unsigned form = (w >> 14) & 3;
+    if (form == 3 && (w & 0x80)) {                  /* Jcc/JMP/JScc/JSR ea */
+        bool imm;
+        uint32_t iv;
+        if (ea_reserved((w >> 8) & 0x3F)) {
+            illegal(d);
+            return;
+        }
+        uint16_t target = move_ea(d, (w >> 8) & 0x3F, &imm, &iv);
+        if (imm || ((w & 0xF0) != 0x80 && (w & 0xF0) != 0xA0) || ((w & 0xF0) == 0x80 && (w & 0xF))) {
+            illegal(d);
+            return;
+        }
+        d->cyc += 2;
+        if ((w & 0xF0) == 0x80 || cond(d, w & 0xF)) {
+            if (sub) {
+                jsr(d, target);
+            } else {
+                d->spin = (w & 0xF0) == 0x80 && target == (uint16_t)(d->pc - dsp56k_insn_words(w));
+                jump(d, target);
+            }
+        }
+        return;
+    }
+    int space;
+    uint16_t addr;
+    unsigned bit = w & 0x1F;
+    bool jbit = form == 3 ? (w & 0x40) == 0 : (w & 0x80) != 0;
+    if (bit > 23 || (jbit && form == 1 && ((w >> 11) & 7) == 6)) {
+        illegal(d);
+        return;
+    }
+    if (!bit_operand(d, w, &space, &addr)) {
+        illegal(d);
+        return;
+    }
+    uint32_t v = operand_read(d, space, addr);
+    bool was = (v >> bit) & 1;
+    if (jbit) {                                     /* JCLR/JSET/JSCLR/JSSET #n,op,xxxx: the CCR
+                                                       unchanged but L [FM Table A-5] */
+        uint16_t target = (uint16_t)ext_word(d);
+        bool want = (w >> 5) & 1;
+        d->cyc += 2;
+        if (was == want) {
+            if (sub) {
+                jsr(d, target);
+            } else {
+                /* polling an on-chip peripheral's bit in place: it changes only at an event */
+                d->spin = target == (uint16_t)(d->pc - 2) && space == DSP56K_X && addr >= 0xFFC0;
+                jump(d, target);
+            }
+        }
+        return;
+    }
+    /* BCLR (A, bit 5 0) BSET (A, 1) BCHG (B, 0) BTST (B, 1): C the bit before */
+    flag_c(d, was);
+    bool set = (w >> 5) & 1;
+    d->cyc += 2;
+    if (sub && set) {
+        return;                                     /* BTST */
+    }
+    uint32_t nv = sub ? v ^ (1u << bit) : set ? v | (1u << bit) : v & ~(1u << bit);
+    operand_write(d, space, addr, nv);
+    return;
+}
+
+/* JMP / JSR xxx (execute()'s and the short way's) */
+static void exec_jxxx(dsp56k_t *d, uint32_t w)
+{
+    unsigned b19_16 = (w >> 16) & 0xF;
+    (void)b19_16;
+    if (w & 0xF000) {
+        illegal(d);
+        return;
+    }
+    d->cyc += 2;
+    if (b19_16 == 0xD) {
+        jsr(d, (uint16_t)(w & 0xFFF));
+    } else {
+        d->spin = (w & 0xFFF) == (uint16_t)(d->pc - 1);    /* JMP *: a program's end */
+        jump(d, (uint16_t)(w & 0xFFF));
+    }
+    return;
+}
+
+/* Jcc / JScc xxx (execute()'s and the short way's) */
+static void exec_jcc(dsp56k_t *d, uint32_t w)
+{
+    unsigned b19_16 = (w >> 16) & 0xF;
+    (void)b19_16;
+    d->cyc += 2;
+    if (cond(d, (w >> 12) & 0xF)) {
+        if (b19_16 == 0xF) {
+            jsr(d, (uint16_t)(w & 0xFFF));
+        } else {
+            jump(d, (uint16_t)(w & 0xFFF));
+        }
+    }
+}
+
 /* One instruction word w at d->pc - 1 (the PC already past it) */
 static void execute(dsp56k_t *d, uint32_t w)
 {
@@ -2041,50 +2286,7 @@ static void execute(dsp56k_t *d, uint32_t w)
     unsigned b19_16 = (w >> 16) & 0xF;
     switch (b19_16) {
     case 0x0:
-        switch (w) {
-        case 0x000000: return;                          /* NOP */
-        case 0x000004:                                  /* RTI */
-            d->pc = d->ssh[d->sp & 15];
-            set_sr(d, d->ssl[d->sp & 15]);
-            pull(d);
-            jump(d, d->pc);
-            d->cyc += 2;
-            return;
-        case 0x000005: illegal(d); d->illegal_seen--; d->cyc += 6; return;   /* ILLEGAL */
-        case 0x000006: d->pending |= 1u << SRC_SWI; d->attn = true; d->cyc += 6; return;   /* SWI */
-        case 0x00000C:                                  /* RTS */
-            d->pc = d->ssh[d->sp & 15];
-            pull(d);
-            jump(d, d->pc);
-            d->cyc += 2;
-            return;
-        case 0x000084:                                  /* RESET: the peripherals */
-            periph_reset(d);
-            d->cyc += 2;
-            return;
-        case 0x000086: d->wait_state = 1; d->attn = true; return;      /* WAIT */
-        case 0x000087: d->wait_state = 2; d->attn = true; return;      /* STOP */
-        case 0x00008C:                                  /* ENDDO */
-            d->sr = (uint16_t)((d->sr & ~DSP56K_LF) | (d->ssl[d->sp & 15] & DSP56K_LF));
-            pull(d);
-            d->la = d->ssh[d->sp & 15];
-            d->lc = d->ssl[d->sp & 15];
-            pull(d);
-            return;
-        default:
-            break;
-        }
-        if ((w & 0xFF00FC) == 0x0000B8 || (w & 0xFF00FC) == 0x0000F8) {   /* ANDI / ORI */
-            uint8_t i = (uint8_t)(w >> 8);
-            bool or = (w & 0x40) != 0;
-            switch (w & 3) {
-            case 0: set_sr(d, (uint16_t)(or ? d->sr | (unsigned)i << 8 : d->sr & ((unsigned)i << 8 | 0xFF))); return;
-            case 1: set_sr(d, (uint16_t)(or ? d->sr | i : d->sr & (0xFF00u | i))); return;
-            case 2: set_omr(d, (uint8_t)(or ? d->omr | i : d->omr & i)); return;
-            default: break;
-            }
-        }
-        illegal(d);
+        exec_c0(d, w);
         return;
     case 0x1:
         if ((w & 0xFFFFC7) == 0x018040) {               /* DIV S,D */
@@ -2181,42 +2383,9 @@ static void execute(dsp56k_t *d, uint32_t w)
         }
         illegal(d);
         return;
-    case 0x5: {                                         /* MOVEC */
-        unsigned c = 0x20 | (w & 0x1F);
-        if (!reg_valid(c) || (w & 0x20) == 0) {
-            illegal(d);
-            return;
-        }
-        if (w & 0x80) {                                 /* MOVEC #xx,D1: 101d dddd */
-            if (w & 0x40) {
-                illegal(d);                             /* (111d dddd: reserved) */
-                return;
-            }
-            reg_write(d, c, (w >> 8) & 0xFF);
-            return;
-        }
-        int s = (w >> 6) & 1 ? DSP56K_Y : DSP56K_X;
-        bool write = (w >> 15) & 1, imm = false;
-        uint32_t iv = 0;
-        uint16_t a;
-        if ((w & 0x4000) && ea_reserved((w >> 8) & 0x3F)) {
-            illegal(d);
-            return;
-        }
-        if (w & 0x4000) {
-            a = move_ea(d, (w >> 8) & 0x3F, &imm, &iv);
-        } else {
-            a = (uint16_t)((w >> 8) & 0x3F);
-        }
-        if (write) {
-            reg_write(d, c, imm ? iv : mem_read(d, s, a));
-        } else if (!imm) {
-            mem_write(d, s, a, reg_read(d, c));
-        } else {
-            illegal(d);
-        }
+    case 0x5:
+        exec_movec(d, w);
         return;
-    }
     case 0x6: {                                         /* DO / REP */
         uint32_t count;
         bool rep = (w & 0x20) != 0;
@@ -2319,99 +2488,17 @@ static void execute(dsp56k_t *d, uint32_t w)
         d->cyc += ms == DSP56K_P ? 4 : 2;
         return;
     }
-    case 0xA: case 0xB: {                               /* bit ops, J*bit, Jcc/JMP/JScc/JSR ea */
-        bool sub = b19_16 == 0xB;
-        unsigned form = (w >> 14) & 3;
-        if (form == 3 && (w & 0x80)) {                  /* Jcc/JMP/JScc/JSR ea */
-            bool imm;
-            uint32_t iv;
-            if (ea_reserved((w >> 8) & 0x3F)) {
-                illegal(d);
-                return;
-            }
-            uint16_t target = move_ea(d, (w >> 8) & 0x3F, &imm, &iv);
-            if (imm || ((w & 0xF0) != 0x80 && (w & 0xF0) != 0xA0) || ((w & 0xF0) == 0x80 && (w & 0xF))) {
-                illegal(d);
-                return;
-            }
-            d->cyc += 2;
-            if ((w & 0xF0) == 0x80 || cond(d, w & 0xF)) {
-                if (sub) {
-                    jsr(d, target);
-                } else {
-                    d->spin = (w & 0xF0) == 0x80 && target == (uint16_t)(d->pc - dsp56k_insn_words(w));
-                    jump(d, target);
-                }
-            }
-            return;
-        }
-        int space;
-        uint16_t addr;
-        unsigned bit = w & 0x1F;
-        bool jbit = form == 3 ? (w & 0x40) == 0 : (w & 0x80) != 0;
-        if (bit > 23 || (jbit && form == 1 && ((w >> 11) & 7) == 6)) {
-            illegal(d);
-            return;
-        }
-        if (!bit_operand(d, w, &space, &addr)) {
-            illegal(d);
-            return;
-        }
-        uint32_t v = operand_read(d, space, addr);
-        bool was = (v >> bit) & 1;
-        if (jbit) {                                     /* JCLR/JSET/JSCLR/JSSET #n,op,xxxx: the CCR
-                                                           unchanged but L [FM Table A-5] */
-            uint16_t target = (uint16_t)ext_word(d);
-            bool want = (w >> 5) & 1;
-            d->cyc += 2;
-            if (was == want) {
-                if (sub) {
-                    jsr(d, target);
-                } else {
-                    /* polling an on-chip peripheral's bit in place: it changes only at an event */
-                    d->spin = target == (uint16_t)(d->pc - 2) && space == DSP56K_X && addr >= 0xFFC0;
-                    jump(d, target);
-                }
-            }
-            return;
-        }
-        /* BCLR (A, bit 5 0) BSET (A, 1) BCHG (B, 0) BTST (B, 1): C the bit before */
-        flag_c(d, was);
-        bool set = (w >> 5) & 1;
-        d->cyc += 2;
-        if (sub && set) {
-            return;                                     /* BTST */
-        }
-        uint32_t nv = sub ? v ^ (1u << bit) : set ? v | (1u << bit) : v & ~(1u << bit);
-        operand_write(d, space, addr, nv);
+    case 0xA: case 0xB:
+        exec_bits(d, w);
+        return;
+    case 0xC: case 0xD:
+        exec_jxxx(d, w);
+        return;
+    default:
+        exec_jcc(d, w);
         return;
     }
-    case 0xC: case 0xD: {                               /* JMP / JSR xxx */
-        if (w & 0xF000) {
-            illegal(d);
-            return;
-        }
-        d->cyc += 2;
-        if (b19_16 == 0xD) {
-            jsr(d, (uint16_t)(w & 0xFFF));
-        } else {
-            d->spin = (w & 0xFFF) == (uint16_t)(d->pc - 1);    /* JMP *: a program's end */
-            jump(d, (uint16_t)(w & 0xFFF));
-        }
-        return;
-    }
-    default: {                                          /* Jcc / JScc xxx */
-        d->cyc += 2;
-        if (cond(d, (w >> 12) & 0xF)) {
-            if (b19_16 == 0xF) {
-                jsr(d, (uint16_t)(w & 0xFFF));
-            } else {
-                jump(d, (uint16_t)(w & 0xFFF));
-            }
-        }
-        return;
-    }
-    }
+
 }
 
 /* The loop's end: after the instruction at LA with LF set [4.4 DO] */
@@ -2473,7 +2560,29 @@ static inline void after(dsp56k_t *d, uint16_t at, uint32_t w, uint8_t vec_word)
  * ALU, then the moves' writes
  * ====================================================================== */
 
-enum { H_EXEC, H_NONE, H_IMM, H_REG, H_UPD, H_EA, H_XY, H_L, H_XR, H_MOVEP, H_NOP };
+enum { H_EXEC, H_NONE, H_IMM, H_REG, H_UPD, H_EA, H_XY, H_L, H_XR, H_MOVEP, H_NOP, H_C0, H_MOVEC, H_BITS, H_JXXX,
+       H_JCC,
+       /* H_EA's commonest forms by their own code: register indirect without
+          extra clocks ((Rn)-Nn (Rn)+Nn (Rn)- (Rn)+ (Rn)), absolute (the next
+          word) and short absolute (aa), each to a register (LD) or from one (ST) */
+       H_EAR_LD, H_EAR_ST, H_EAA_LD, H_EAA_ST, H_EAS_LD, H_EAS_ST,
+       /* MOVEP with an on-chip peripheral (X:$FFC0-$FFFF): to or from X:/Y:
+          memory by register indirect without extra clocks (PM), a register (PR) */
+       H_MOVEP_PM, H_MOVEP_PR,
+       /* JCLR/JSET #n on X:/Y: aa, pp or register indirect without extra clocks */
+       H_JBIT,
+       /* MOVEC to or from M0-M7: #xx, aa, absolute, immediate or register
+          indirect without extra clocks */
+       H_MOVEC_M,
+       /* JMP JSR Jcc JScc to an absolute address or by register indirect
+          without extra clocks */
+       H_JEA };
+
+/* The forms that never jump nor make a long interrupt: the PC just past them */
+#define H_STRAIGHT (1u << H_NONE | 1u << H_IMM | 1u << H_REG | 1u << H_UPD | 1u << H_EA | 1u << H_XY | \
+                    1u << H_L | 1u << H_XR | 1u << H_MOVEP | 1u << H_NOP | 1u << H_EAR_LD | 1u << H_EAR_ST | \
+                    1u << H_EAA_LD | 1u << H_EAA_ST | 1u << H_EAS_LD | 1u << H_EAS_ST | 1u << H_MOVEP_PM | \
+                    1u << H_MOVEP_PR | 1u << H_MOVEC_M)
 
 /* alu()'s reserved operations (it returns false for them) */
 static inline bool alu_valid(unsigned op)
@@ -2492,11 +2601,36 @@ static uint32_t decode(uint32_t w)
     unsigned top = w >> 20, h = H_EXEC;
     if (w == 0) {
         h = H_NOP;
+    } else if (top == 0 && (((w >> 16) & 0xF) <= 0x7 || ((w >> 16) & 0xF) >= 0xA)) {
+        /* (the rest of $00-$0F but MOVEP and class II: execute()'s own cases) */
+        static const uint8_t by_b19_16[16] = { H_C0, H_EXEC, H_EXEC, H_EXEC, H_EXEC, H_MOVEC, H_EXEC, H_EXEC,
+                                               H_EXEC, H_EXEC, H_BITS, H_BITS, H_JXXX, H_JXXX, H_JCC, H_JCC };
+        h = by_b19_16[(w >> 16) & 0xF];
+        unsigned form = (w >> 14) & 3, f6 = (w >> 8) & 0x3F;
+        if (((w >> 16) & 0xF) == 0xA && form != 3 && (w & 0x80) && (w & 0x1F) <= 23 &&
+            (form != 1 || (f6 >> 3) <= 4)) {
+            h = H_JBIT;                                 /* (JCLR/JSET, not JSCLR/JSSET: bits 19-16 $B) */
+        }
+        if ((((w >> 16) & 0xF) == 0xA || ((w >> 16) & 0xF) == 0xB) && form == 3 && (w & 0x80) &&
+            ((w & 0xF0) == 0xA0 || (w & 0xFF) == 0x80) && (f6 == 0x30 || (f6 >> 3) <= 4)) {
+            h = H_JEA;                                  /* (exec_bits()'s first case) */
+        }
+        if (((w >> 16) & 0xF) == 0x5 && (w & 0x3F) >= 0x20 && (w & 0x3F) <= 0x27) {
+            bool ld = (w >> 15) & 1;
+            if ((w & 0x80) ? !(w & 0x40) : !(w & 0x4000) || (f6 >> 3) <= 4 || f6 == 0x30 || (f6 == 0x34 && ld)) {
+                h = H_MOVEC_M;
+            }
+        }
     } else if (top == 0 && ((w >> 16) & 0xE) == 0x8 && (w & 0x4000)) {  /* MOVEP */
         unsigned kind = (w >> 6) & 3, f6 = (w >> 8) & 0x3F;
         bool write = (w >> 15) & 1;
         if (kind == 0 ? reg_valid(f6) : !ea_reserved(f6) && !(f6 == 0x34 && !write)) {
             h = H_MOVEP;
+            if (!(w & 0x10000) && kind >= 2 && (f6 >> 3) <= 4) {
+                h = H_MOVEP_PM;
+            } else if (!(w & 0x10000) && kind == 0) {
+                h = H_MOVEP_PR;
+            }
         }
     } else if (top != 0 && alu_valid(w & 0xFF)) {
         if (top == 2 || top == 3) {
@@ -2530,6 +2664,13 @@ static uint32_t decode(uint32_t w)
             bool write = (w >> 15) & 1, eaf = (w & 0x4000) != 0;
             if (reg_valid(code) && !(eaf && ea_reserved(ea)) && !(eaf && !write && ea == 0x34)) {
                 h = H_EA;
+                if (!eaf) {
+                    h = write ? H_EAS_LD : H_EAS_ST;
+                } else if ((ea >> 3) <= 4) {
+                    h = write ? H_EAR_LD : H_EAR_ST;
+                } else if (ea == 0x30) {
+                    h = write ? H_EAA_LD : H_EAA_ST;
+                }
             }
         } else if (top >= 8) {
             h = H_XY;
@@ -2538,80 +2679,173 @@ static uint32_t decode(uint32_t w)
     return (w & W24) | (uint32_t)h << 24;
 }
 
-static inline unsigned op_index(uint16_t pc)
+static inline unsigned op_index(const dsp56k_t *d, uint16_t pc)
 {
-    return (pc ^ (pc >> 9)) & (DSP56K_OPS - 1);
+    return (pc ^ (pc >> 9)) & d->ops_mask;              /* (with the full table: one entry an address) */
 }
 
-/* The word w at P:at by its decoded form (the PC already past it) */
-static inline __attribute__((always_inline)) void exec_word(dsp56k_t *d, uint16_t at, uint32_t w)
+/* Registers by their 5-bit codes ($04-$1F) with the commonest inline: Rn
+ * and Nn; for writes the accumulators and X0 X1 Y0 Y1 too */
+static inline __attribute__((always_inline)) uint32_t reg_read_q(dsp56k_t *d, unsigned code)
 {
-    uint32_t *e = &d->ops[op_index(at)];
-    if ((*e ^ w) & W24 || !*e) {
-        *e = decode(w);
+    if ((code & 0x30) == 0x10) {
+        return (code & 8) ? d->n[code & 7] : d->r[code & 7];
+    }
+    if ((code & 0x3C) == 0x04) {
+        switch (code & 3) {
+        case 0: return (uint32_t)d->x0 & W24;
+        case 1: return (uint32_t)d->x1 & W24;
+        case 2: return (uint32_t)d->y0 & W24;
+        default: return (uint32_t)d->y1 & W24;
+        }
+    }
+    return reg_read(d, code);
+}
+
+static inline __attribute__((always_inline)) void reg_write_q(dsp56k_t *d, unsigned code, uint32_t v)
+{
+    if ((code & 0x30) == 0x10) {
+        if (code & 8) {
+            d->n[code & 7] = (uint16_t)v;
+        } else {
+            d->r[code & 7] = (uint16_t)v;
+        }
+    } else if ((code & 0x3E) == 0x0E) {
+        int64_t s = align24(sx24(v));
+        if (code & 1) {
+            d->b.v = s;
+        } else {
+            d->a.v = s;
+        }
+    } else if ((code & 0x3C) == 0x04) {
+        int32_t s = sx24(v);
+        switch (code & 3) {
+        case 0: d->x0 = s; break;
+        case 1: d->x1 = s; break;
+        case 2: d->y0 = s; break;
+        default: d->y1 = s; break;
+        }
+    } else {
+        reg_write(d, code, v);
+    }
+}
+
+/* Register indirect MMM 000-100 ((Rn)-Nn (Rn)+Nn (Rn)- (Rn)+ (Rn)): the
+ * address, Rn updated (as ea_addr()) */
+static inline __attribute__((always_inline)) uint16_t ea_rn(dsp56k_t *d, unsigned mmm, unsigned rn)
+{
+    uint16_t a = d->r[rn];
+    if (mmm != 4) {
+        d->r[rn] = agu_update(d, (int)rn, (mmm & 2) ? 1 : d->n[rn], !(mmm & 1));
+    }
+    return a;
+}
+
+/* H_EAR_* H_EAA_* H_EAS_* (h a constant: each its own code) */
+static inline __attribute__((always_inline)) void ea_move(dsp56k_t *d, uint32_t w, unsigned h)
+{
+    unsigned code = ((w >> 17) & 0x18) | ((w >> 16) & 7);
+    int space = (int)((w >> 19) & 1);                   /* (DSP56K_X 0, DSP56K_Y 1) */
+    bool ld = h == H_EAR_LD || h == H_EAA_LD || h == H_EAS_LD;
+    uint32_t v = ld ? 0 : reg_read_q(d, code);          /* (read before Rn's update) */
+    uint16_t a = h <= H_EAR_ST ? ea_rn(d, (w >> 11) & 7, (w >> 8) & 7) :
+                 h <= H_EAA_ST ? (uint16_t)ext_word(d) : (uint16_t)((w >> 8) & 0x3F);
+    if (ld) {
+        v = mem_read(d, space, a);
+    }
+    if (w & 0xFF) {
+        alu(d, w & 0xFF);                               /* ($00: no ALU operation) */
+    }
+    if (ld) {
+        reg_write_q(d, code, v);
+    } else {
+        mem_write_q(d, space, a, v);
+    }
+}
+
+/* The word w by its decoded form (e: its entry in ops; the PC already past
+ * it), with every clock but the 2 each instruction takes (the caller's) */
+static inline __attribute__((always_inline)) void exec_word(dsp56k_t *d, uint32_t *e, uint32_t w)
+{
+    if ((*e ^ w) & W24) {
+        *e = decode(w);                                 /* (a fresh table's entries: W24, by execute()) */
     }
     switch (*e >> 24) {
     case H_NOP:
-        d->cyc += 2;
+        break;
+    case H_C0:
+        exec_c0(d, w);
+        break;
+    case H_MOVEC:
+        exec_movec(d, w);
+        break;
+    case H_BITS:
+        exec_bits(d, w);
+        break;
+    case H_JXXX:
+        exec_jxxx(d, w);
+        break;
+    case H_JCC:
+        exec_jcc(d, w);
         break;
     case H_NONE:
-        d->cyc += 2;
         if (w & 0xFF) {
             alu(d, w & 0xFF);                           /* ($00: no ALU operation) */
         }
         break;
     case H_IMM: {
-        d->cyc += 2;
         unsigned code = (w >> 16) & 0x1F;
         uint32_t i = (w >> 8) & 0xFF;
         if (w & 0xFF) {
             alu(d, w & 0xFF);                           /* ($00: no ALU operation) */
         }
-        reg_write(d, code, fraction_reg(code) ? i << 16 : i);
+        reg_write_q(d, code, fraction_reg(code) ? i << 16 : i);
         break;
     }
     case H_REG: {
-        d->cyc += 2;
-        uint32_t v = reg_read(d, (w >> 13) & 0x1F);
+        uint32_t v = reg_read_q(d, (w >> 13) & 0x1F);
         if (w & 0xFF) {
             alu(d, w & 0xFF);                           /* ($00: no ALU operation) */
         }
-        reg_write(d, (w >> 8) & 0x1F, v);
+        reg_write_q(d, (w >> 8) & 0x1F, v);
         break;
     }
     case H_UPD:
-        d->cyc += 2;
         ea_addr(d, ((w >> 11) & 3) << 3 | ((w >> 8) & 7));
         if (w & 0xFF) {
             alu(d, w & 0xFF);                           /* ($00: no ALU operation) */
         }
         break;
     case H_EA: {
-        d->cyc += 2;
         unsigned ea = (w >> 8) & 0x3F, code = ((w >> 17) & 0x18) | ((w >> 16) & 7);
         int space = (w >> 19) & 1 ? DSP56K_Y : DSP56K_X;
         bool write = (w >> 15) & 1, imm = false;
         uint32_t iv = 0, v = 0;
         bool pre = (w & 0x4000) && (ea >> 3) == 7;
-        uint32_t src = write || pre ? 0 : reg_read(d, code);
+        uint32_t src = write || pre ? 0 : reg_read_q(d, code);
         uint16_t a = (w & 0x4000) ? move_ea(d, ea, &imm, &iv) : (uint16_t)ea;
         if (write) {
             v = imm ? iv : mem_read(d, space, a);
         } else if (pre) {
-            src = reg_read(d, code);
+            src = reg_read_q(d, code);
         }
         if (w & 0xFF) {
             alu(d, w & 0xFF);                           /* ($00: no ALU operation) */
         }
         if (write) {
-            reg_write(d, code, v);
+            reg_write_q(d, code, v);
         } else {
-            mem_write(d, space, a, src);
+            mem_write_q(d, space, a, src);
         }
         break;
     }
+    case H_EAR_LD: ea_move(d, w, H_EAR_LD); break;
+    case H_EAR_ST: ea_move(d, w, H_EAR_ST); break;
+    case H_EAA_LD: ea_move(d, w, H_EAA_LD); break;
+    case H_EAA_ST: ea_move(d, w, H_EAA_ST); break;
+    case H_EAS_LD: ea_move(d, w, H_EAS_LD); break;
+    case H_EAS_ST: ea_move(d, w, H_EAS_ST); break;
     case H_XY: {
-        d->cyc += 2;
         unsigned xrn = (w >> 8) & 7, yrn = ((w >> 13) & 3) | (xrn < 4 ? 4 : 0);
         unsigned xs = (w >> 18) & 3, ys = (w >> 16) & 3;
         unsigned xreg = xs < 2 ? 0x04 + xs : 0x0C + xs, yreg = ys < 2 ? 0x06 + ys : 0x0C + ys;   /* X0 X1 A B, Y0 Y1 A B */
@@ -2621,25 +2855,24 @@ static inline __attribute__((always_inline)) void exec_word(dsp56k_t *d, uint16_
         if (on_port_a(d, DSP56K_X, xa) && on_port_a(d, DSP56K_Y, ya)) {
             d->cyc += 2;                                /* (as execute()) */
         }
-        uint32_t xv = xw ? mem_read(d, DSP56K_X, xa) : reg_read(d, xreg);
-        uint32_t yv = yw ? mem_read(d, DSP56K_Y, ya) : reg_read(d, yreg);
+        uint32_t xv = xw ? mem_read(d, DSP56K_X, xa) : reg_read_q(d, xreg);
+        uint32_t yv = yw ? mem_read(d, DSP56K_Y, ya) : reg_read_q(d, yreg);
         if (w & 0xFF) {
             alu(d, w & 0xFF);                           /* ($00: no ALU operation) */
         }
         if (xw) {
-            reg_write(d, xreg, xv);
+            reg_write_q(d, xreg, xv);
         } else {
-            mem_write(d, DSP56K_X, xa, xv);
+            mem_write_q(d, DSP56K_X, xa, xv);
         }
         if (yw) {
-            reg_write(d, yreg, yv);
+            reg_write_q(d, yreg, yv);
         } else {
-            mem_write(d, DSP56K_Y, ya, yv);
+            mem_write_q(d, DSP56K_Y, ya, yv);
         }
         break;
     }
     case H_L: {
-        d->cyc += 2;
         unsigned ea = (w >> 8) & 0x3F, lll = ((w >> 17) & 4) | ((w >> 16) & 3);
         bool write = (w >> 15) & 1, imm;
         uint32_t iv, hi, lo;
@@ -2659,13 +2892,12 @@ static inline __attribute__((always_inline)) void exec_word(dsp56k_t *d, uint16_
         if (write) {
             l_write(d, lll, hi, lo);
         } else {
-            mem_write(d, DSP56K_X, a, hi);
-            mem_write(d, DSP56K_Y, a, lo);
+            mem_write_q(d, DSP56K_X, a, hi);
+            mem_write_q(d, DSP56K_Y, a, lo);
         }
         break;
     }
     case H_XR: {
-        d->cyc += 2;
         unsigned ea = (w >> 8) & 0x3F;
         bool write = (w >> 15) & 1, imm;
         uint32_t iv, v, sv;
@@ -2686,29 +2918,28 @@ static inline __attribute__((always_inline)) void exec_word(dsp56k_t *d, uint16_
             space = DSP56K_Y;
         }
         a = move_ea(d, ea, &imm, &iv);
-        v = write ? (imm ? iv : mem_read(d, space, a)) : reg_read(d, reg);
+        v = write ? (imm ? iv : mem_read(d, space, a)) : reg_read_q(d, reg);
         if (w & 0xFF) {
             alu(d, w & 0xFF);                           /* ($00: no ALU operation) */
         }
         if (write) {
-            reg_write(d, reg, v);
+            reg_write_q(d, reg, v);
         } else {
-            mem_write(d, space, a, v);
+            mem_write_q(d, space, a, v);
         }
-        reg_write(d, dreg, sv);
+        reg_write_q(d, dreg, sv);
         break;
     }
     case H_MOVEP: {
-        d->cyc += 2;
         int ps = (w >> 16) & 1 ? DSP56K_Y : DSP56K_X;
         uint16_t pp = (uint16_t)(0xFFC0 + (w & 0x3F));
         bool write = (w >> 15) & 1;
         unsigned kind = (w >> 6) & 3, f6 = (w >> 8) & 0x3F;
         if (kind == 0) {                                /* a register */
             if (write) {
-                mem_write(d, ps, pp, reg_read(d, f6));
+                mem_write_q(d, ps, pp, reg_read_q(d, f6));
             } else {
-                reg_write(d, f6, mem_read(d, ps, pp));
+                reg_write_q(d, f6, mem_read(d, ps, pp));
             }
             d->cyc += 2;
             break;
@@ -2718,32 +2949,127 @@ static inline __attribute__((always_inline)) void exec_word(dsp56k_t *d, uint16_
         uint32_t iv;
         uint16_t a = move_ea(d, f6, &imm, &iv);
         if (write) {
-            mem_write(d, ps, pp, imm ? iv : mem_read(d, ms, a));
+            mem_write_q(d, ps, pp, imm ? iv : mem_read(d, ms, a));
         } else {
-            mem_write(d, ms, a, mem_read(d, ps, pp));
+            mem_write_q(d, ms, a, mem_read(d, ps, pp));
         }
         d->cyc += ms == DSP56K_P ? 4 : 2;
         break;
     }
-    default:
+    case H_MOVEP_PM: {                                  /* (as H_MOVEP: X:$FFxx is never a mapped page) */
+        uint16_t pp = (uint16_t)(0xFFC0 + (w & 0x3F));
+        int ms = (w >> 6) & 1 ? DSP56K_Y : DSP56K_X;
+        uint16_t a = ea_rn(d, (w >> 11) & 7, (w >> 8) & 7);
+        if (w & 0x8000) {
+            periph_write(d, pp, mem_read(d, ms, a));
+        } else {
+            mem_write_q(d, ms, a, periph_read(d, pp));
+        }
+        d->cyc += 2;
+        break;
+    }
+    case H_MOVEP_PR: {
+        uint16_t pp = (uint16_t)(0xFFC0 + (w & 0x3F));
+        unsigned f6 = (w >> 8) & 0x3F;
+        if (w & 0x8000) {
+            periph_write(d, pp, reg_read_q(d, f6));
+        } else {
+            reg_write_q(d, f6, periph_read(d, pp));
+        }
+        d->cyc += 2;
+        break;
+    }
+    case H_JBIT: {                                      /* (as exec_bits()) */
+        unsigned form = (w >> 14) & 3, f6 = (w >> 8) & 0x3F;
+        int space = (w >> 6) & 1 ? DSP56K_Y : DSP56K_X;
+        uint16_t addr = form == 0 ? (uint16_t)f6 : form == 2 ? (uint16_t)(0xFFC0 + f6) : ea_rn(d, f6 >> 3, f6 & 7);
+        uint32_t v = mem_read(d, space, addr);
+        uint16_t target = (uint16_t)ext_word(d);
+        d->cyc += 2;
+        if (((v >> (w & 0x1F)) & 1) == ((w >> 5) & 1)) {
+            d->spin = target == (uint16_t)(d->pc - 2) && space == DSP56K_X && addr >= 0xFFC0;
+            jump(d, target);
+        }
+        break;
+    }
+    case H_JEA: {                                       /* (as exec_bits()) */
+        unsigned f6 = (w >> 8) & 0x3F;
+        uint16_t target = f6 == 0x30 ? (uint16_t)ext_word(d) : ea_rn(d, f6 >> 3, f6 & 7);
+        d->cyc += 2;
+        if (!(w & 0x20) || cond(d, w & 0xF)) {          /* (JMP/JSR: $80; Jcc/JScc: $Ac) */
+            if (w & 0x10000) {
+                jsr(d, target);
+            } else {
+                d->spin = !(w & 0x20) && target == (uint16_t)(d->pc - (f6 == 0x30 ? 2 : 1));
+                jump(d, target);
+            }
+        }
+        break;
+    }
+    case H_MOVEC_M: {                                   /* (as exec_movec()) */
+        unsigned mi = w & 7, f6 = (w >> 8) & 0x3F;
+        if (w & 0x80) {                                 /* #xx */
+            d->m[mi] = (uint16_t)((w >> 8) & 0xFF);
+            break;
+        }
+        int space = (w >> 6) & 1 ? DSP56K_Y : DSP56K_X;
+        uint16_t a;
+        if (!(w & 0x4000)) {
+            a = (uint16_t)f6;                           /* aa */
+        } else if (f6 == 0x34) {
+            d->m[mi] = (uint16_t)ext_word(d);           /* #xxxx */
+            break;
+        } else if (f6 == 0x30) {
+            a = (uint16_t)ext_word(d);
+        } else {
+            a = ea_rn(d, f6 >> 3, f6 & 7);
+        }
+        if (w & 0x8000) {
+            d->m[mi] = (uint16_t)mem_read(d, space, a);
+        } else {
+            mem_write_q(d, space, a, d->m[mi]);
+        }
+        break;
+    }
+    case H_EXEC:
+        d->cyc -= 2;                                    /* (execute() counts them) */
         execute(d, w);
         break;
+    default:
+        __builtin_unreachable();                        /* (decode() gives only the H_* above) */
     }
 }
 
-/* One instruction the short way (at the PC; no arbitration, no vector) */
-static inline __attribute__((always_inline)) void run_one(dsp56k_t *d)
+/* An instruction's first word at P:at, d->cyc started with its 2 clocks and
+ * the fetch's wait states */
+static inline __attribute__((always_inline)) uint32_t fetch_first(dsp56k_t *d, uint16_t at)
+{
+    uint32_t *p = d->fpage[at >> 8];
+    if (p) {
+        d->cyc = 2u + d->fws[at >> 8];
+        return p[at & 255];
+    }
+    d->cyc = 2;
+    return slow_read(d, DSP56K_P, at);
+}
+
+/* One instruction the short way (at the PC; no arbitration, no vector), the
+ * clock in clk (d->clk too); ops and mask: d's (the caller's copies). Not
+ * counted in insns: the caller's */
+static inline __attribute__((always_inline)) uint64_t run_one(dsp56k_t *d, uint64_t clk, uint32_t *ops,
+                                                              uint32_t mask)
 {
     uint16_t at = d->pc;
-    d->cyc = 0;
-    uint32_t w = fetch(d, at);
+    uint32_t w = fetch_first(d, at);
     d->pc = (uint16_t)(at + 1);
-    exec_word(d, at, w);
-    d->insns++;
-    d->clk += d->cyc;
+    exec_word(d, &ops[(at ^ (at >> 9)) & mask], w);
+    clk += d->cyc;
+    d->clk = clk;
     if (d->spin || (d->sr & (DSP56K_LF | DSP56K_T))) {
         after(d, at, w, 0);
+        clk = d->clk;                                   /* (a spin's time) */
     }
+    return clk;
 }
 
 /* One step the whole way: OMR's delays, the SCI timer, arbitration, WAIT,
@@ -2813,7 +3139,8 @@ again:
             if (d->reference) {
                 execute(d, w);
             } else {
-                exec_word(d, at, w);
+                d->cyc += 2;
+                exec_word(d, &d->ops[op_index(d, at)], w);
             }
             d->lc = (uint16_t)(n - i - 1);
         }
@@ -2823,7 +3150,8 @@ again:
         if (d->reference) {
             execute(d, w);
         } else {
-            exec_word(d, at, w);
+            d->cyc += 2;
+            exec_word(d, &d->ops[op_index(d, at)], w);
         }
         d->insns++;
     }
@@ -2853,6 +3181,7 @@ again:
     }
     return (int)(d->clk - start);
 }
+
 
 int dsp56k_step(dsp56k_t *d)
 {
@@ -2894,21 +3223,23 @@ static void interrupts(dsp56k_t *d)
         for (;;) {
             uint16_t at = d->pc;
             uint8_t vec_word = d->in_vector;
-            d->cyc = 0;
-            uint32_t w = fetch(d, at);
+            uint32_t w = fetch_first(d, at);
             d->pc = (uint16_t)(at + 1);
-            exec_word(d, at, w);
+            uint32_t *e = &d->ops[op_index(d, at)];
+            exec_word(d, e, w);
             d->insns++;
             d->clk += d->cyc;
             d->spin = false;                            /* (as after(): no spin in a vector) */
-            unsigned k = at & 31;                       /* (as step()) */
-            if (d->vec_w[k] != w || !d->vec_n[k]) {
-                d->vec_w[k] = w;
-                d->vec_n[k] = (uint8_t)dsp56k_insn_words(w);
-            }
-            if (d->vec_long || d->pc != (uint16_t)(at + d->vec_n[k])) {
-                d->in_vector = 0;                       /* long, or a jump: no return here */
-                return;
+            if (!((H_STRAIGHT >> (*e >> 24)) & 1)) {   /* (a word that may jump: as step()) */
+                unsigned k = at & 31;
+                if (d->vec_w[k] != w || !d->vec_n[k]) {
+                    d->vec_w[k] = w;
+                    d->vec_n[k] = (uint8_t)dsp56k_insn_words(w);
+                }
+                if (d->vec_long || d->pc != (uint16_t)(at + d->vec_n[k])) {
+                    d->in_vector = 0;                   /* long, or a jump: no return here */
+                    return;
+                }
             }
             if (vec_word == 1 && d->pc == (uint16_t)(d->vec_addr + 1)) {
                 d->in_vector = 2;                       /* the second word next */
@@ -2932,21 +3263,26 @@ static void interrupts(dsp56k_t *d)
     }
 }
 
+
 /* The short way: instructions while nothing needs the full step, up to the
  * run's end or the SCI timer's tick (attn: the machine's dsp56k_end_run()
  * too) */
 static void run_fast(dsp56k_t *d)
 {
-    uint64_t stop = d->until < d->next_timer ? d->until : d->next_timer;
+    uint64_t stop = d->until < d->next_timer ? d->until : d->next_timer, clk = d->clk;
+    uint32_t *ops = d->ops, mask = d->ops_mask, n = 0;
     do {
-        run_one(d);
-    } while (!d->attn && d->clk < stop);
+        clk = run_one(d, clk, ops, mask);
+        n++;
+    } while (!d->attn && clk < stop);
+    d->insns += n;
 }
 
 int dsp56k_fast_step(dsp56k_t *d)
 {
     uint64_t start = d->clk;
-    run_one(d);
+    run_one(d, start, d->ops, d->ops_mask);
+    d->insns++;
     return (int)(d->clk - start);
 }
 

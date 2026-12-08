@@ -93,9 +93,15 @@ static void state(inst_t *s, uint64_t seed)
     }
     d->pc = (uint16_t)(0x0200 + rnd() % 0x100);
     uint32_t w = rnd() & 0xFFFFFF;
-    if (rnd() % 2) {
+    unsigned kind = rnd() % 8;
+    if (kind < 4) {
         w |= 0x100000 + (rnd() % 15) * 0x100000;        /* (parallel moves more often) */
         w &= 0xFFFFFF;
+    } else if (kind == 4) {
+        w &= 0x0FFFFF;                                  /* (and the rest: MOVEC, MOVEP, the bit instructions) */
+    }
+    if (rnd() % 4 == 0) {                               /* (an absolute or immediate ea: rare at random) */
+        w = (w & ~0x7F00u) | 0x4000u | (rnd() % 2 ? 0x3000u : 0x3400u);
     }
     s->p[d->pc] = w;
     s->p[(uint16_t)(d->pc + 1)] = rnd() % 2 ? rnd() & 0xFFFF : rnd() & 0xFFFFFF;
@@ -121,8 +127,10 @@ static const char *differs(void)
     memset((char *)&b + lo, 0, hi - lo);
     a.attn = b.attn = false;
     a.reference = b.reference = false;                  /* (the reference's own flag) */
-    memset(a.ops, 0, sizeof(a.ops));
-    memset(b.ops, 0, sizeof(b.ops));
+    a.ops = b.ops = NULL;                               /* (the decoded words: each run's own) */
+    a.ops_mask = b.ops_mask = 0;
+    memset(a.ops_own, 0, sizeof(a.ops_own));
+    memset(b.ops_own, 0, sizeof(b.ops_own));
     memset(a.vec_w, 0, sizeof(a.vec_w));
     memset(b.vec_w, 0, sizeof(b.vec_w));
     memset(a.vec_n, 0, sizeof(a.vec_n));
@@ -154,6 +162,8 @@ int main(int argc, char **argv)
     static dsp56k_t pa, pb;                             /* (each core as made: copied back for each word) */
     fresh(&s_a);
     fresh(&s_b);
+    static uint32_t ops[DSP56K_OPS_FULL];
+    dsp56k_set_ops(&s_b.d, ops);                        /* (a machine's full table) */
     pa = s_a.d;
     pb = s_b.d;
     for (long k = 0; k < n; k++) {

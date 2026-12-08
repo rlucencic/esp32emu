@@ -225,8 +225,14 @@ static const char *differs(void)
     memset((char *)&b + lo, 0, hi - lo);
     a.attn = b.attn = false;
     a.reference = b.reference = false;                  /* (the reference's own flag) */
-    memset(a.ops, 0, sizeof(a.ops));                    /* (the short way's decoded words: the run's own) */
-    memset(b.ops, 0, sizeof(b.ops));
+    a.ops = b.ops = NULL;                               /* (the decoded words: each run's own) */
+    a.ops_mask = b.ops_mask = 0;
+    memset(a.ops_own, 0, sizeof(a.ops_own));
+    memset(b.ops_own, 0, sizeof(b.ops_own));
+    memset(a.vec_w, 0, sizeof(a.vec_w));                /* (the vector words' lengths: a cache too) */
+    memset(b.vec_w, 0, sizeof(b.vec_w));
+    memset(a.vec_n, 0, sizeof(a.vec_n));
+    memset(b.vec_n, 0, sizeof(b.vec_n));
     if (tables_stale(&s_b.d)) {
         return "the wait-state tables";
     }
@@ -335,6 +341,10 @@ int main(int argc, char **argv)
         s_a.d.reference = !self;                        /* (execute() and the requests in full: the reference) */
         events(end);
         setup(&s_b, seed);
+        if (seed & 1) {
+            static uint32_t ops[DSP56K_OPS_FULL];
+            dsp56k_set_ops(&s_b.d, ops);                /* (half the runs with a machine's full table) */
+        }
         go(&s_a.d, end, 1);
         go(&s_b.d, end, self);
         const char *why = differs();

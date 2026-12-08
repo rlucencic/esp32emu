@@ -47,14 +47,23 @@
  * delays, trace) only while `attn` says something may need it, which
  * everything that can make an interrupt due or change the mask sets (SR,
  * the peripherals, a pending source, the machine's calls); otherwise words
- * run straight on by their decoded forms: the parallel moves' common forms,
- * MOVEP and NOP by their own code, the rest by the reference's. Interrupts
- * and the idle wait alone take a short path of their own (a fast interrupt's
- * two words by their decoded forms). Wait states and port A by page,
- * worked out when the OMR, BCR or map changes. `reference` (the tests) runs
- * every word by the reference instead: test/runcheck.c compares random
- * programs with outside events both ways, test/insncheck.c each word.
- * dsp56k_bench.h measures the Indigo's two loads.
+ * run straight on by their decoded forms: the parallel moves' common forms
+ * (X:/Y: by register indirect, absolute and short absolute each its own),
+ * MOVEP (to and from an on-chip peripheral its own), JCLR/JSET, JMP/JSR/
+ * Jcc/JScc to an address or by register indirect, MOVEC to and from M0-M7,
+ * NOP, the rest by the reference's. The loop keeps the clock and the
+ * instruction count in registers and the run's fields within the first 2 KB
+ * of dsp56k_t (one load each: run_fast()'s far ones took three); a fresh
+ * decoded-word table holds W24 everywhere (a word that matches runs by the
+ * reference: one compare tells a decoded word). Interrupts and the idle wait
+ * alone take a short path of their own (a fast interrupt's two words by
+ * their decoded forms, a word that can't jump without the length check).
+ * Wait states and port A by page, worked out when the OMR, BCR or map
+ * changes. `reference` (the tests) runs every word by the reference
+ * instead: test/runcheck.c compares random programs with outside events
+ * both ways, test/insncheck.c each word (a quarter of them with an absolute
+ * or immediate effective address: rare at random). dsp56k_bench.h measures
+ * the Indigo's two loads.
  *
  * Peripherals [7]: the host interface (both sides: the DSP's HCR/HSR/HRX/
  * HTX, the host's eight byte registers, host commands, the HREQ pin), the
@@ -136,7 +145,8 @@ enum {
 
 typedef struct dsp56k dsp56k_t;
 
-#define DSP56K_OPS  512                             /* decoded words kept (dsp56k_t.ops) */
+#define DSP56K_OPS  512                             /* decoded words kept in dsp56k_t itself (ops_own) */
+#define DSP56K_OPS_FULL 65536                       /* a machine's table, one a P: address (dsp56k_set_ops()) */
 
 typedef struct {
     /* External memory the page table leaves NULL (24-bit words; addr is the
@@ -216,12 +226,10 @@ struct dsp56k {
     uint16_t vec_return;            /* the interrupted program's next instruction */
     uint8_t vec_ipl;                /* its level (3: non-maskable) */
     bool vec_long;                  /* a JSR in the vector made it a long interrupt */
-    uint32_t ops[DSP56K_OPS];       /* the short way's decoded words: the word | how it runs << 24, by
-                                       address (dsp56k.c's decode(); a different word there: decoded again) */
-    uint32_t vec_w[32];             /* the vector words last run (by address; their lengths in vec_n) */
-    uint8_t vec_n[32];
-    uint16_t lvl_ipr;               /* the IPR lvl[] was worked out for (arbitration) */
-    uint32_t lvl[3];                /* the maskable sources at levels 0-2 under that IPR */
+    uint32_t *ops;                  /* the short way's decoded words: the word | how it runs << 24, by
+                                       address (dsp56k.c's decode(); a different word there: decoded again):
+                                       ops_own, or the machine's (dsp56k_set_ops()) */
+    uint32_t ops_mask;
 
     /* ---- Time ---- */
     uint64_t clk;                   /* oscillator clocks since power-on */
@@ -242,10 +250,6 @@ struct dsp56k {
     uint16_t idle_pc;
     uint32_t cyc;                   /* the instruction being run: its clocks so far */
     uint8_t ws[4];                  /* the BCR's wait states: X, Y, P, I/O (dsp56k_set_bcr()) */
-    uint8_t dws[3][DSP56K_PAGES];   /* a data access's wait states by page for the OMR now (0xFF: Y:$FF00,
-                                       I/O's from $FFC0: worked out), fws the fetches' */
-    uint8_t fws[DSP56K_PAGES];
-    uint8_t pa[3][DSP56K_PAGES];    /* data on port A by page (2: X:$FF00, the peripherals' from $FFC0) */
     uint8_t scale;                  /* SR's S1:S0 (0 none, 1 down, 2 up, 3 reserved: as none) */
     uint32_t insns;                 /* instructions run (statistics) */
     uint32_t illegal_seen;          /* illegal or reserved words run (statistics) */
@@ -274,14 +278,24 @@ struct dsp56k {
         uint16_t srx, stx;
         uint8_t stxa;
     } sci;
+    uint32_t vec_w[32];             /* the vector words last run (by address; their lengths in vec_n) */
+    uint8_t vec_n[32];
+    uint16_t lvl_ipr;               /* the IPR lvl[] was worked out for (arbitration) */
+    uint32_t lvl[3];                /* the maskable sources at levels 0-2 under that IPR */
 
-    /* ---- Memory pages: the ones in use, the machine's map (after the
-     * registers and peripherals: the run's fields near the start) ---- */
+    /* ---- Memory pages: the ones in use, the machine's map. Everything the
+     * run touches comes first, the fetch's and the wait states' tables too:
+     * within the 2 KB a RISC-V load reaches from d in one instruction ---- */
+    uint8_t fws[DSP56K_PAGES];      /* a fetch's wait states by page for the OMR and BCR now */
     uint32_t *fpage[DSP56K_PAGES];          /* program fetches */
+    uint8_t dws[3][DSP56K_PAGES];   /* a data access's (0xFF: Y:$FF00, I/O's from $FFC0: worked out) */
     uint32_t *rpage[3][DSP56K_PAGES];       /* data reads (internal memory, ROMs, external) */
     uint32_t *wpage[3][DSP56K_PAGES];       /* data writes (NULL for the ROMs: dropped) */
+    uint8_t pa[3][DSP56K_PAGES];    /* data on port A by page (2: X:$FF00, the peripherals' from $FFC0) */
     uint32_t *ext[3][DSP56K_PAGES];         /* dsp56k_map(): external memory (NULL: the bus) */
     dsp56k_bus_t bus;
+
+    uint32_t ops_own[DSP56K_OPS];   /* ops when the machine gives none (dsp56k_set_ops()) */
 
     /* ---- On-chip memory ---- */
     uint32_t pram[512];             /* P:$0000-$01FF (modes 0-2) */
@@ -305,6 +319,13 @@ void dsp56k_init(dsp56k_t *d, const dsp56k_bus_t *bus);
  * uint32_t), or back to the bus with host NULL. Pages may alias.
  */
 void dsp56k_map(dsp56k_t *d, int space, uint32_t addr, uint32_t words, uint32_t *host);
+
+/* A table for the decoded words, one a P: address (DSP56K_OPS_FULL words,
+ * the machine's: 256 KB; PSRAM will do). Without one the core keeps 512 in
+ * its own state, shared by address: IRIX's hdsp.lod (P:$D000-$EFFF and the
+ * internal P: RAM) decoded 44% of its words again while it played sound.
+ * After dsp56k_init(); NULL: its own again */
+void dsp56k_set_ops(dsp56k_t *d, uint32_t *ops);
 
 /* The BCR (X:$FFFE), as a write there would set it: its wait states */
 void dsp56k_set_bcr(dsp56k_t *d, uint16_t bcr);
