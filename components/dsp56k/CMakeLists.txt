@@ -1,12 +1,12 @@
 # Motorola DSP56001 core (see include/dsp56k.h): the SGI Indigo's audio DSP,
 # later the Atari Falcon's; platform independent
 # No linker fragment: the code stays in flash (on the Tab5, PSRAM through
-# the caches) but dsp56k_step() and dsp56k_run() (DSP56K_HOT). The whole
-# object (~23 KB) doesn't fit esp32sgi's Tab5 link; its hot functions by
-# name (~19 KB: execute, alu, arbitrate, ...) did, and made no difference:
-# IRIX idle at 73-80% of real time either way, hdsp.lod's idle round
-# being per-step overhead the caches hold (2026-12-08). A machine maps
-# them noflash in a fragment of its own only if its profile says so
+# the caches). Its hot functions in internal RAM made no difference to
+# esp32sgi's Tab5 (IRIX idle at 73-80% of real time either way, 2026-12-08:
+# a small loop the caches hold); dsp56k_step() and dsp56k_run(), there
+# before, went to flash as the instructions' code was inlined into them.
+# A machine maps them noflash in a fragment of its own only if its profile
+# says so
 idf_component_register(SRCS "dsp56k.c" "dsp56k_dis.c" "dsp56k_rom.c"
                        INCLUDE_DIRS "include")
 

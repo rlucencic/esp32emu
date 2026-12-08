@@ -156,11 +156,7 @@ int main(int argc, char **argv)
     dsp56k_map(&s_d, DSP56K_Y, 0, 65536, s_y);
     dsp56k_map(&s_d, DSP56K_P, 0, 65536, s_p);
     dsp56k_set_reset(&s_d, false, mode);
-    s_d.bcr = bcr;
-    s_d.ws[0] = (uint8_t)((bcr >> 12) & 15);
-    s_d.ws[1] = (uint8_t)((bcr >> 8) & 15);
-    s_d.ws[2] = (uint8_t)((bcr >> 4) & 15);
-    s_d.ws[3] = (uint8_t)(bcr & 15);
+    dsp56k_set_bcr(&s_d, bcr);
     if (prog) {
         load(prog);
     }

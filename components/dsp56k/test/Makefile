@@ -1,5 +1,7 @@
 # DSP56001 core tests (dsp56k.h): cases.c (the bootstrap ROM, interrupts,
-# peripherals), programs.py (assembled programs, exact
+# peripherals), runcheck.c (dsp56k_run()'s short way against dsp56k_step():
+# random programs and outside events, the same state), insncheck.c (each
+# word's decoded form against execute(), word by word), programs.py (assembled programs, exact
 # results), roundtrip.py (the decoder and disassembler against a56). a56
 # (Quinn C. Jensen's assembler) is built from its archive by build_a56.sh.
 # diff_sim.py (make diff): random programs against Motorola's SIM56000
@@ -11,11 +13,19 @@ CFLAGS ?= -O2 -g -Wall -Wextra -std=c11
 PYTHON ?= python3
 SRC = ../dsp56k.c ../dsp56k_dis.c ../dsp56k_rom.c
 
-all: build/dsprun build/cases build/a56
+all: build/dsprun build/cases build/runcheck build/insncheck build/a56
 
 build/cases: cases.c $(SRC) ../include/dsp56k.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I../include -o $@ cases.c $(SRC)
+
+build/runcheck: runcheck.c $(SRC) ../include/dsp56k.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -I../include -o $@ runcheck.c $(SRC)
+
+build/insncheck: insncheck.c $(SRC) ../include/dsp56k.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -I../include -o $@ insncheck.c $(SRC)
 
 build/dsprun: dsprun.c $(SRC) ../include/dsp56k.h
 	@mkdir -p build
@@ -26,6 +36,8 @@ build/a56:
 
 test: all
 	./build/cases
+	./build/runcheck
+	./build/insncheck
 	$(PYTHON) -I programs.py
 	$(PYTHON) -I roundtrip.py
 

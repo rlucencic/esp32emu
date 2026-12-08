@@ -36,9 +36,25 @@
  * per space (a host pointer to 256 words, 24 bits used in each uint32_t),
  * NULL to the bus callbacks: I/O (Y:$FFC0-$FFFF on both machines' DSPs) and
  * anything else the machine handles itself. Pages may alias each other (the
- * Indigo's one SRAM is X:, Y: and P: at once): instructions are decoded from
- * memory each time, so a write through any page, a host CPU's write or a DMA
- * into the memory is seen without telling the core.
+ * Indigo's one SRAM is X:, Y: and P: at once): every instruction is fetched
+ * from memory and its decoded form (kept by address, `ops`) used only while
+ * it is the same word, so a write through any page, a host CPU's write or a
+ * DMA into the memory is seen without telling the core.
+ *
+ * Speed (2026-12-08; the Tab5's P4 runs ~0.8 RISC-V instructions a clock
+ * whatever the code's place: what counts is how many): dsp56k_run() takes
+ * the full step (arbitration, vectors, REP, WAIT, the idle wait, OMR's
+ * delays, trace) only while `attn` says something may need it, which
+ * everything that can make an interrupt due or change the mask sets (SR,
+ * the peripherals, a pending source, the machine's calls); otherwise words
+ * run straight on by their decoded forms: the parallel moves' common forms,
+ * MOVEP and NOP by their own code, the rest by the reference's. Interrupts
+ * and the idle wait alone take a short path of their own (a fast interrupt's
+ * two words by their decoded forms). Wait states and port A by page,
+ * worked out when the OMR, BCR or map changes. `reference` (the tests) runs
+ * every word by the reference instead: test/runcheck.c compares random
+ * programs with outside events both ways, test/insncheck.c each word.
+ * dsp56k_bench.h measures the Indigo's two loads.
  *
  * Peripherals [7]: the host interface (both sides: the DSP's HCR/HSR/HRX/
  * HTX, the host's eight byte registers, host commands, the HREQ pin), the
@@ -51,13 +67,6 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-
-#ifdef ESP_PLATFORM
-#include "esp_attr.h"
-#define DSP56K_HOT  IRAM_ATTR
-#else
-#define DSP56K_HOT
-#endif
 
 /* Memory spaces */
 enum { DSP56K_X, DSP56K_Y, DSP56K_P };
@@ -126,6 +135,8 @@ enum {
 };
 
 typedef struct dsp56k dsp56k_t;
+
+#define DSP56K_OPS  512                             /* decoded words kept (dsp56k_t.ops) */
 
 typedef struct {
     /* External memory the page table leaves NULL (24-bit words; addr is the
@@ -205,6 +216,10 @@ struct dsp56k {
     uint16_t vec_return;            /* the interrupted program's next instruction */
     uint8_t vec_ipl;                /* its level (3: non-maskable) */
     bool vec_long;                  /* a JSR in the vector made it a long interrupt */
+    uint32_t ops[DSP56K_OPS];       /* the short way's decoded words: the word | how it runs << 24, by
+                                       address (dsp56k.c's decode(); a different word there: decoded again) */
+    uint32_t vec_w[32];             /* the vector words last run (by address; their lengths in vec_n) */
+    uint8_t vec_n[32];
     uint16_t lvl_ipr;               /* the IPR lvl[] was worked out for (arbitration) */
     uint32_t lvl[3];                /* the maskable sources at levels 0-2 under that IPR */
 
@@ -215,27 +230,25 @@ struct dsp56k {
     uint32_t wait;                  /* bus callbacks: extra clocks for the access (the WT pin) */
     bool spin;                      /* the instruction jumped to itself polling an on-chip register (or
                                        JMP *): nothing changes before the next event, its time passes */
+    bool reference;                 /* tests: every instruction by execute() (the decoded forms compared
+                                       against it: test/runcheck.c, insncheck.c) */
+    bool attn;                      /* the next instruction takes the full step: an interrupt may be due
+                                       or the mask changed (SR, the peripherals, a pending source, the
+                                       machine's calls), REP, a vector, WAIT/STOP, the idle wait, OMR's
+                                       delays, trace; else dsp56k_run() only fetches and runs */
     uint64_t idle_clk;              /* dsp56k_idle_until(): the machine's loop at idle_pc waits until
                                        then while A is idle_a (0: no such loop) */
     int64_t idle_a;
     uint16_t idle_pc;
     uint32_t cyc;                   /* the instruction being run: its clocks so far */
-    uint8_t ws[4];                  /* the BCR's wait states: X, Y, P, I/O */
+    uint8_t ws[4];                  /* the BCR's wait states: X, Y, P, I/O (dsp56k_set_bcr()) */
+    uint8_t dws[3][DSP56K_PAGES];   /* a data access's wait states by page for the OMR now (0xFF: Y:$FF00,
+                                       I/O's from $FFC0: worked out), fws the fetches' */
+    uint8_t fws[DSP56K_PAGES];
+    uint8_t pa[3][DSP56K_PAGES];    /* data on port A by page (2: X:$FF00, the peripherals' from $FFC0) */
     uint8_t scale;                  /* SR's S1:S0 (0 none, 1 down, 2 up, 3 reserved: as none) */
     uint32_t insns;                 /* instructions run (statistics) */
     uint32_t illegal_seen;          /* illegal or reserved words run (statistics) */
-
-    /* ---- On-chip memory ---- */
-    uint32_t pram[512];             /* P:$0000-$01FF (modes 0-2) */
-    uint32_t xram[256], yram[256];  /* X:, Y: $0000-$00FF */
-    uint32_t boot_page[256];        /* the bootstrap ROM repeated (mode 1's P: reads of $0000-$01FF) */
-
-    /* ---- Memory pages: the machine's map, and the ones in use ---- */
-    uint32_t *ext[3][DSP56K_PAGES];         /* dsp56k_map(): external memory (NULL: the bus) */
-    uint32_t *rpage[3][DSP56K_PAGES];       /* data reads (internal memory, ROMs, external) */
-    uint32_t *wpage[3][DSP56K_PAGES];       /* data writes (NULL for the ROMs: dropped) */
-    uint32_t *fpage[DSP56K_PAGES];          /* program fetches */
-    dsp56k_bus_t bus;
 
     /* ---- On-chip peripherals (X:$FFC0-$FFFF) ---- */
     uint16_t bcr, ipr;
@@ -262,6 +275,19 @@ struct dsp56k {
         uint8_t stxa;
     } sci;
 
+    /* ---- Memory pages: the ones in use, the machine's map (after the
+     * registers and peripherals: the run's fields near the start) ---- */
+    uint32_t *fpage[DSP56K_PAGES];          /* program fetches */
+    uint32_t *rpage[3][DSP56K_PAGES];       /* data reads (internal memory, ROMs, external) */
+    uint32_t *wpage[3][DSP56K_PAGES];       /* data writes (NULL for the ROMs: dropped) */
+    uint32_t *ext[3][DSP56K_PAGES];         /* dsp56k_map(): external memory (NULL: the bus) */
+    dsp56k_bus_t bus;
+
+    /* ---- On-chip memory ---- */
+    uint32_t pram[512];             /* P:$0000-$01FF (modes 0-2) */
+    uint32_t xram[256], yram[256];  /* X:, Y: $0000-$00FF */
+    uint32_t boot_page[256];        /* the bootstrap ROM repeated (mode 1's P: reads of $0000-$01FF) */
+
     /* The debugger (emudbg.h): before an instruction whose P: address has
      * its bit set in dbg_map, dsp56k_run() calls emudbg_hit() with dbg (NULL:
      * never). Not wired yet.
@@ -280,6 +306,9 @@ void dsp56k_init(dsp56k_t *d, const dsp56k_bus_t *bus);
  */
 void dsp56k_map(dsp56k_t *d, int space, uint32_t addr, uint32_t words, uint32_t *host);
 
+/* The BCR (X:$FFFE), as a write there would set it: its wait states */
+void dsp56k_set_bcr(dsp56k_t *d, uint16_t bcr);
+
 /* The RESET pin. Asserted: the hardware reset's state [UM 8.3] (M registers
  * $FFFF, IPR 0, BCR $FFFF, SP 0, SR $0300, OMR's DE/SD/EA 0, peripherals in
  * reset, their pins general-purpose inputs) and nothing runs. Released: the
@@ -293,6 +322,10 @@ void dsp56k_set_reset(dsp56k_t *d, bool asserted, int mode_pins);
  * early with dsp56k_end_run().
  */
 void dsp56k_run(dsp56k_t *d);
+
+/* (Tests: one instruction the run's short way, by its decoded form: no
+ * arbitration, vectors, REP, WAIT; its clocks) */
+int dsp56k_fast_step(dsp56k_t *d);
 
 /* One instruction (with a REP, the whole repeat; a fast interrupt's two
  * words; or a wait); its clocks */
@@ -316,12 +349,14 @@ static inline void dsp56k_idle_until(dsp56k_t *d, uint16_t pc, uint64_t clk)
     d->idle_pc = pc;
     d->idle_clk = clk;
     d->idle_a = d->a.v;
+    d->attn = true;
 }
 
 /* From bus callbacks during dsp56k_run(): stop after this instruction */
 static inline void dsp56k_end_run(dsp56k_t *d)
 {
     d->until = 0;
+    d->attn = true;
 }
 
 /* The external interrupt pins (asserted = low). IRQA/IRQB are level or
