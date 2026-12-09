@@ -15,6 +15,7 @@ static void map_sram(dsp56k_t *d, uint32_t *sram)
         dsp56k_map(d, DSP56K_Y, a, 0x4000, sram + (a & 0x7FFF));
     }
     dsp56k_map(d, DSP56K_Y, 0xFF00, 256, NULL);
+    dsp56k_code_memory(d, sram, 0x8000);                /* (as the Indigo: blocks from it too) */
 }
 
 static void idle_setup(dsp56k_t *d)

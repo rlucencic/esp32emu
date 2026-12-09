@@ -18,6 +18,26 @@
  * each frame's clock either way) instead of outside events; the words sent
  * are compared too.
  *
+ * Every third program lies in external P: memory across a page's end (the
+ * code memory: dsp56k_code_memory()), $0BC0-$0C40 in operating mode 0 or
+ * $09C0-$0A40 in mode 3 (no internal P: RAM: the vectors and handlers
+ * external too, the handlers at $0EC0): above $07FF, where an address no
+ * longer fits a RISC-V immediate; its two pages also 8 pages down in P:
+ * (some of its jumps go there) and at the same address in X:
+ * (registers point there: data writes into the code), with the machine
+ * writing words of it now and then (dsp56k_wrote()). Two of every 32 are
+ * a fixed program there instead: a DO loop's chain back to its start, a
+ * block whose last word's second word lies past the page's end, written
+ * from another block through X: (its blocks must go; after a few times
+ * the word is left out of blocks: code the program patches), interrupts
+ * masked; it must chain (a chain that finds no block only leaves: right,
+ * but slow).
+ *
+ * Y:$FF00-$FFFF go through the bus callbacks (the Indigo's way): a write to
+ * $FFF0-$FFFF ends the run a few clocks on (dsp56k_end_run_at(), as the
+ * Indigo's DMA does), where the machine writes the clock it sees into
+ * Y:$0020-$0027; every other program writes there now and then.
+ *
  * Built with DSP56K_JIT (runcheck_jit): the run's core has the translator
  * (dsp56k_jit.c, its code through rvjit's host/rvsim.c), the step's not.
  */
@@ -32,6 +52,9 @@ typedef struct {
     uint32_t x[65536], y[65536], p[65536];
     uint32_t frames;                                    /* (the SSI's frames from the core: count, TX hash) */
     uint64_t tx_hash;
+    uint64_t due;                                       /* (bus_write()'s: the machine acts there, go()) */
+    uint32_t acts;
+    bool pend;
 } inst_t;
 
 static inst_t s_a, s_b;
@@ -66,7 +89,7 @@ static uint32_t rnd(void)
     return (uint32_t)(s_rng >> 16);
 }
 
-enum { EV_SLOT, EV_IRQA, EV_IRQB, EV_NMI, EV_HOST_W, EV_HOST_R, EV_IDLE };
+enum { EV_SLOT, EV_IRQA, EV_IRQB, EV_NMI, EV_HOST_W, EV_HOST_R, EV_IDLE, EV_POKE };
 typedef struct {
     uint64_t t;
     int kind;
@@ -83,6 +106,29 @@ static int ev_cmp(const void *x, const void *y)
     return a->t < b->t ? -1 : a->t > b->t ? 1 : 0;
 }
 
+static bool s_ext;                                      /* (this program in external memory) */
+static bool s_fixed;                                    /* (the fixed external program: no machine writes) */
+static uint16_t s_base;                                 /* (its first word: $0100, or $0BC0/$09C0 external) */
+
+/* Y:$FF00-$FFFF: memory, but through the bus; a write to $FFF0-$FFFF ends
+ * the run 1-64 clocks after the instruction's start */
+static uint32_t bus_read(void *ctx, int space, uint16_t a)
+{
+    inst_t *s = ctx;
+    return space == DSP56K_Y ? s->y[a] : space == DSP56K_X ? s->x[a] : s->p[a];
+}
+
+static void bus_write(void *ctx, int space, uint16_t a, uint32_t v)
+{
+    inst_t *s = ctx;
+    (space == DSP56K_Y ? s->y : space == DSP56K_X ? s->x : s->p)[a] = v;
+    if (space == DSP56K_Y && a >= 0xFFF0) {
+        s->due = s->d.clk + s->d.cyc + 1 + (v & 63);
+        s->pend = true;
+        dsp56k_end_run_at(&s->d, s->due);
+    }
+}
+
 static void setup(inst_t *s, uint64_t seed)
 {
     s_rng = seed * 0x9E3779B97F4A7C15ull | 1;
@@ -93,11 +139,23 @@ static void setup(inst_t *s, uint64_t seed)
     memset(s->y, 0, sizeof(s->y));
     memset(s->p, 0, sizeof(s->p));
     dsp56k_t *d = &s->d;
-    dsp56k_init(d, NULL);
+    const dsp56k_bus_t bus = { .read = bus_read, .write = bus_write, .ctx = s };
+    dsp56k_init(d, &bus);
     dsp56k_map(d, DSP56K_X, 0, 65536, s->x);
     dsp56k_map(d, DSP56K_Y, 0, 65536, s->y);
     dsp56k_map(d, DSP56K_P, 0, 65536, s->p);
-    dsp56k_set_reset(d, false, 0);
+    dsp56k_map(d, DSP56K_Y, 0xFF00, 256, NULL);
+    s_ext = seed % 3 == 2 && seed % 32 != 9;
+    bool mode3 = s_ext && seed % 2;
+    s_fixed = s_ext && (seed % 32 == 17 || seed % 32 == 20);
+    s_base = s_ext ? (mode3 ? 0x9C0 : 0xBC0) : 0x100;
+    uint16_t pg = s_base & 0xFF00, hb = mode3 ? 0xEC0 : 0x1C0;     /* (its first page; the handlers) */
+    if (s_ext) {                                        /* (its pages 8 pages down in P: and in X: too) */
+        dsp56k_map(d, DSP56K_P, pg - 0x800u, 512, s->p + pg);
+        dsp56k_map(d, DSP56K_X, pg, 512, s->p + pg);
+        dsp56k_code_memory(d, s->p, 65536);
+    }
+    dsp56k_set_reset(d, false, mode3 ? 3 : 0);
     for (int i = 0; i < 65536; i++) {
         s->x[i] = rnd() & 0xFFFFFF;
         s->y[i] = rnd() & 0xFFFFFF;
@@ -112,7 +170,7 @@ static void setup(inst_t *s, uint64_t seed)
         uint16_t at = (uint16_t)(v * 2);
         unsigned k = rnd() % 4;
         if (k == 0) {
-            uint16_t h = (uint16_t)(0x1C0 + (v % 4) * 16);
+            uint16_t h = (uint16_t)(hb + (v % 4) * 16);
             dsp56k_poke(d, DSP56K_P, at, 0x0D0000 | h);     /* JSR h */
             dsp56k_poke(d, DSP56K_P, (uint16_t)(at + 1), 0);
             for (int i = 0; i < 6; i++) {
@@ -137,26 +195,33 @@ static void setup(inst_t *s, uint64_t seed)
        (every other program mostly parallel moves, polls and SSI writes: the
        translator's long blocks) */
     bool moves = (seed & 2) != 0;
-    for (int i = 0x100; i < 0x180; i++) {
+    uint16_t base = s_base;
+    for (int i = base; i < base + 0x80; i++) {
         uint32_t w = rnd() & 0xFFFFFF;
         if (moves && rnd() % 8) {
             w = (w & 0x0FFFFF) | (1 + rnd() % 15) << 20;   /* (a parallel move's top bits) */
         }
         switch (rnd() % 16) {
-        case 0: w = 0x0C0000 | (0x100 + rnd() % 0x80); break;                       /* JMP back */
+        case 0: w = 0x0C0000 | ((base + rnd() % 0x80) ^ (s_ext && rnd() % 3 == 0 ? 0x800 : 0)); break;  /* JMP back */
         case 1: w = 0x0600A0 | (rnd() % 8) << 8; break;                             /* REP #n */
         case 2: w = 0x060080 | (2 + rnd() % 4) << 8; break;                         /* DO #n,la */
         case 3: w = 0x0000B8 | (rnd() & 0xFF) << 8 | (rnd() % 2) << 6; break;       /* ANDI/ORI #,MR */
         case 4: w = 0x08F4BF; break;                                                /* MOVEP #,X:$FFFF */
         default: break;
         }
-        if (moves && rnd() % 24 == 0 && i < 0x17F) {        /* (a write to the SSI's TX: MOVE A1,X:>$FFEF) */
+        if (moves && rnd() % 24 == 0 && i < base + 0x7F) {  /* (a write to the SSI's TX: MOVE A1,X:>$FFEF) */
             dsp56k_poke(d, DSP56K_P, (uint16_t)i, 0x547000 | (rnd() % 2) << 16);
             dsp56k_poke(d, DSP56K_P, (uint16_t)(i + 1), 0xFFEF);
             i++;
             continue;
         }
-        if (moves && rnd() % 24 == 0 && i < 0x17F) {        /* (a poll of a status register: JCLR/JSET #n,X:pp,*) */
+        if (moves && rnd() % 24 == 0 && i < base + 0x7F) {  /* (the run's end moved: MOVEP #>n,Y:<<$FFFx) */
+            dsp56k_poke(d, DSP56K_P, (uint16_t)i, 0x09F4B0 | rnd() % 16);
+            dsp56k_poke(d, DSP56K_P, (uint16_t)(i + 1), rnd() & 0xFFFFFF);
+            i++;
+            continue;
+        }
+        if (moves && rnd() % 24 == 0 && i < base + 0x7F) {  /* (a poll of a status register: JCLR/JSET #n,X:pp,*) */
             static const uint8_t pp[3] = { 0x2E, 0x29, 0x31 };     /* SSISR, HSR, SSR */
             w = 0x0A8080 | (uint32_t)pp[rnd() % 3] << 8 | (rnd() % 2) << 5 | rnd() % 8;
             dsp56k_poke(d, DSP56K_P, (uint16_t)i, w);
@@ -173,7 +238,21 @@ static void setup(inst_t *s, uint64_t seed)
             dsp56k_poke(d, DSP56K_P, (uint16_t)i, rnd() & 0xFFFF);
         }
     }
-    dsp56k_poke(d, DSP56K_P, 0x180, 0x0C0100);              /* JMP $0100 */
+    dsp56k_poke(d, DSP56K_P, (uint16_t)(base + 0x80), 0x0C0000 | base);  /* JMP to its start */
+    if (s_fixed) {
+        /* (from a56) at the page's end e less 8: a DO loop of three NOPs (its
+           end goes on at its start by a chain), NOP NOP, MOVE #>$10,A (its
+           second word at e: the block's last), JCLR #0,X:<$00,e+3 (no block:
+           the one before ends), ASL A, MOVE A1,X:e (into that word, through X:),
+           JMP e-8 */
+        uint16_t e = (uint16_t)(pg + 0x100);
+        const uint32_t prog[16] = { 0x060280, e - 4u, 0, 0, 0, 0, 0, 0x56F400, 0x000010, 0x0A0080, e + 3u,
+                                    0x200032, 0x547000, e, 0x0AF080, e - 8u };
+        for (unsigned i = 0; i < 16; i++) {
+            dsp56k_poke(d, DSP56K_P, (uint16_t)(e - 8 + i), prog[i]);
+        }
+        s_base = (uint16_t)(e - 8);
+    }
     if (seed % 32 == 9) {
         /* one block entered from blocks made in two scaling modes (the
            translator's chains must look at the target's): MACR rounds by it */
@@ -187,7 +266,7 @@ static void setup(inst_t *s, uint64_t seed)
             dsp56k_poke(d, DSP56K_P, (uint16_t)prog[i][0], prog[i][1]);
         }
     }
-    d->pc = 0x100;
+    d->pc = s_base;
     /* registers */
     dsp56k_set_acc(d, 0, ((int64_t)rnd() << 32 | rnd()) >> 8);
     dsp56k_set_acc(d, 1, ((int64_t)rnd() << 32 | rnd()) >> 8);
@@ -200,10 +279,16 @@ static void setup(inst_t *s, uint64_t seed)
         if (moves && rnd() % 4) {
             d->r[i] &= 0xFF;                            /* (the internal memories: the translator's own way) */
         }
+        if (s_ext && rnd() % 4 == 0) {
+            d->r[i] = (uint16_t)(s_base + rnd() % 0x80);    /* (X: there: the code) */
+        }
         d->n[i] = (uint16_t)(rnd() % 4 ? rnd() % 8 : rnd());
         d->m[i] = rnd() % 4 ? 0xFFFF : (uint16_t)(rnd() % 64);
     }
     d->sr = (uint16_t)((rnd() % 4) << 8);                   /* the mask */
+    if (s_fixed) {
+        d->sr = 0x0300;                                     /* (the fixed program's own: no handler stops it) */
+    }
     d->ipr = (uint16_t)rnd();
     /* the SSI: on, its interrupts as chosen; the SCI timer sometimes */
     d->pcc = 0x1F8 | (rnd() % 2 ? 7 : 0);
@@ -260,12 +345,21 @@ static void events(uint64_t end)
         switch (rnd() % 24) {
         case 0: s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_IRQA, rnd() % 2, 0 }; break;
         case 1: s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_IRQB, rnd() % 2, 0 }; break;
-        case 2: if (rnd() % 8 == 0) s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_NMI, 0, 0 }; break;
+        case 2: if (rnd() % 8 == 0 && !s_fixed) s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_NMI, 0, 0 }; break;
         case 3: s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_HOST_W, rnd() % 8, rnd() & 0xFF }; break;
         case 4: s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_HOST_R, rnd() % 8, 0 }; break;
         case 5: case 6: case 7:                         /* the machine's idle wait: a loop head or where it is */
-            s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_IDLE, rnd() % 2 ? 0x100 + rnd() % 0x80 : 0x10000,
+            if (s_fixed) {
+                break;                                  /* (the fixed program's A settles: a wait would pass its time) */
+            }
+            s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_IDLE, rnd() % 2 ? s_base + rnd() % 0x80 : 0x10000,
                                     rnd() % 3000 };
+            break;
+        case 8:                                         /* the machine writes a word of the code */
+            if (s_ext && !s_fixed) {
+                uint32_t v = rnd() % 2 ? rnd() & 0xFFFFFF : rnd() % 2 ? 0 : 0x200013;     /* (NOP, CLR A) */
+                s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_POKE, s_base + rnd() % 0x81u, v };
+            }
             break;
         default: break;
         }
@@ -283,6 +377,12 @@ static void apply(dsp56k_t *d, const ev_t *e)
     case EV_NMI: dsp56k_nmi(d); break;
     case EV_HOST_W: dsp56k_host_write(d, (int)e->a, (uint8_t)e->b); break;
     case EV_IDLE: dsp56k_idle_until(d, e->a > 0xFFFF ? d->pc : (uint16_t)e->a, d->clk + e->b); break;
+    case EV_POKE: {                                     /* (the machine's write: the core told) */
+        uint32_t *p = ((inst_t *)(void *)d)->p;
+        p[e->a] = e->b;
+        dsp56k_wrote(d, &p[e->a], 1);
+        break;
+    }
     default: dsp56k_host_read(d, (int)e->a); break;
     }
 }
@@ -290,8 +390,15 @@ static void apply(dsp56k_t *d, const ev_t *e)
 /* By steps (each the whole way) or by runs, to the same event times */
 static void go(dsp56k_t *d, uint64_t end, int by_steps)
 {
+    inst_t *s = (inst_t *)(void *)d;
     int i = 0;
+    s->pend = false;
+    s->acts = 0;
     while (d->clk < end) {
+        if (s->pend && d->clk >= s->due) {              /* (the machine's act where the run ended: its clock) */
+            s->pend = false;
+            dsp56k_poke(d, DSP56K_Y, (uint16_t)(0x20 + (s->acts++ & 7)), (uint32_t)d->clk & 0xFFFFFF);
+        }
         while (i < s_nev && s_ev[i].t <= d->clk) {
             apply(d, &s_ev[i++]);
         }
@@ -448,6 +555,53 @@ static void debug(uint64_t seed)
            (unsigned long long)dsp56k_acc(&s_b.d, 1) & 0xFFFFFFFFFFFFFFull);
 }
 
+#ifdef DSP56K_JIT
+/* Words the program patches are left out of blocks; the machine's writes
+ * leave none out: a loop at $0C00 (NOP NOP JMP), its middle word written by
+ * the machine 20 times between runs, then a loop at $0C10 writing its own
+ * MOVE's immediate through X: each turn (MOVE #>0,A; ADD X0,A; MOVE
+ * A1,X:$0C11; JMP $0C10). The count it gave, or a negative one */
+static int patch_check(void)
+{
+    static inst_t s;
+    memset(&s, 0, sizeof(s));
+    dsp56k_t *d = &s.d;
+    dsp56k_init(d, NULL);
+    dsp56k_map(d, DSP56K_X, 0, 65536, s.x);
+    dsp56k_map(d, DSP56K_Y, 0, 65536, s.y);
+    dsp56k_map(d, DSP56K_P, 0, 65536, s.p);
+    dsp56k_map(d, DSP56K_X, 0xC00, 256, s.p + 0xC00);
+    dsp56k_code_memory(d, s.p, 65536);
+    dsp56k_set_reset(d, false, 0);
+    d->sr = 0x0300;
+    static const uint32_t prog[][2] = { { 0xC00, 0 }, { 0xC01, 0 }, { 0xC02, 0x0C0C00 },
+                                        { 0xC10, 0x56F400 }, { 0xC11, 0 }, { 0xC12, 0x200040 },
+                                        { 0xC13, 0x547000 }, { 0xC14, 0xC11 }, { 0xC15, 0x0C0C10 } };
+    for (unsigned i = 0; i < sizeof(prog) / sizeof(prog[0]); i++) {
+        dsp56k_poke(d, DSP56K_P, (uint16_t)prog[i][0], prog[i][1]);
+    }
+    d->x0 = 1;
+    d->pc = 0xC00;
+    jit_on(d);
+    for (int i = 0; i < 20; i++) {
+        d->until = d->clk + 500;
+        dsp56k_run(d);
+        s.p[0xC01] = 0;                                 /* (the machine's write: told) */
+        dsp56k_wrote(d, &s.p[0xC01], 1);
+    }
+    dsp56k_jit_stats_t st;
+    dsp56k_jit_stats(d, &st);
+    if (st.rewritten || st.drops < 10) {
+        return -1 - (int)st.rewritten;
+    }
+    d->pc = 0xC10;
+    d->until = d->clk + 20000;
+    dsp56k_run(d);
+    dsp56k_jit_stats(d, &st);
+    return s.p[0xC11] > 100 ? (int)st.rewritten : -100;  /* (it ran: the immediate counted up) */
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (getenv("RUNCHECK_DEBUG")) {
@@ -461,6 +615,15 @@ int main(int argc, char **argv)
     uint64_t insns = 0, ints = 0;
 #ifdef DSP56K_JIT
     dsp56k_jit_stats_t jst = { 0 };
+#endif
+#ifdef DSP56K_JIT
+    {
+        int r = patch_check();
+        if (r != 1) {
+            printf("  FAILED: patched code: %d words left out of blocks (1 expected; the machine's writes none)\n", r);
+            bad++;
+        }
+    }
 #endif
     for (int k = 0; k < n; k++) {
         uint64_t seed = seed0 + (uint64_t)k;
@@ -482,27 +645,36 @@ int main(int argc, char **argv)
         const char *why = differs();
         insns += s_a.d.insns;
         ints += s_a.d.illegal_seen;
+#ifdef DSP56K_JIT
+        dsp56k_jit_stats_t st;
+        dsp56k_jit_stats(&s_b.d, &st);
+        if (!why && s_fixed && !self && (!st.runs || st.chained * 25 < st.runs * 9)) {
+            /* (its DO loop goes on at its start by chains: 40-94% of its blocks' entries in 834 of these
+               programs; 14-32% with the loop's chain lost. The right result, slowly) */
+            why = "the fixed external program's chains under 36% of its entries (its DO loop's)";
+        }
+#endif
         if (why) {
             if (bad++ < 10) {
                 printf("  FAILED: seed %llu: %s\n", (unsigned long long)seed, why);
             }
         }
 #ifdef DSP56K_JIT
-        dsp56k_jit_stats_t st;
-        dsp56k_jit_stats(&s_b.d, &st);
         jst.blocks += st.translations;
         jst.runs += st.runs;
         jst.insns += st.insns;
         jst.helped += st.helped;
         jst.chained += st.chained;
         jst.frames += st.frames;
+        jst.drops += st.drops;
+        jst.rewritten += st.rewritten;
 #endif
     }
 #ifdef DSP56K_JIT
     printf("runcheck: the translator made %u blocks, ran them %llu times (and %llu from blocks): %llu instructions "
-           "(%llu by the core's code); %llu SSI frames inside blocks\n", jst.blocks, (unsigned long long)jst.runs,
-           (unsigned long long)jst.chained, (unsigned long long)jst.insns, (unsigned long long)jst.helped,
-           (unsigned long long)jst.frames);
+           "(%llu by the core's code); %llu SSI frames inside blocks; %u dropped, %u words left out (patched)\n", jst.blocks,
+           (unsigned long long)jst.runs, (unsigned long long)jst.chained, (unsigned long long)jst.insns,
+           (unsigned long long)jst.helped, (unsigned long long)jst.frames, jst.drops, jst.rewritten);
 #endif
     printf("runcheck: %d programs (%llu instructions), %d differ\n", n, (unsigned long long)insns, bad);
     return bad ? 1 : 0;

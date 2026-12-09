@@ -301,6 +301,8 @@ struct dsp56k {
     uint32_t *wpage[3][DSP56K_PAGES];       /* data writes (NULL for the ROMs: dropped) */
     uint32_t *ext[3][DSP56K_PAGES];         /* dsp56k_map(): external memory (NULL: the bus) */
     struct dsp56k_jit *jit;         /* the translator (dsp56k_jit_init(); NULL: off) */
+    uint32_t *code_mem;             /* dsp56k_code_memory(): external memory blocks may be made from */
+    uint32_t code_words;
     dsp56k_bus_t bus;
 
     uint32_t ops_own[DSP56K_OPS];   /* ops when the machine gives none (dsp56k_set_ops()) */
@@ -325,7 +327,8 @@ void dsp56k_init(dsp56k_t *d, const dsp56k_bus_t *bus);
 /* The translator (dsp56k_jit.c, in builds with DSP56K_JIT: the ESP32-P4's
  * and the host's tests, which run its code through rvjit's host/rvsim.c):
  * straight runs of code in the internal P: RAM ($0000-$01FF, operating
- * modes 0 and 2) into RISC-V, the commonest parallel moves and ALU
+ * modes 0 and 2) and in the external memory the machine names
+ * (dsp56k_code_memory()) into RISC-V, the commonest parallel moves and ALU
  * operations by code of their own, any other word that can't jump by the
  * core's own code from within the block; a block ends before a word that
  * may jump, after a plain JMP and at a DO loop's end, goes on into the next
@@ -334,8 +337,12 @@ void dsp56k_init(dsp56k_t *d, const dsp56k_bus_t *bus);
  * instruction where the run would stop otherwise (its end, the SCI timer's
  * tick, `attn`), so a run comes out the same as without it, clock for
  * clock. A write into the internal
- * P: RAM drops the blocks made from that word; a new map, OMR or BCR drops
- * them all. dsp56k_jit_init() after dsp56k_init() (and dsp56k_set_ops()):
+ * P: RAM or into external memory a block was made from (the core's own
+ * writes there go the slow way; the machine's it reports, dsp56k_wrote())
+ * drops the blocks made from that word; a word the program itself keeps
+ * writing so (code it patches: IRIX's hdsp.lod sets the target of a JMP
+ * before each DMA) is left out of blocks from then on; a new map, OMR or
+ * BCR drops them all. dsp56k_jit_init() after dsp56k_init() (and dsp56k_set_ops()):
  * state of dsp56k_jit_state_bytes(), code space (executable: the P4's
  * PSRAM through the cache will do, aligned to its line; 256 KB or more).
  * False (nothing changed) without DSP56K_JIT or with too little room.
@@ -345,6 +352,7 @@ typedef struct {
     uint64_t runs, insns;           /* blocks entered by the dispatcher, instructions run in blocks */
     uint64_t helped;                /* of those, run by the core's code from within a block */
     uint64_t chained, frames;       /* blocks gone on to from a block; SSI frames taken inside blocks */
+    uint32_t rewritten;             /* P: words the program writes itself, left out of blocks */
 } dsp56k_jit_stats_t;
 uint32_t dsp56k_jit_state_bytes(void);
 bool dsp56k_jit_init(dsp56k_t *d, void *state, void *code, uint32_t code_bytes);
@@ -358,6 +366,24 @@ int dsp56k_jit_step(dsp56k_t *d);
  * uint32_t), or back to the bus with host NULL. Pages may alias.
  */
 void dsp56k_map(dsp56k_t *d, int space, uint32_t addr, uint32_t words, uint32_t *host);
+
+/* External memory the translator may make blocks from (DSP56K_JIT builds;
+ * otherwise kept and unused): `words` (at most 65,536) from host, which
+ * dsp56k_map() gives P: pages of from host + a multiple of 256 (others
+ * aren't taken). The core sees its own writes there; every other write
+ * into it (a host CPU's, a DMA's) the machine reports with dsp56k_wrote(),
+ * between runs or from a bus callback. A page a block was made from takes
+ * the core's data writes the slow way until the map, OMR or BCR changes.
+ * host NULL: none (the internal P: RAM alone, as before).
+ */
+void dsp56k_code_memory(dsp56k_t *d, uint32_t *host, uint32_t words);
+void dsp56k_wrote_code(dsp56k_t *d, const uint32_t *host, uint32_t words);
+static inline void dsp56k_wrote(dsp56k_t *d, const uint32_t *host, uint32_t words)
+{
+    if (d->jit && d->code_words && host < d->code_mem + d->code_words && host + words > d->code_mem) {
+        dsp56k_wrote_code(d, host, words);
+    }
+}
 
 /* A table for the decoded words, one a P: address (DSP56K_OPS_FULL words,
  * the machine's: 256 KB; PSRAM will do). Without one the core keeps 512 in
@@ -417,6 +443,19 @@ static inline void dsp56k_end_run(dsp56k_t *d)
 {
     d->until = 0;
     d->attn = true;
+}
+
+/* The same at clk (the first instruction boundary at or past it), if that
+ * comes before the run's end: `until` lowered with `attn`, so the short
+ * way and the translator's blocks look at it at once, as dsp56k_step()'s
+ * caller does (lowered alone, each would end the run at its own next look:
+ * esp32sgi's DMA ends 6 clocks apart, 2026-12-09) */
+static inline void dsp56k_end_run_at(dsp56k_t *d, uint64_t clk)
+{
+    if (clk < d->until) {
+        d->until = clk;
+        d->attn = true;
+    }
 }
 
 /* The external interrupt pins (asserted = low). IRQA/IRQB are level or

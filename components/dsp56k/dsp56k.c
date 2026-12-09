@@ -77,7 +77,8 @@ static void build_waits(dsp56k_t *d);
 #ifdef DSP56K_JIT
 static void jit_run(dsp56k_t *d);
 static void jit_flush(dsp56k_t *d);
-static void jit_write_p(dsp56k_t *d, uint16_t a, uint32_t v);
+static void jit_write_p(dsp56k_t *d, uint16_t a, uint32_t v, bool core);
+static void jit_core_wrote(dsp56k_t *d, const uint32_t *host);
 #endif
 static void push(dsp56k_t *d, uint16_t hi, uint16_t lo);
 static void host_update(dsp56k_t *d);
@@ -178,7 +179,7 @@ static void slow_write(dsp56k_t *d, int space, uint16_t a, uint32_t v)
 #ifdef DSP56K_JIT
     if (space == DSP56K_P && d->jit && (d->map_omr & 3) != 3 && a < 0x200) {
         d->cyc += d->dws[DSP56K_P][a >> 8];             /* (the internal P: RAM: as mem_write()'s page) */
-        jit_write_p(d, a, v);
+        jit_write_p(d, a, v, true);
         return;
     }
 #endif
@@ -189,6 +190,11 @@ static void slow_write(dsp56k_t *d, int space, uint16_t a, uint32_t v)
     uint32_t *p = d->ext[space][a >> 8];
     if (p) {
         p[a & 255] = v & W24;
+#ifdef DSP56K_JIT
+        if (d->jit) {
+            jit_core_wrote(d, &p[a & 255]);             /* (a page of the code memory blocks were made from) */
+        }
+#endif
     } else if (d->bus.write) {
         d->wait = 0;
         d->bus.write(d->bus.ctx, space, a, v & W24);
@@ -294,7 +300,7 @@ void dsp56k_poke(dsp56k_t *d, int space, uint16_t a, uint32_t v)
 {
 #ifdef DSP56K_JIT
     if (space == DSP56K_P && d->jit && (d->map_omr & 3) != 3 && a < 0x200) {
-        jit_write_p(d, a, v);
+        jit_write_p(d, a, v, false);
         return;
     }
 #endif
@@ -304,8 +310,29 @@ void dsp56k_poke(dsp56k_t *d, int space, uint16_t a, uint32_t v)
     }
     if (p) {
         p[a & 255] = v & W24;
+        dsp56k_wrote(d, &p[a & 255], 1);
     }
 }
+
+void dsp56k_code_memory(dsp56k_t *d, uint32_t *host, uint32_t words)
+{
+    d->code_mem = host;
+    d->code_words = host ? (words < 65536 ? words : 65536) : 0;
+#ifdef DSP56K_JIT
+    if (d->jit) {
+        jit_flush(d);                                   /* (its pages decided again) */
+    }
+#endif
+}
+
+#ifndef DSP56K_JIT
+void dsp56k_wrote_code(dsp56k_t *d, const uint32_t *host, uint32_t words)
+{
+    (void)d;
+    (void)host;
+    (void)words;
+}
+#endif
 
 void dsp56k_map(dsp56k_t *d, int space, uint32_t addr, uint32_t words, uint32_t *host)
 {

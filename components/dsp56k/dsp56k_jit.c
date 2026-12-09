@@ -1,8 +1,23 @@
 /*
  * The DSP56001's translator (dsp56k.h, "The translator"): straight runs of
- * code in the internal P: RAM into RISC-V (RV32IM), for the ESP32-P4; the
+ * code in the internal P: RAM and the machine's code memory
+ * (dsp56k_code_memory()) into RISC-V (RV32IM), for the ESP32-P4; the
  * host's tests run the same code through rvjit's host/rvsim.c. Included by
  * dsp56k.c in DSP56K_JIT builds: it calls the core's own functions.
+ *
+ * Blocks are kept by P: page (jit_page_t, from a pool, looked at when the
+ * run first comes to the page): one where the fetch map has the internal
+ * P: RAM or a whole page of the code memory, else none (`dead`: the
+ * interpreter's). A page of the code memory taken so has the core's data
+ * writes there the slow way from then on (jit_protect(): its write pages
+ * NULL in every space that maps it, until the map, OMR or BCR changes), so
+ * slow_write() drops the blocks made from a word written; the machine's own
+ * writes there come through dsp56k_wrote(). The pages one host page gives
+ * (P: aliases) are listed from hcode[]. A word the program itself writes
+ * while blocks hold it, JIT_PATCHED times (code it patches: IRIX's hdsp.lod
+ * sets the target of a JMP before each DMA), is left out of blocks from
+ * then on (`rewritten`, until the map, OMR or BCR changes): a block ends
+ * before it and the core runs it from memory.
  *
  * A block starts where the run comes to an address often enough (JIT_HOT)
  * and goes on while words can't jump (dsp56k.c's H_STRAIGHT forms but those
@@ -74,17 +89,28 @@ uint32_t rvsim_call2(uint32_t entry, uint32_t a0, uint32_t a1);
 void rvsim_arena(const void *base, size_t size);
 #endif
 
-#define JIT_PWORDS  512                     /* the internal P: RAM: blocks start and lie there */
 #define JIT_INSNS   64                      /* a block's words at most */
 #define JIT_HOT     2                       /* an address's runs before it's translated */
 #define JIT_ROOM    (48u * 1024)            /* the code space a translation wants left (a block is ~20 KB at most) */
+#define JIT_POOL    64                      /* P: pages with blocks at a time (IRIX's hdsp.lod: 34) */
+#define JIT_PATCHED 4                       /* the program's writes dropping blocks before a word is left out */
 
 typedef struct {
     uint32_t entry;                         /* its code (0: none) */
-    uint16_t end, last;                     /* the address past its last word, that word's */
+    uint16_t last;                          /* its last word's address (the block: up to that word's end) */
     uint8_t scale;                          /* the scaling mode it was made for */
     uint8_t k0;                             /* a block's word entered within it: the words before */
 } jit_block_t;
+
+typedef struct jit_page {
+    jit_block_t blk[256];                   /* by the address a block starts at (or is entered at) */
+    uint8_t heat[256];                      /* runs of an address without a block (255: can't be one) */
+    uint8_t covered[256];                   /* words some block was made from */
+    uint8_t patched[256];                   /* blocks dropped by the program's own writes there (JIT_PATCHED) */
+    uint32_t *host;                         /* its words (the fetch map's when it was taken) */
+    struct jit_page *alias;                 /* the next page made from the same words of the code memory */
+    uint16_t p;                             /* its P: page */
+} jit_page_t;
 
 struct dsp56k_jit {
     int32_t budget;                         /* the clocks a block may run (enter() reads it) */
@@ -92,16 +118,21 @@ struct dsp56k_jit {
     uint8_t *code, *top, *end;
     uint32_t enter, leave;                  /* the prologue (a0 the core, a1 a block) and epilogue */
     bool flush;                             /* everything to go at the next look between blocks */
-    jit_block_t blk[JIT_PWORDS];            /* by the address a block starts at */
-    uint8_t heat[JIT_PWORDS];               /* runs of an address without a block (255: can't be one) */
-    uint8_t covered[JIT_PWORDS];            /* words some block was made from */
+    jit_page_t *page[DSP56K_PAGES];         /* by P: page (NULL: not looked at yet; &dead: no blocks there) */
+    uint32_t pblk[DSP56K_PAGES];            /* the same as the code reads it: its blk's address (0: none) */
+    jit_page_t *hcode[256];                 /* by page of the code memory: the P: pages taken from it */
+    uint8_t rewritten[8192];                /* P: words the program writes itself (a bit each): out of blocks
+                                               (kept until the map, OMR or BCR changes: jit_flush()) */
     uint8_t eun[3][2048];                   /* E U N (SR's bits) by bits 31-21 of a result's high word */
     uint32_t fast[4][256];                  /* X read, X write, Y read, Y write: a page with no wait states:
                                                its host address less page x 1024; 0 the slow way */
     dsp56k_t *d;
     dsp56k_jit_stats_t st;
     uint32_t chains;                        /* blocks gone on to from a block (the code counts; st.chained) */
+    uint32_t npool;                         /* pool's pages taken */
     rv_t rv;
+    jit_page_t dead;                        /* (no blocks, heat 255 everywhere) */
+    jit_page_t pool[JIT_POOL];
 };
 typedef struct dsp56k_jit jit_t;
 
@@ -157,12 +188,15 @@ static void build_fast(jit_t *j)
     }
 }
 
+/* Everything goes: the pages too (the core's write pages a page of the code
+ * memory took stay NULL: the slow way, until build_pages()) */
 static void drop_all(jit_t *j)
 {
     build_fast(j);
-    memset(j->blk, 0, sizeof(j->blk));
-    memset(j->heat, 0, sizeof(j->heat));
-    memset(j->covered, 0, sizeof(j->covered));
+    memset(j->page, 0, sizeof(j->page));
+    memset(j->pblk, 0, sizeof(j->pblk));
+    memset(j->hcode, 0, sizeof(j->hcode));
+    j->npool = 0;
     j->top = (uint8_t *)(uintptr_t)j->leave + 64;       /* (the prologue and epilogue stay) */
     j->top = (uint8_t *)(((uintptr_t)j->top + 127) & ~(uintptr_t)127);
     j->flush = false;
@@ -171,44 +205,169 @@ static void drop_all(jit_t *j)
 
 static void jit_flush(dsp56k_t *d)
 {
+    memset(d->jit->rewritten, 0, sizeof(d->jit->rewritten));   /* (another program, perhaps) */
     d->jit->flush = true;
     d->attn = true;                                     /* (a block that was running leaves) */
 }
 
-/* A write into the internal P: RAM (the core's slow_write(), dsp56k_poke()):
- * the blocks made from that word go */
-static void jit_write_p(dsp56k_t *d, uint16_t a, uint32_t v)
+/* The core's data writes into a page of the code memory (its 256 words
+ * from h) the slow way in every space that maps it: slow_write() */
+static void jit_protect(dsp56k_t *d, const uint32_t *h)
 {
     jit_t *j = d->jit;
-    d->pram[a] = v & W24;
-    if (!j->covered[a]) {
+    for (int s = 0; s < 3; s++) {
+        for (unsigned p = 0; p < DSP56K_PAGES; p++) {
+            const uint32_t *w = d->wpage[s][p];
+            if (w && w < h + 256 && w + 256 > h) {
+                d->wpage[s][p] = NULL;
+                if (s != DSP56K_P) {
+                    j->fast[2 * s + 1][p] = 0;
+                }
+            }
+        }
+    }
+}
+
+/* P: page p's blocks: taken from the pool when the fetch map has the
+ * internal P: RAM or a page of the code memory there, else `dead` */
+static __attribute__((noinline)) jit_page_t *jit_page(dsp56k_t *d, unsigned p)
+{
+    jit_t *j = d->jit;
+    uint32_t *h = d->fpage[p];
+    int hp = -1;                                        /* (its page of the code memory; 256: the P: RAM) */
+    if (!h) {
+    } else if (p < 2 && h == d->pram + 256 * p) {
+        hp = 256;
+    } else if (d->code_words && h >= d->code_mem && h + 256 <= d->code_mem + d->code_words &&
+               !((h - d->code_mem) & 255)) {
+        hp = (int)((h - d->code_mem) >> 8);
+    }
+    jit_page_t *pg = &j->dead;
+    if (hp >= 0 && j->npool < JIT_POOL) {
+        pg = &j->pool[j->npool++];
+        memset(pg, 0, sizeof(*pg));
+        pg->host = h;
+        pg->p = (uint16_t)p;
+        if (hp < 256) {
+            pg->alias = j->hcode[hp];
+            j->hcode[hp] = pg;
+            jit_protect(d, h);
+        }
+        j->pblk[p] = addr32(pg->blk);
+    }
+    j->page[p] = pg;
+    return pg;
+}
+
+/* The same, NULL for none */
+static jit_page_t *jit_live(dsp56k_t *d, unsigned p)
+{
+    jit_page_t *pg = d->jit->page[p];
+    if (!pg) {
+        pg = jit_page(d, p);
+    }
+    return pg == &d->jit->dead ? NULL : pg;
+}
+
+static inline bool rewritten(const jit_t *j, uint16_t a)
+{
+    return (j->rewritten[a >> 3] >> (a & 7)) & 1;
+}
+
+/* The word at offset off of page pg was written (core: by the program
+ * itself): the blocks made from it go */
+static void jit_drop_word(dsp56k_t *d, jit_page_t *pg, unsigned off, bool core)
+{
+    jit_t *j = d->jit;
+    if (!pg->covered[off]) {
         return;
     }
-    for (int s = a - 2 * JIT_INSNS < 0 ? 0 : a - 2 * JIT_INSNS; s <= a; s++) {
-        jit_block_t *b = &j->blk[s];
-        if (b->entry && a < b->end) {
+    pg->covered[off] = 0;
+    int a = pg->p << 8 | (int)off;
+    if (core && ++pg->patched[off] >= JIT_PATCHED && !rewritten(j, (uint16_t)a)) {
+        j->rewritten[a >> 3] |= (uint8_t)(1u << (a & 7));      /* (code it patches: out of blocks) */
+        j->st.rewritten++;
+    }
+    for (int s = a < 2 * JIT_INSNS ? 0 : a - 2 * JIT_INSNS; s <= a; s++) {
+        jit_page_t *sp = j->page[s >> 8];
+        if (!sp || sp == &j->dead) {
+            continue;
+        }
+        jit_block_t *b = &sp->blk[s & 255];
+        if (b->entry && a <= b->last + 1) {             /* (a one-word last: one word more than it has) */
             b->entry = 0;
-            j->heat[s] = 0;
+            sp->heat[s & 255] = 0;
             j->st.drops++;
         }
     }
-    j->covered[a] = 0;
     d->attn = true;                                     /* (a block that was running leaves: its code may be this) */
+}
+
+/* A write into the internal P: RAM (the core's slow_write(): core, or
+ * dsp56k_poke()): the blocks made from that word go */
+static void jit_write_p(dsp56k_t *d, uint16_t a, uint32_t v, bool core)
+{
+    d->pram[a] = v & W24;
+    jit_page_t *pg = d->jit->page[a >> 8];
+    if (pg && pg->host == d->pram + (a & 0x100)) {
+        jit_drop_word(d, pg, a & 255, core);
+    }
+}
+
+static void jit_wrote(dsp56k_t *d, const uint32_t *host, uint32_t words, bool core);
+
+void dsp56k_wrote_code(dsp56k_t *d, const uint32_t *host, uint32_t words)
+{
+    jit_wrote(d, host, words, false);
+}
+
+/* The program's own write into external memory (slow_write()) */
+static void jit_core_wrote(dsp56k_t *d, const uint32_t *host)
+{
+    if (d->code_words && host >= d->code_mem && host < d->code_mem + d->code_words) {
+        jit_wrote(d, host, 1, true);
+    }
+}
+
+/* Words of the code memory written (core: by the program): the blocks made
+ * from them go, at each P: address they were taken at */
+static void jit_wrote(dsp56k_t *d, const uint32_t *host, uint32_t words, bool core)
+{
+    jit_t *j = d->jit;
+    const uint32_t *w = host < d->code_mem ? d->code_mem : host, *hi = host + words;
+    if (hi > d->code_mem + d->code_words) {
+        hi = d->code_mem + d->code_words;
+    }
+    while (w < hi) {
+        uint32_t i = (uint32_t)(w - d->code_mem);
+        const uint32_t *pend = d->code_mem + ((i | 255) + 1);
+        if (pend > hi) {
+            pend = hi;
+        }
+        for (jit_page_t *pg = j->hcode[i >> 8]; pg; pg = pg->alias) {
+            for (uint32_t k = i; k < i + (uint32_t)(pend - w); k++) {
+                jit_drop_word(d, pg, k & 255, core);
+            }
+        }
+        w = pend;
+    }
 }
 
 static void translate(dsp56k_t *d, uint16_t start, unsigned max);
 
 /* Words the short way until a block or the run's end (jit_run()'s, apart:
  * the dispatcher's own frame stays small) */
-static __attribute__((noinline)) uint64_t jit_words(dsp56k_t *d, uint64_t clk, uint64_t stop, bool internal)
+static __attribute__((noinline)) uint64_t jit_words(dsp56k_t *d, uint64_t clk, uint64_t stop)
 {
     jit_t *j = d->jit;
     uint32_t *ops = d->ops, mask = d->ops_mask, n = 0;
+    const jit_page_t *pg, *dead = &j->dead;
     do {
         clk = run_one(d, clk, ops, mask);
         n++;
     } while (!d->attn && clk < stop &&
-             !(internal && d->pc < JIT_PWORDS && (j->blk[d->pc].entry || j->heat[d->pc] < 255)));
+             ((pg = j->page[d->pc >> 8]) == dead ||
+              (pg && !pg->blk[d->pc & 255].entry && pg->heat[d->pc & 255] == 255)));
     d->insns += n;
     return clk;
 }
@@ -219,14 +378,17 @@ static void jit_run(dsp56k_t *d)
 {
     jit_t *j = d->jit;
     uint64_t stop = d->until < next_event(d) ? d->until : next_event(d), clk = d->clk;
-    bool internal = (d->omr & 3) == 0 || (d->omr & 3) == 2;     /* (fetches from the internal P: RAM) */
     if (j->flush) {
         drop_all(j);
     }
     do {
         uint16_t pc = d->pc;
-        if (internal && pc < JIT_PWORDS) {
-            jit_block_t *b = &j->blk[pc];
+        jit_page_t *pg = j->page[pc >> 8];
+        if (!pg) {
+            pg = jit_page(d, pc >> 8);
+        }
+        {
+            jit_block_t *b = &pg->blk[pc & 255];
             if (b->entry) {
                 if (b->scale == d->scale &&
                     !((d->sr & DSP56K_LF) && (uint16_t)(d->la - pc) < (uint16_t)(b->last - pc))) {
@@ -249,14 +411,14 @@ static void jit_run(dsp56k_t *d)
                     continue;
                 }
                 b->entry = 0;                           /* (another scaling mode, LA inside: made again) */
-                j->heat[pc] = 0;
+                pg->heat[pc & 255] = 0;
                 j->st.drops++;
-            } else if (j->heat[pc] < 255 && ++j->heat[pc] >= JIT_HOT) {
+            } else if (pg->heat[pc & 255] < 255 && ++pg->heat[pc & 255] >= JIT_HOT) {
                 translate(d, pc, JIT_INSNS);
                 continue;
             }
         }
-        clk = jit_words(d, clk, stop, internal);
+        clk = jit_words(d, clk, stop);
     } while (!d->attn && clk < stop);
 }
 
@@ -1505,9 +1667,13 @@ static void emit_chain_go(jx_t *x, int pc, uint16_t t, unsigned k, int lout)
     rv_bgez(R, T2, lok);
     rv_lhu(R, T2, o_la, S0);                    /* (LA - t) against (its last word - t), 16 bits */
     rv_lhu(R, T3, (int32_t)offsetof(jit_block_t, last), T0);
-    if (pc < 0) {
+    if (pc < 0 && imm12(-(int32_t)t)) {
         rv_addi(R, T2, T2, -(int32_t)t);
         rv_addi(R, T3, T3, -(int32_t)t);
+    } else if (pc < 0) {
+        rv_li(R, T4, t);                        /* (an address past an addi's 12 bits) */
+        rv_sub(R, T2, T2, T4);
+        rv_sub(R, T3, T3, T4);
     } else {
         rv_sub(R, T2, T2, pc);
         rv_sub(R, T3, T3, pc);
@@ -1536,8 +1702,9 @@ static void emit_chain(jx_t *x, uint16_t t, unsigned k)
 {
     rv_t *R = x->R;
     int lout = rv_new_label(R);
-    if (t < JIT_PWORDS) {
-        uint32_t a = addr32(&x->j->blk[t]);
+    jit_page_t *tp = jit_live(x->d, t >> 8);          /* (its page taken now: its blocks have a place) */
+    if (tp) {
+        uint32_t a = addr32(&tp->blk[t & 255]);
         int32_t lo = (int32_t)(a << 20) >> 20;
         rv_blez(R, S1, lout);
         rv_lui(R, T0, (a - (uint32_t)lo) >> 12);
@@ -1553,16 +1720,17 @@ static void emit_chain_a3(jx_t *x, unsigned k)
 {
     rv_t *R = x->R;
     int lout = rv_new_label(R);
-    uint32_t a = addr32(&x->j->blk[0]);
+    uint32_t a = addr32(x->j->pblk);
     int32_t lo = (int32_t)(a << 20) >> 20;
     rv_blez(R, S1, lout);
-    rv_li(R, T2, JIT_PWORDS);
-    rv_bcc(R, RV_BGEU, A3, T2, lout);
-    rv_slli(R, T2, A3, 3);                      /* (x 12: sizeof(jit_block_t)) */
-    rv_slli(R, T3, A3, 2);
-    rv_add(R, T2, T2, T3);
+    rv_srli(R, T2, A3, 8);                      /* (its page's blocks, pblk[]; none: out) */
+    rv_slli(R, T2, T2, 2);
     rv_lui(R, T0, (a - (uint32_t)lo) >> 12);
-    rv_addi(R, T0, T0, lo);
+    rv_add(R, T0, T0, T2);
+    rv_lw(R, T0, lo, T0);
+    rv_beqz(R, T0, lout);
+    rv_andi(R, T2, A3, 255);
+    rv_slli(R, T2, T2, 3);                      /* (x 8: sizeof(jit_block_t)) */
     rv_add(R, T0, T0, T2);
     emit_chain_go(x, A3, 0, k, lout);
     rv_place(R, lout);
@@ -1583,7 +1751,12 @@ static void emit_end(jx_t *x, uint16_t at, uint16_t last, int len, unsigned k)
     rv_slli(R, T2, T2, 16);
     rv_bgez(R, T2, lnorm);                      /* (LF clear) */
     rv_lhu(R, T2, o_la, S0);
-    rv_addi(R, T2, T2, -(int32_t)last);
+    if (imm12(-(int32_t)last)) {
+        rv_addi(R, T2, T2, -(int32_t)last);
+    } else {
+        rv_li(R, T3, last);                     /* (an address past an addi's 12 bits) */
+        rv_sub(R, T2, T2, T3);
+    }
     rv_slli(R, T2, T2, 16);
     rv_srli(R, T2, T2, 16);
     rv_li(R, T3, (uint32_t)len);
@@ -1610,7 +1783,10 @@ static void translate(dsp56k_t *d, uint16_t start, unsigned max)
     jit_t *j = d->jit;
     if ((uint32_t)(j->end - j->top) < JIT_ROOM) {
         drop_all(j);                                    /* (between blocks: nothing runs the old code) */
-        j->heat[start] = JIT_HOT;
+    }
+    jit_page_t *spg = jit_live(d, start >> 8);
+    if (!spg) {
+        return;
     }
     jx_t xs = { .d = d, .j = j, .R = &j->rv, .scale = d->scale }, *x = &xs;
     rv_t *R = x->R;
@@ -1628,14 +1804,27 @@ static void translate(dsp56k_t *d, uint16_t start, unsigned max)
     static uint16_t ent_at[JIT_INSNS];
     static cold_t cold[2 * JIT_INSNS];
     uint32_t *island = R->p;
-    while (k < max && at < JIT_PWORDS) {
-        uint32_t w = d->pram[at] & W24;
+    while (k < max) {
+        jit_page_t *pg = jit_live(d, at >> 8);          /* (each word's page taken: a write there finds it) */
+        if (!pg) {
+            break;
+        }
+        uint32_t w = pg->host[at & 255] & W24;
         unsigned h = decode(w) >> 24;
         int len = dsp56k_insn_words(w);
-        uint32_t ext = len > 1 && at + 1 < JIT_PWORDS ? d->pram[at + 1] & W24 : 0;
-        int poll = at + len <= JIT_PWORDS ? poll_field(w, h, at, ext) : -1;
-        bool jmp = at + len <= JIT_PWORDS && jmp_target(w, h, at, ext, &target);
-        if (poll < 0 && !jmp && (!straight(w, h) || at + len > JIT_PWORDS)) {
+        bool fits = at + len <= 0xFFFF;                 /* (no block wraps round) */
+        uint32_t ext = 0;
+        if (fits && len > 1) {
+            jit_page_t *p2 = jit_live(d, (at + 1u) >> 8);
+            fits = p2 != NULL;
+            ext = fits ? p2->host[(at + 1u) & 255] & W24 : 0;
+        }
+        if (rewritten(j, at) || (len > 1 && rewritten(j, (uint16_t)(at + 1)))) {
+            break;                                      /* (code the program patches: the core's, from memory) */
+        }
+        int poll = fits ? poll_field(w, h, at, ext) : -1;
+        bool jmp = fits && jmp_target(w, h, at, ext, &target);
+        if (poll < 0 && !jmp && (!straight(w, h) || !fits)) {
             break;
         }
         if ((uint32_t)((uint8_t *)R->p - (uint8_t *)island) > JIT_ISLAND) {
@@ -1665,10 +1854,15 @@ static void translate(dsp56k_t *d, uint16_t start, unsigned max)
             }
             /* it spins: after()'s whole turns to the run's end at once (nothing
                can interrupt a block: no attention), then a frame and the next
-               turn, or out at the poll */
+               turn, or out at the poll; a turn jumps (to itself: in external
+               memory with the pipeline's refill, jump()) */
+            int32_t refill = d->ws[2] && !((d->omr & 3) != 3 && at < 0x200) ? 2 * (int32_t)d->ws[2] : 0;
+            if (refill) {
+                rv_addi(R, S1, S1, -refill);
+            }
             rv_blez(R, S1, lspin);
-            rv_addi(R, T0, S1, pc - 1);
-            rv_li(R, T1, (uint32_t)pc);
+            rv_addi(R, T0, S1, pc + refill - 1);
+            rv_li(R, T1, (uint32_t)(pc + refill));
             rv_divu(R, T0, T0, T1);                     /* (the turns) */
             rv_mul(R, T1, T0, T1);
             rv_sub(R, S1, S1, T1);
@@ -1694,7 +1888,7 @@ static void translate(dsp56k_t *d, uint16_t start, unsigned max)
             if (len > 1) {
                 c += 2 + (int32_t)d->fws[(uint16_t)(at + 1) >> 8];
             }
-            if (d->ws[2] && target >= 0x200) {
+            if (d->ws[2] && !((d->omr & 3) != 3 && target < 0x200)) {
                 c += 2 * (int32_t)d->ws[2];             /* (the pipeline's refill: jump()) */
             }
             rv_addi(R, S1, S1, -c);
@@ -1742,7 +1936,7 @@ static void translate(dsp56k_t *d, uint16_t start, unsigned max)
         }
     }
     if (k == 0 || R->full) {
-        j->heat[start] = 255;                           /* (no block here) */
+        spg->heat[start & 255] = 255;                   /* (no block here) */
         return;
     }
     if (jumped && target != at) {
@@ -1764,7 +1958,7 @@ static void translate(dsp56k_t *d, uint16_t start, unsigned max)
         rv_jalr(R, X0, T6, lo);
     }
     if (R->full || !rv_link(R)) {
-        j->heat[start] = 255;
+        spg->heat[start & 255] = 255;
         return;
     }
     size_t bytes = (size_t)((uint8_t *)R->p - j->top);
@@ -1781,15 +1975,15 @@ static void translate(dsp56k_t *d, uint16_t start, unsigned max)
 #endif
     sync_code(j->top, bytes);
     j->top = (uint8_t *)(((uintptr_t)R->p + 15) & ~(uintptr_t)15);
-    j->blk[start] = (jit_block_t){ .entry = entry, .end = at, .last = last, .scale = x->scale };
+    spg->blk[start & 255] = (jit_block_t){ .entry = entry, .last = last, .scale = x->scale };
     for (unsigned i = 1; i < k; i++) {                  /* (its words as entries, where none is) */
-        if (ent[i] && !j->blk[ent_at[i]].entry) {
-            j->blk[ent_at[i]] = (jit_block_t){ .entry = ent[i], .end = at, .last = last, .scale = x->scale,
-                                               .k0 = (uint8_t)i };
+        jit_block_t *b = &j->page[ent_at[i] >> 8]->blk[ent_at[i] & 255];
+        if (ent[i] && !b->entry) {
+            *b = (jit_block_t){ .entry = ent[i], .last = last, .scale = x->scale, .k0 = (uint8_t)i };
         }
     }
-    for (uint16_t a = start; a < at; a++) {
-        j->covered[a] = 1;
+    for (uint16_t a = start; a != at; a++) {            /* (its words' pages were taken above) */
+        j->page[a >> 8]->covered[a & 255] = 1;
     }
     j->st.translations++;
     j->st.blocks++;
@@ -1804,14 +1998,15 @@ static void translate(dsp56k_t *d, uint16_t start, unsigned max)
 int dsp56k_jit_step(dsp56k_t *d)
 {
     jit_t *j = d->jit;
-    if (!j || !((d->omr & 3) == 0 || (d->omr & 3) == 2) || d->pc >= JIT_PWORDS) {
+    if (!j) {
         return -1;
     }
     drop_all(j);
     uint16_t pc = d->pc;
     translate(d, pc, 1);
-    jit_block_t *b = &j->blk[pc];
-    if (!b->entry) {
+    jit_page_t *pg = j->page[pc >> 8];
+    jit_block_t *b = pg ? &pg->blk[pc & 255] : NULL;
+    if (!b || !b->entry) {
         return -1;
     }
     uint64_t start = d->clk;
@@ -1862,13 +2057,14 @@ bool dsp56k_jit_init(dsp56k_t *d, void *state, void *code, uint32_t code_bytes)
     o_ssh = (int32_t)offsetof(dsp56k_t, ssh);
     if (!imm12(o_insns) || !imm12(o_attn) || !imm12(o_sr) || !imm12(o_m + 16) || sizeof(d->attn) != 1 ||
         !imm12(o_la) || !imm12(o_lc) || !imm12(o_sp) || !imm12(o_ssh + 32) || sizeof(d->la) != 2 ||
-        sizeof(d->lc) != 2 || sizeof(d->sp) != 1 || sizeof(d->ssh[0]) != 2 || sizeof(jit_block_t) != 12 ||
+        sizeof(d->lc) != 2 || sizeof(d->sp) != 1 || sizeof(d->ssh[0]) != 2 || sizeof(jit_block_t) != 8 ||
         !imm12((int32_t)offsetof(dsp56k_t, scale)) || sizeof(d->scale) != 1 ||
         sizeof(d->sr) != 2 || sizeof(d->r[0]) != 2 || code_bytes < JIT_ROOM + 4096 || !state || !code) {
         return false;
     }
     jit_t *j = state;
     memset(j, 0, sizeof(*j));
+    memset(j->dead.heat, 255, sizeof(j->dead.heat));   /* (no block is ever made there) */
     j->d = d;
     j->code = code;
     j->end = j->code + code_bytes;
