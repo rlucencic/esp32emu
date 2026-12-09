@@ -109,6 +109,24 @@ static void synth_setup(dsp56k_t *d)
     dsp56k_map(d, DSP56K_X, 0, 0, NULL);                /* (the pages for the OMR) */
 }
 
+static void *s_jit_state, *s_jit_code;
+static uint32_t s_jit_bytes;
+static uint32_t s_words;
+
+/* An SSI word (the core's frame clock) */
+static void bench_frame(void *ctx)
+{
+    unsigned f;
+    dsp56k_ssi_slot(ctx, 0, DSP56K_SSI_RX_VALID | (s_words++ & 1 ? 0 : DSP56K_SSI_FIRST), &f);
+}
+
+void dsp56k_bench_jit(void *state, void *code, uint32_t code_bytes)
+{
+    s_jit_state = state;
+    s_jit_code = code;
+    s_jit_bytes = code_bytes;
+}
+
 void dsp56k_bench(dsp56k_t *d, uint32_t *sram, int which, uint32_t ms, uint32_t *insns, uint32_t *words)
 {
     memset(sram, 0, 0x8000 * sizeof(uint32_t));
@@ -120,22 +138,20 @@ void dsp56k_bench(dsp56k_t *d, uint32_t *sram, int which, uint32_t ms, uint32_t 
     } else {
         idle_setup(d);
     }
-    uint64_t step = ((uint64_t)BENCH_HZ << 32) / BENCH_WORDS, next = (d->clk << 32) + step, target = d->clk;
-    uint32_t n = 0, i0 = d->insns;
+    if (s_jit_state) {
+        dsp56k_jit_init(d, s_jit_state, s_jit_code, s_jit_bytes);
+    }
+    uint64_t step = ((uint64_t)BENCH_HZ << 32) / BENCH_WORDS, target = d->clk;
+    uint32_t i0 = d->insns;
+    s_words = 0;
+    d->bus.ctx = d;
+    dsp56k_ssi_frames(d, bench_frame, d->clk + (step >> 32), step);  /* (as esp32sgi's ip12.c: the SSI's words) */
     for (uint32_t t = 0; t < ms; t++) {
-        target += BENCH_HZ / 1000;
-        while (d->clk < target) {                       /* (as esp32sgi's ip12.c: to each SSI word) */
-            uint64_t slot = next >> 32;
-            d->until = slot < target ? slot : target;
-            dsp56k_run(d);
-            while (d->clk >= next >> 32) {
-                unsigned f;
-                dsp56k_ssi_slot(d, 0, DSP56K_SSI_RX_VALID | (n & 1 ? 0 : DSP56K_SSI_FIRST), &f);
-                n++;
-                next += step;
-            }
-        }
+        target += BENCH_HZ / 1000;                      /* (a run a millisecond, as ip12.c's sync) */
+        d->until = target;
+        dsp56k_run(d);
+        dsp56k_ssi_frames_due(d);
     }
     *insns = d->insns - i0;
-    *words = n;
+    *words = s_words;
 }

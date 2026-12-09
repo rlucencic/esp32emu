@@ -74,6 +74,11 @@ enum {
 
 static void build_pages(dsp56k_t *d, bool data, bool fetch);
 static void build_waits(dsp56k_t *d);
+#ifdef DSP56K_JIT
+static void jit_run(dsp56k_t *d);
+static void jit_flush(dsp56k_t *d);
+static void jit_write_p(dsp56k_t *d, uint16_t a, uint32_t v);
+#endif
 static void push(dsp56k_t *d, uint16_t hi, uint16_t lo);
 static void host_update(dsp56k_t *d);
 
@@ -101,8 +106,10 @@ static void build_pages(dsp56k_t *d, bool data, bool fetch)
         }
         d->rpage[DSP56K_X][0xFF] = d->wpage[DSP56K_X][0xFF] = NULL;    /* the on-chip peripherals */
         if (mode != 3) {
-            d->wpage[DSP56K_P][0] = d->pram;
-            d->wpage[DSP56K_P][1] = d->pram + 256;
+            /* (with the translator, writes there go the slow way: they drop
+               its blocks, slow_write()) */
+            d->wpage[DSP56K_P][0] = d->jit ? NULL : d->pram;
+            d->wpage[DSP56K_P][1] = d->jit ? NULL : d->pram + 256;
             d->rpage[DSP56K_P][0] = mode == 1 ? d->boot_page : d->pram;
             d->rpage[DSP56K_P][1] = mode == 1 ? d->boot_page : d->pram + 256;
         }
@@ -168,6 +175,13 @@ static void slow_write(dsp56k_t *d, int space, uint16_t a, uint32_t v)
         periph_write(d, a, v);
         return;
     }
+#ifdef DSP56K_JIT
+    if (space == DSP56K_P && d->jit && (d->map_omr & 3) != 3 && a < 0x200) {
+        d->cyc += d->dws[DSP56K_P][a >> 8];             /* (the internal P: RAM: as mem_write()'s page) */
+        jit_write_p(d, a, v);
+        return;
+    }
+#endif
     if (space != DSP56K_P && a >= 0x100 && a < 0x200 && (d->omr & DSP56K_DE)) {
         return;                                     /* the data ROMs */
     }
@@ -198,6 +212,11 @@ static void build_waits(dsp56k_t *d)
     for (unsigned p = 0; p < DSP56K_PAGES; p++) {
         d->fws[p] = ((d->omr & 3) != 3 && p < 2) ? 0 : d->ws[2];
     }
+#ifdef DSP56K_JIT
+    if (d->jit) {
+        jit_flush(d);                                   /* (its blocks have the old waits and pages) */
+    }
+#endif
 }
 
 /* A mapped page's wait states (Y:$FFC0-$FFFF: the I/O field) */
@@ -273,6 +292,12 @@ uint32_t dsp56k_peek(const dsp56k_t *d, int space, uint16_t a)
 
 void dsp56k_poke(dsp56k_t *d, int space, uint16_t a, uint32_t v)
 {
+#ifdef DSP56K_JIT
+    if (space == DSP56K_P && d->jit && (d->map_omr & 3) != 3 && a < 0x200) {
+        jit_write_p(d, a, v);
+        return;
+    }
+#endif
     uint32_t *p = d->wpage[space][a >> 8];
     if (!p && !(space == DSP56K_X && a >= 0xFFC0)) {
         p = d->ext[space][a >> 8];
@@ -1654,7 +1679,9 @@ static void ssi_reset(dsp56k_t *d)
 
 uint32_t dsp56k_ssi_slot(dsp56k_t *d, uint32_t rx, unsigned rx_flags, unsigned *tx_flags)
 {
-    d->attn = true;
+    if (d->ssi.crb & (SSI_TIE | SSI_RIE)) {
+        d->attn = true;                                 /* (TDE and RDF: requests only with these) */
+    }
     unsigned f = 0;
     uint32_t tx = 0;
     if ((d->pcc & 0x1F8) == 0) {                        /* the SSI held in reset */
@@ -1748,7 +1775,13 @@ static void periph_reset(dsp56k_t *d)
 
 static uint32_t periph_read(dsp56k_t *d, uint16_t a)
 {
-    d->attn = true;
+    /* Attention only where a machine's callback runs (the host interface's
+       HREQ, the ports): a read otherwise changes nothing or takes a request
+       away (RX's, the SCI's), which makes no interrupt due (2026-12-08: the
+       PROM's chime polls SSISR every sample, and each took the full step) */
+    if (a == 0xFFEB || a == 0xFFE4 || a == 0xFFE5) {
+        d->attn = true;
+    }
     switch (a) {
     case 0xFFFF: return d->ipr;
     case 0xFFFE: return d->bcr;
@@ -1791,7 +1824,9 @@ static uint32_t periph_read(dsp56k_t *d, uint16_t a)
 
 static void periph_write(dsp56k_t *d, uint16_t a, uint32_t v)
 {
-    d->attn = true;
+    if (a != 0xFFEF) {
+        d->attn = true;                                 /* (TX only takes TDE's request away: none due) */
+    }
     switch (a) {
     case 0xFFFF:
         d->ipr = (uint16_t)(v & 0xFC3F);
@@ -1924,6 +1959,8 @@ void dsp56k_init(dsp56k_t *d, const dsp56k_bus_t *bus)
         d->boot_page[i] = dsp56k_bootrom[i & 31];
     }
     d->next_timer = UINT64_MAX;
+    d->frame_next = UINT64_MAX;
+    d->frame_step = 1ull << 32;
     dsp56k_set_reset(d, true, 0);
 }
 
@@ -2516,6 +2553,50 @@ static void loop_end(dsp56k_t *d)
     }
 }
 
+/* The machine's SSI frames due now (dsp56k_ssi_frames()) */
+static void frames(dsp56k_t *d)
+{
+    while (d->clk >= d->frame_next) {
+        d->frame(d->bus.ctx);
+        uint64_t s = d->frame_step + d->frame_frac;
+        d->frame_frac = (uint32_t)s;
+        d->frame_next += s >> 32;
+    }
+}
+
+void dsp56k_ssi_frames(dsp56k_t *d, void (*frame)(void *ctx), uint64_t next, uint64_t period_q32)
+{
+    d->frame = frame;
+    d->frame_next = frame ? next : UINT64_MAX;
+    d->frame_step = period_q32 ? period_q32 : 1ull << 32;
+    d->attn = true;
+}
+
+/* Those due while RESET is held: dropped (the SSI can't take them), the
+ * next a period on */
+static void drop_frames(dsp56k_t *d)
+{
+    if (d->clk >= d->frame_next) {
+        uint32_t p = (uint32_t)(d->frame_step >> 32);
+        d->frame_next = d->clk + (p ? p : 1);
+    }
+}
+
+void dsp56k_ssi_frames_due(dsp56k_t *d)
+{
+    if (d->in_reset) {
+        drop_frames(d);
+    } else {
+        frames(d);
+    }
+}
+
+/* The next event a run stops at: the SCI timer's tick, the SSI's frame */
+static inline uint64_t next_event(const dsp56k_t *d)
+{
+    return d->next_timer < d->frame_next ? d->next_timer : d->frame_next;
+}
+
 /* The SCI timer and other timed events up to now */
 static void events(dsp56k_t *d)
 {
@@ -2534,7 +2615,7 @@ static inline void after(dsp56k_t *d, uint16_t at, uint32_t w, uint8_t vec_word)
            to the next event, the run's end or the SCI timer, unless an interrupt
            would be taken first */
         d->spin = false;
-        uint64_t to = d->until < d->next_timer ? d->until : d->next_timer;
+        uint64_t to = d->until < next_event(d) ? d->until : next_event(d);
         if (to > d->clk && d->cyc && !vec_word && arbitrate(d) < 0) {
             uint64_t n = (to - d->clk + d->cyc - 1) / d->cyc;  /* (whole turns of the loop) */
             d->clk += n * d->cyc;
@@ -3082,6 +3163,9 @@ static int step(dsp56k_t *d)
     }
     uint64_t start = d->clk;
     bool taken = false, none = false;                   /* (an interrupt taken; arbitration found none) */
+    if (d->clk >= d->frame_next && !d->in_vector) {
+        frames(d);                                      /* (the SSI's frame: never between a vector's words) */
+    }
 again:
     d->attn = false;
     if (d->omr_data_delay && --d->omr_data_delay == 0) {
@@ -3101,8 +3185,8 @@ again:
         } else if (d->wait_state) {
             /* WAIT/STOP: to the next event or the run's end */
             uint64_t to = d->until > d->clk ? d->until : d->clk + 2;
-            if (d->next_timer < to) {
-                to = d->next_timer;
+            if (next_event(d) < to) {
+                to = next_event(d);
             }
             d->clk = to > d->clk ? to : d->clk + 2;
             d->attn = true;
@@ -3113,8 +3197,8 @@ again:
                 d->idle_clk = 0;                        /* reached, or A changed: the loop runs */
             } else {
                 uint64_t to = d->until < d->idle_clk ? d->until : d->idle_clk;
-                if (d->next_timer < to) {
-                    to = d->next_timer;
+                if (next_event(d) < to) {
+                    to = next_event(d);
                 }
                 if (to > d->clk) {
                     d->clk = to;
@@ -3209,10 +3293,10 @@ static void interrupts(dsp56k_t *d)
                     d->idle_clk = 0;                    /* reached, or A changed: the loop runs */
                 } else {
                     uint64_t to = d->until < d->idle_clk ? d->until : d->idle_clk;
-                    if (d->next_timer < to) {
-                        to = d->next_timer;
+                    if (next_event(d) < to) {
+                        to = next_event(d);
                     }
-                    d->clk = to;                        /* (to > clk: dsp56k_run()'s clk < until, next_timer) */
+                    d->clk = to;                        /* (to > clk: dsp56k_run()'s clk < until, next events) */
                     d->attn = true;
                 }
             }
@@ -3244,7 +3328,7 @@ static void interrupts(dsp56k_t *d)
             if (vec_word == 1 && d->pc == (uint16_t)(d->vec_addr + 1)) {
                 d->in_vector = 2;                       /* the second word next */
                 if (d->rep_count || d->wait_state || d->omr_data_delay || d->omr_fetch_delay ||
-                    d->clk >= d->next_timer) {
+                    d->clk >= next_event(d)) {
                     step(d);                            /* (the second word as step() would: at once) */
                     return;
                 }
@@ -3257,7 +3341,7 @@ static void interrupts(dsp56k_t *d)
         /* the next arbitration at once, while still nothing else needs the
            full step and the run isn't over (as dsp56k_run() would) */
         if (d->clk >= d->until || d->rep_count || d->wait_state || d->omr_data_delay || d->omr_fetch_delay ||
-            (d->sr & DSP56K_T) || d->clk >= d->next_timer || (d->idle_clk && d->pc != d->idle_pc)) {
+            (d->sr & DSP56K_T) || d->clk >= next_event(d) || (d->idle_clk && d->pc != d->idle_pc)) {
             return;
         }
     }
@@ -3269,7 +3353,13 @@ static void interrupts(dsp56k_t *d)
  * too) */
 static void run_fast(dsp56k_t *d)
 {
-    uint64_t stop = d->until < d->next_timer ? d->until : d->next_timer, clk = d->clk;
+#ifdef DSP56K_JIT
+    if (d->jit) {
+        jit_run(d);                                     /* (the translator's blocks where it has them) */
+        return;
+    }
+#endif
+    uint64_t stop = d->until < next_event(d) ? d->until : next_event(d), clk = d->clk;
     uint32_t *ops = d->ops, mask = d->ops_mask, n = 0;
     do {
         clk = run_one(d, clk, ops, mask);
@@ -3293,9 +3383,13 @@ void dsp56k_run(dsp56k_t *d)
 {
     d->attn = true;                                     /* (the machine may have changed anything) */
     while (d->clk < d->until) {
+        if (d->clk >= d->frame_next && !d->in_reset && !d->in_vector) {
+            frames(d);                                  /* (the SSI's frame: as the machine between runs) */
+        }
         if (d->attn || d->clk >= d->next_timer) {
             if (d->in_reset) {
                 d->clk = d->until;
+                drop_frames(d);
                 return;
             }
             if (!d->in_vector && !d->rep_count && !d->wait_state && !d->omr_data_delay && !d->omr_fetch_delay &&
@@ -3363,3 +3457,34 @@ int dsp56k_insn_words(uint32_t w)
         return 1;
     }
 }
+
+#ifdef DSP56K_JIT
+#define DSP56K_JIT_HERE
+#include "dsp56k_jit.c"
+#else
+uint32_t dsp56k_jit_state_bytes(void)
+{
+    return 0;
+}
+
+bool dsp56k_jit_init(dsp56k_t *d, void *state, void *code, uint32_t code_bytes)
+{
+    (void)d;
+    (void)state;
+    (void)code;
+    (void)code_bytes;
+    return false;
+}
+
+void dsp56k_jit_stats(const dsp56k_t *d, dsp56k_jit_stats_t *st)
+{
+    (void)d;
+    memset(st, 0, sizeof(*st));
+}
+
+int dsp56k_jit_step(dsp56k_t *d)
+{
+    (void)d;
+    return -1;
+}
+#endif

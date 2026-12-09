@@ -3,13 +3,23 @@
  * (dsp56k.h's `reference`: execute() for every word). The run takes a short
  * way while nothing can make an interrupt due (`attn`), its words (and the
  * step's) by their decoded forms. Random programs (random words at P:$0100,
- * random fast and long interrupt vectors, random registers, IPR, SR, the
+ * random fast and long interrupt vectors (now and then a word of the SSI's),
+ * random registers, IPR, SR, the
  * SSI and the SCI timer on, wait states) run both ways with the same
  * outside events at the same clocks (SSI words, IRQA/IRQB edges, NMI, host
  * writes and reads, the machine's idle wait at a loop head or the PC): every register, the stack, the peripherals' state and
  * all memory must come out the same.
  *
  *   runcheck [programs [seed]]
+ *
+ * Every 32nd a fixed program: a block entered from blocks made in two
+ * scaling modes. Every fourth program has its SSI words as frames inside the core
+ * (dsp56k_ssi_frames(): taken at the first instruction boundary at or past
+ * each frame's clock either way) instead of outside events; the words sent
+ * are compared too.
+ *
+ * Built with DSP56K_JIT (runcheck_jit): the run's core has the translator
+ * (dsp56k_jit.c, its code through rvjit's host/rvsim.c), the step's not.
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -20,10 +30,33 @@
 typedef struct {
     dsp56k_t d;
     uint32_t x[65536], y[65536], p[65536];
+    uint32_t frames;                                    /* (the SSI's frames from the core: count, TX hash) */
+    uint64_t tx_hash;
 } inst_t;
 
 static inst_t s_a, s_b;
 static uint64_t s_rng;
+#ifdef DSP56K_JIT
+static void *s_jit_state, *s_jit_code;
+#define JIT_CODE (1u << 20)
+#endif
+
+/* The run's core with the translator (DSP56K_JIT builds) */
+static void jit_on(dsp56k_t *d)
+{
+#ifdef DSP56K_JIT
+    if (!s_jit_state) {
+        s_jit_state = malloc(dsp56k_jit_state_bytes());
+        s_jit_code = aligned_alloc(128, JIT_CODE);
+    }
+    if (!dsp56k_jit_init(d, s_jit_state, s_jit_code, JIT_CODE)) {
+        printf("runcheck: the translator didn't start\n");
+        exit(1);
+    }
+#else
+    (void)d;
+#endif
+}
 
 static uint32_t rnd(void)
 {
@@ -90,13 +123,25 @@ static void setup(inst_t *s, uint64_t seed)
             dsp56k_poke(d, DSP56K_P, at, 0);
             dsp56k_poke(d, DSP56K_P, (uint16_t)(at + 1), 0);
         } else {
+            /* (now and then the second word the SSI's: TX written, SSISR or RX read) */
+            static const uint32_t ssi[3] = { 0x08CE2F, 0x084E2E, 0x084E2F };
             dsp56k_poke(d, DSP56K_P, at, rnd() & 0xFFFFFF);
-            dsp56k_poke(d, DSP56K_P, (uint16_t)(at + 1), rnd() % 2 ? rnd() & 0xFFFFFF : 0);
+            uint32_t w2 = rnd() % 2 ? rnd() & 0xFFFFFF : 0;
+            if (rnd() % 4 == 0) {
+                w2 = ssi[rnd() % 3];
+            }
+            dsp56k_poke(d, DSP56K_P, (uint16_t)(at + 1), w2);
         }
     }
-    /* the program: random words, some of them a word repeated (loops), then back */
+    /* the program: random words, some of them a word repeated (loops), then back
+       (every other program mostly parallel moves, polls and SSI writes: the
+       translator's long blocks) */
+    bool moves = (seed & 2) != 0;
     for (int i = 0x100; i < 0x180; i++) {
         uint32_t w = rnd() & 0xFFFFFF;
+        if (moves && rnd() % 8) {
+            w = (w & 0x0FFFFF) | (1 + rnd() % 15) << 20;   /* (a parallel move's top bits) */
+        }
         switch (rnd() % 16) {
         case 0: w = 0x0C0000 | (0x100 + rnd() % 0x80); break;                       /* JMP back */
         case 1: w = 0x0600A0 | (rnd() % 8) << 8; break;                             /* REP #n */
@@ -104,6 +149,20 @@ static void setup(inst_t *s, uint64_t seed)
         case 3: w = 0x0000B8 | (rnd() & 0xFF) << 8 | (rnd() % 2) << 6; break;       /* ANDI/ORI #,MR */
         case 4: w = 0x08F4BF; break;                                                /* MOVEP #,X:$FFFF */
         default: break;
+        }
+        if (moves && rnd() % 24 == 0 && i < 0x17F) {        /* (a write to the SSI's TX: MOVE A1,X:>$FFEF) */
+            dsp56k_poke(d, DSP56K_P, (uint16_t)i, 0x547000 | (rnd() % 2) << 16);
+            dsp56k_poke(d, DSP56K_P, (uint16_t)(i + 1), 0xFFEF);
+            i++;
+            continue;
+        }
+        if (moves && rnd() % 24 == 0 && i < 0x17F) {        /* (a poll of a status register: JCLR/JSET #n,X:pp,*) */
+            static const uint8_t pp[3] = { 0x2E, 0x29, 0x31 };     /* SSISR, HSR, SSR */
+            w = 0x0A8080 | (uint32_t)pp[rnd() % 3] << 8 | (rnd() % 2) << 5 | rnd() % 8;
+            dsp56k_poke(d, DSP56K_P, (uint16_t)i, w);
+            dsp56k_poke(d, DSP56K_P, (uint16_t)(i + 1), (uint32_t)i);
+            i++;
+            continue;
         }
         dsp56k_poke(d, DSP56K_P, (uint16_t)i, w);
         if ((w & 0xFF00FF) == 0x060080) {                   /* DO: its LA a little further */
@@ -115,6 +174,19 @@ static void setup(inst_t *s, uint64_t seed)
         }
     }
     dsp56k_poke(d, DSP56K_P, 0x180, 0x0C0100);              /* JMP $0100 */
+    if (seed % 32 == 9) {
+        /* one block entered from blocks made in two scaling modes (the
+           translator's chains must look at the target's): MACR rounds by it */
+        static const uint32_t prog[][2] = {
+            { 0x100, 0x0B1000 }, { 0x101, 0x0A10A0 }, { 0x102, 0x000120 },  /* BCHG #0,X:<$10; JSET #0,X:<$10,$120 */
+            { 0x103, 0x00F3B8 }, { 0x104, 0x0C0130 },                       /* ANDI #$F3,MR; JMP $130 */
+            { 0x120, 0x0004F8 }, { 0x121, 0x0C0130 },                       /* ORI #$4,MR; JMP $130 */
+            { 0x130, 0x2000D3 }, { 0x131, 0x2000D3 }, { 0x132, 0x0C0100 },  /* MACR Y0,X0,A (twice); JMP $100 */
+        };
+        for (unsigned i = 0; i < sizeof(prog) / sizeof(prog[0]); i++) {
+            dsp56k_poke(d, DSP56K_P, (uint16_t)prog[i][0], prog[i][1]);
+        }
+    }
     d->pc = 0x100;
     /* registers */
     dsp56k_set_acc(d, 0, ((int64_t)rnd() << 32 | rnd()) >> 8);
@@ -125,6 +197,9 @@ static void setup(inst_t *s, uint64_t seed)
     d->y1 = (int32_t)(rnd() << 8) >> 8;
     for (int i = 0; i < 8; i++) {
         d->r[i] = (uint16_t)rnd();
+        if (moves && rnd() % 4) {
+            d->r[i] &= 0xFF;                            /* (the internal memories: the translator's own way) */
+        }
         d->n[i] = (uint16_t)(rnd() % 4 ? rnd() % 8 : rnd());
         d->m[i] = rnd() % 4 ? 0xFFFF : (uint16_t)(rnd() % 64);
     }
@@ -145,6 +220,30 @@ static void setup(inst_t *s, uint64_t seed)
     }
 }
 
+/* An SSI frame from the core: an RX word from the frame's number, the TX
+ * word and flags hashed */
+static void frame(void *ctx)
+{
+    inst_t *s = ctx;
+    unsigned f;
+    uint32_t n = s->frames++;
+    uint32_t tx = dsp56k_ssi_slot(&s->d, (n * 0x9E3779u) & 0xFFFFFF, DSP56K_SSI_RX_VALID | (n % 4 ? 0 : DSP56K_SSI_FIRST),
+                                  &f);
+    s->tx_hash = (s->tx_hash ^ tx ^ (uint64_t)f << 24) * 0x100000001B3ull;
+}
+
+static bool s_frames;                                   /* (this program's SSI words from the core) */
+
+static void frames_on(inst_t *s, uint64_t seed)
+{
+    s->frames = 0;
+    s->tx_hash = 0;
+    if (s_frames) {
+        s->d.bus.ctx = s;
+        dsp56k_ssi_frames(&s->d, frame, 100 + seed % 200, ((uint64_t)(150 + seed % 120) << 32) | (uint32_t)(seed * 0x9E3779B9u));
+    }
+}
+
 static void events(uint64_t end)
 {
     s_nev = 0;
@@ -154,7 +253,10 @@ static void events(uint64_t end)
         if (t >= end) {
             break;
         }
-        s_ev[s_nev++] = (ev_t){ t, EV_SLOT, rnd() & 0xFFFFFF, rnd() % 4 == 0 };
+        uint32_t a = rnd() & 0xFFFFFF, b = rnd() % 4 == 0;
+        if (!s_frames) {
+            s_ev[s_nev++] = (ev_t){ t, EV_SLOT, a, b };
+        }
         switch (rnd() % 24) {
         case 0: s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_IRQA, rnd() % 2, 0 }; break;
         case 1: s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_IRQB, rnd() % 2, 0 }; break;
@@ -224,6 +326,7 @@ static const char *differs(void)
     memset((char *)&a + lo, 0, hi - lo);
     memset((char *)&b + lo, 0, hi - lo);
     a.attn = b.attn = false;
+    a.cyc = b.cyc = 0;                                  /* (an instruction's own: the translator's don't keep it) */
     a.reference = b.reference = false;                  /* (the reference's own flag) */
     a.ops = b.ops = NULL;                               /* (the decoded words: each run's own) */
     a.ops_mask = b.ops_mask = 0;
@@ -247,6 +350,7 @@ static const char *differs(void)
                  (unsigned long long)a.clk, (unsigned long long)b.clk, a.insns, b.insns);
         return why;
     }
+    if (s_a.frames != s_b.frames || s_a.tx_hash != s_b.tx_hash) return "the SSI's frames";
     if (memcmp(s_a.x, s_b.x, sizeof(s_a.x))) return "X memory";
     if (memcmp(s_a.y, s_b.y, sizeof(s_a.y))) return "Y memory";
     if (memcmp(s_a.p, s_b.p, sizeof(s_a.p))) return "P memory";
@@ -260,10 +364,14 @@ static void debug(uint64_t seed)
     uint64_t full = 20000 + (seed % 5) * 20000, lo = 0, hi = full;
     while (hi - lo > 1) {
         uint64_t mid = (lo + hi) / 2;
+        s_frames = (seed & 12) == 4;
         setup(&s_a, seed);
         s_a.d.reference = true;
+        frames_on(&s_a, seed);
         events(full);
         setup(&s_b, seed);
+        frames_on(&s_b, seed);
+        jit_on(&s_b.d);
         go(&s_a.d, mid, 1);
         go(&s_b.d, mid, 0);
         if (differs()) {
@@ -275,6 +383,8 @@ static void debug(uint64_t seed)
     printf("differs from end %llu\n", (unsigned long long)hi);
     {   /* the run's last calls */
         setup(&s_b, seed);
+        frames_on(&s_b, seed);
+        jit_on(&s_b.d);
         events(full);
         dsp56k_t *r = &s_b.d;
         int i = 0;
@@ -286,13 +396,16 @@ static void debug(uint64_t seed)
             r->until = i < s_nev && s_ev[i].t < hi ? s_ev[i].t : hi;
             uint64_t c0 = r->clk; uint16_t p0 = r->pc;
             dsp56k_run(r);
-            if (r->clk + 400 > hi) printf("  run %llu..%llu (until %llu): pc %04X -> %04X vec %d idle %llu@%04X\n", (unsigned long long)c0, (unsigned long long)r->clk, (unsigned long long)r->until, p0, r->pc, r->in_vector, (unsigned long long)r->idle_clk, r->idle_pc);
+            if (r->clk + 400 > hi) printf("  run %llu..%llu (until %llu): pc %04X -> %04X vec %d idle %llu@%04X timer %llu pend %05X\n", (unsigned long long)c0, (unsigned long long)r->clk, (unsigned long long)r->until, p0, r->pc, r->in_vector, (unsigned long long)r->idle_clk, r->idle_pc, (unsigned long long)r->next_timer, r->pending);
         }
     }
     setup(&s_b, seed);
+    frames_on(&s_b, seed);
+    jit_on(&s_b.d);
     events(full);
     go(&s_b.d, hi, 0);
     setup(&s_a, seed);
+    frames_on(&s_a, seed);
     s_a.d.reference = true;
     go(&s_a.d, lo > 300 ? lo - 300 : 0, 1);
     dsp56k_t *d = &s_a.d;
@@ -308,15 +421,27 @@ static void debug(uint64_t seed)
         d->until = i < s_nev && s_ev[i].t < hi ? s_ev[i].t : hi;
         char dis[64];
         dsp56k_disassemble(d, d->pc, dis, sizeof(dis));
-        printf("  %6llu %04X %-36s SR %04X SP %02X LA %04X LC %04X vec %d rep %u pend %05X\n",
+        printf("  %6llu %04X %-36s SR %04X SP %02X LA %04X LC %04X vec %d rep %u pend %05X timer %llu\n",
                (unsigned long long)d->clk, d->pc, dis, d->sr, d->sp, d->la, d->lc, d->in_vector, d->rep_count,
-               d->pending);
+               d->pending, (unsigned long long)d->next_timer);
         dsp56k_step(d);
     }
     printf("step: pc %04X clk %llu SR %04X SP %02X LA %04X LC %04X A %014llX B %014llX\n", s_a.d.pc,
            (unsigned long long)s_a.d.clk, s_a.d.sr, s_a.d.sp, s_a.d.la, s_a.d.lc,
            (unsigned long long)dsp56k_acc(&s_a.d, 0) & 0xFFFFFFFFFFFFFFull,
            (unsigned long long)dsp56k_acc(&s_a.d, 1) & 0xFFFFFFFFFFFFFFull);
+    {
+        const char *why = differs();
+        printf("differs: %s\n", why ? why : "(nothing)");
+        if (getenv("RUNCHECK_LIST")) {                  /* (P: words around an address) */
+            unsigned a0 = (unsigned)strtoul(getenv("RUNCHECK_LIST"), NULL, 16);
+            for (unsigned a = a0; a < a0 + 12; a++) {
+                char dis[64];
+                dsp56k_disassemble(&s_a.d, (uint16_t)a, dis, sizeof(dis));
+                printf("  P:%04X %06X %s\n", a, dsp56k_peek(&s_a.d, DSP56K_P, (uint16_t)a), dis);
+            }
+        }
+    }
     printf("run:  pc %04X clk %llu SR %04X SP %02X LA %04X LC %04X A %014llX B %014llX\n", s_b.d.pc,
            (unsigned long long)s_b.d.clk, s_b.d.sr, s_b.d.sp, s_b.d.la, s_b.d.lc,
            (unsigned long long)dsp56k_acc(&s_b.d, 0) & 0xFFFFFFFFFFFFFFull,
@@ -334,17 +459,24 @@ int main(int argc, char **argv)
     uint64_t seed0 = argc > 2 ? strtoull(argv[2], NULL, 0) : 1;
     int bad = 0;
     uint64_t insns = 0, ints = 0;
+#ifdef DSP56K_JIT
+    dsp56k_jit_stats_t jst = { 0 };
+#endif
     for (int k = 0; k < n; k++) {
         uint64_t seed = seed0 + (uint64_t)k;
         uint64_t end = 20000 + (seed % 5) * 20000;
+        s_frames = (seed & 12) == 4;
         setup(&s_a, seed);
         s_a.d.reference = !self;                        /* (execute() and the requests in full: the reference) */
+        frames_on(&s_a, seed);
         events(end);
         setup(&s_b, seed);
+        frames_on(&s_b, seed);
         if (seed & 1) {
             static uint32_t ops[DSP56K_OPS_FULL];
             dsp56k_set_ops(&s_b.d, ops);                /* (half the runs with a machine's full table) */
         }
+        jit_on(&s_b.d);
         go(&s_a.d, end, 1);
         go(&s_b.d, end, self);
         const char *why = differs();
@@ -355,7 +487,23 @@ int main(int argc, char **argv)
                 printf("  FAILED: seed %llu: %s\n", (unsigned long long)seed, why);
             }
         }
+#ifdef DSP56K_JIT
+        dsp56k_jit_stats_t st;
+        dsp56k_jit_stats(&s_b.d, &st);
+        jst.blocks += st.translations;
+        jst.runs += st.runs;
+        jst.insns += st.insns;
+        jst.helped += st.helped;
+        jst.chained += st.chained;
+        jst.frames += st.frames;
+#endif
     }
+#ifdef DSP56K_JIT
+    printf("runcheck: the translator made %u blocks, ran them %llu times (and %llu from blocks): %llu instructions "
+           "(%llu by the core's code); %llu SSI frames inside blocks\n", jst.blocks, (unsigned long long)jst.runs,
+           (unsigned long long)jst.chained, (unsigned long long)jst.insns, (unsigned long long)jst.helped,
+           (unsigned long long)jst.frames);
+#endif
     printf("runcheck: %d programs (%llu instructions), %d differ\n", n, (unsigned long long)insns, bad);
     return bad ? 1 : 0;
 }

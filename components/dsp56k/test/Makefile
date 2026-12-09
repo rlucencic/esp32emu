@@ -15,7 +15,12 @@ PYTHON ?= python3
 SRC = ../dsp56k.c ../dsp56k_dis.c ../dsp56k_rom.c
 BENCH = ../dsp56k_bench.c
 
-all: build/dsprun build/cases build/runcheck build/insncheck build/a56
+# The translator's builds (dsp56k_jit.c): its code run by rvjit's simulator,
+# which needs every address in 32 bits (not position independent)
+JIT = -DDSP56K_JIT -I../../rvjit/include -fno-pie -no-pie
+RVSIM = ../../rvjit/host/rvsim.c
+
+all: build/dsprun build/cases build/runcheck build/insncheck build/runcheck_jit build/insncheck_jit build/a56
 
 build/cases: cases.c $(SRC) ../include/dsp56k.h
 	@mkdir -p build
@@ -29,6 +34,14 @@ build/insncheck: insncheck.c $(SRC) ../include/dsp56k.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I../include -o $@ insncheck.c $(SRC)
 
+build/runcheck_jit: runcheck.c $(SRC) ../dsp56k_jit.c ../include/dsp56k.h ../../rvjit/include/rv.h $(RVSIM)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(JIT) -I../include -o $@ runcheck.c $(SRC) $(RVSIM)
+
+build/insncheck_jit: insncheck.c $(SRC) ../dsp56k_jit.c ../include/dsp56k.h ../../rvjit/include/rv.h $(RVSIM)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(JIT) -I../include -o $@ insncheck.c $(SRC) $(RVSIM)
+
 build/dsprun: dsprun.c $(SRC) ../include/dsp56k.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I../include -o $@ dsprun.c $(SRC)
@@ -40,6 +53,8 @@ test: all
 	./build/cases
 	./build/runcheck
 	./build/insncheck
+	./build/runcheck_jit
+	./build/insncheck_jit
 	$(PYTHON) -I programs.py
 	$(PYTHON) -I roundtrip.py
 

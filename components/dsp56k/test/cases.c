@@ -2,7 +2,8 @@
  * DSP56001 core tests that programs alone can't drive (dsp56k.h): the
  * bootstrap ROM through the host interface and from an EPROM, interrupts
  * (fast, long, IRQA edge and level, host commands, SWI, the illegal
- * instruction, priorities), the SCI timer, the SSI's slots, the host
+ * instruction, priorities), the SCI timer, the SSI's slots (and its frames
+ * from the core's clock), the host
  * interface's flags. Instruction words hand-assembled (and checked with
  * a56 where noted).
  */
@@ -455,6 +456,97 @@ static void test_idle(void)
     CHECK("idle: a reset ends it", s_d.idle_clk, 0);
 }
 
+/* dsp56k_ssi_frames(): the SSI's frames from the core's own clock, taken at
+ * the first instruction boundary at or past each, the run going on across
+ * them: a TDE poll's spin and WAIT end there; none while RESET is held */
+static unsigned s_nframes;
+static uint64_t s_frame_clk[64];
+static uint32_t s_frame_tx[64];
+static unsigned s_frame_flags[64];
+
+static void frame(void *ctx)
+{
+    (void)ctx;
+    unsigned f, k = s_nframes++;
+    uint32_t tx = dsp56k_ssi_slot(&s_d, 0x100 + k, DSP56K_SSI_RX_VALID | DSP56K_SSI_FIRST, &f);
+    if (k < 64) {
+        s_frame_clk[k] = s_d.clk;
+        s_frame_tx[k] = tx;
+        s_frame_flags[k] = f;
+    }
+}
+
+static void test_frames(void)
+{
+    /* a sender: wait for TDE, write A to TX, A + 1, again */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x0AAE86);       /* JCLR #6,X:$FFEE,$0100 (TDE) */
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x000100);
+    dsp56k_poke(&s_d, DSP56K_P, 0x102, 0x08CE2F);       /* MOVEP A,X:<<$FFEF (TX) */
+    dsp56k_poke(&s_d, DSP56K_P, 0x103, 0x200040);       /* ADD X0,A */
+    dsp56k_poke(&s_d, DSP56K_P, 0x104, 0x0C0100);       /* JMP $0100 */
+    s_d.x0 = 1;
+    s_d.pcc = 0x1F8;
+    s_d.ssi.crb = 0x1000;                               /* TE */
+    s_nframes = 0;
+    uint64_t t0 = s_d.clk, period = 300;
+    dsp56k_ssi_frames(&s_d, frame, t0 + period, period << 32 | 0x80000000u);   /* (300.5 clocks) */
+    s_d.until = t0 + 40 * period + 100;
+    dsp56k_run(&s_d);
+    CHECK("frames: one run, to its end", s_d.clk >= s_d.until && s_d.clk < s_d.until + 8, 1);
+    CHECK("frames: all of them", s_nframes, 40);
+    int late = 0, words = 0;
+    for (unsigned k = 0; k < 40; k++) {
+        uint64_t due = t0 + period + (k * (period * 2 + 1)) / 2;
+        late += s_frame_clk[k] < due || s_frame_clk[k] >= due + 8;
+        words += s_frame_tx[k] == k && s_frame_flags[k] == DSP56K_SSI_TX_VALID;
+    }
+    CHECK("frames: each at its clock (the poll's spin ends there)", late, 0);
+    CHECK("frames: each frame the next word, no underrun", words, 40);
+
+    /* WAIT and the receive interrupt: each frame's word read in its vector */
+    fresh(0);
+    s_d.pc = 0x100;
+    dsp56k_poke(&s_d, DSP56K_P, 0x100, 0x000086);       /* WAIT */
+    dsp56k_poke(&s_d, DSP56K_P, 0x101, 0x0C0100);       /* JMP $0100 */
+    dsp56k_poke(&s_d, DSP56K_P, 0x0C, 0x084E2F);        /* the SSI's receive vector: MOVEP X:<<$FFEF,A */
+    dsp56k_poke(&s_d, DSP56K_P, 0x0D, 0x200040);        /* ADD X0,A (a count in A0... A1 + 1) */
+    s_d.x0 = 0;
+    s_d.sr = 0;
+    s_d.ipr = 0x1000;                                   /* SSI level 0 */
+    s_d.pcc = 0x1F8;
+    s_d.ssi.crb = 0xA000;                               /* RE, RIE */
+    s_nframes = 0;
+    t0 = s_d.clk;
+    dsp56k_ssi_frames(&s_d, frame, t0 + period, period << 32);
+    s_d.until = t0 + 10 * period + 50;
+    dsp56k_run(&s_d);
+    CHECK("frames: WAIT wakes at each (the word of the tenth in A)", s_nframes == 10 &&
+          dsp56k_acc(&s_d, 0) >> 24 == 0x100 + 9 && !(s_d.ssi.sr & 0x20), 1);
+
+    /* RESET held: none, those due dropped; out of it, the machine's catch-up
+       at a run's end */
+    fresh(0);
+    s_nframes = 0;
+    t0 = s_d.clk;
+    dsp56k_ssi_frames(&s_d, frame, t0 + period, period << 32);
+    dsp56k_set_reset(&s_d, true, 0);
+    s_d.until = t0 + 5 * period;
+    dsp56k_run(&s_d);
+    dsp56k_ssi_frames_due(&s_d);
+    CHECK("frames: none while RESET is held", s_nframes, 0);
+    CHECK("frames: ... the next a period after the reset's run", s_d.frame_next, t0 + 6 * period);
+    dsp56k_set_reset(&s_d, false, 0);
+    s_d.clk = t0 + 8 * period + 1;
+    dsp56k_ssi_frames_due(&s_d);
+    CHECK("frames: those due taken by dsp56k_ssi_frames_due()", s_nframes, 3);
+    dsp56k_ssi_frames(&s_d, NULL, 0, 0);
+    s_d.clk += 10 * period;
+    dsp56k_ssi_frames_due(&s_d);
+    CHECK("frames: none once off", s_nframes == 3 && s_d.frame_next == UINT64_MAX, 1);
+}
+
 /* The ROMs: the transcription's own checks (dsp56k_rom.c) */
 static void test_roms(void)
 {
@@ -478,6 +570,7 @@ int main(void)
     test_peripherals();
     test_spin();
     test_idle();
+    test_frames();
     printf("cases: %d checks, %d failed\n", s_checks, s_fail);
     return s_fail ? 1 : 0;
 }

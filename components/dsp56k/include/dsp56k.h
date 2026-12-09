@@ -59,7 +59,8 @@
  * alone take a short path of their own (a fast interrupt's two words by
  * their decoded forms, a word that can't jump without the length check).
  * Wait states and port A by page, worked out when the OMR, BCR or map
- * changes. `reference` (the tests) runs every word by the reference
+ * changes. In DSP56K_JIT builds a machine may add the translator (below):
+ * the bench's synthesizer 61 P4 clocks a DSP instruction instead of 231. `reference` (the tests) runs every word by the reference
  * instead: test/runcheck.c compares random programs with outside events
  * both ways, test/insncheck.c each word (a quarter of them with an absolute
  * or immediate effective address: rare at random). dsp56k_bench.h measures
@@ -235,6 +236,11 @@ struct dsp56k {
     uint64_t clk;                   /* oscillator clocks since power-on */
     uint64_t until;                 /* dsp56k_run() stops before an instruction at or after this */
     uint64_t next_timer;            /* the SCI timer's next tick (UINT64_MAX: off) */
+    uint64_t frame_next;            /* the SSI's next frame on the machine's clock (dsp56k_ssi_frames(); UINT64_MAX:
+                                       none) */
+    uint64_t frame_step;            /* its period (32.32) */
+    uint32_t frame_frac;
+    void (*frame)(void *ctx);       /* the machine's, called at each (bus.ctx) */
     uint32_t wait;                  /* bus callbacks: extra clocks for the access (the WT pin) */
     bool spin;                      /* the instruction jumped to itself polling an on-chip register (or
                                        JMP *): nothing changes before the next event, its time passes */
@@ -289,10 +295,12 @@ struct dsp56k {
     uint8_t fws[DSP56K_PAGES];      /* a fetch's wait states by page for the OMR and BCR now */
     uint32_t *fpage[DSP56K_PAGES];          /* program fetches */
     uint8_t dws[3][DSP56K_PAGES];   /* a data access's (0xFF: Y:$FF00, I/O's from $FFC0: worked out) */
+    uint8_t pa[3][DSP56K_PAGES];    /* data on port A by page (2: X:$FF00, the peripherals' from $FFC0;
+                                       right after dws: the translator reaches both from one register) */
     uint32_t *rpage[3][DSP56K_PAGES];       /* data reads (internal memory, ROMs, external) */
     uint32_t *wpage[3][DSP56K_PAGES];       /* data writes (NULL for the ROMs: dropped) */
-    uint8_t pa[3][DSP56K_PAGES];    /* data on port A by page (2: X:$FF00, the peripherals' from $FFC0) */
     uint32_t *ext[3][DSP56K_PAGES];         /* dsp56k_map(): external memory (NULL: the bus) */
+    struct dsp56k_jit *jit;         /* the translator (dsp56k_jit_init(); NULL: off) */
     dsp56k_bus_t bus;
 
     uint32_t ops_own[DSP56K_OPS];   /* ops when the machine gives none (dsp56k_set_ops()) */
@@ -313,6 +321,37 @@ struct dsp56k {
 /* Set up: memory unmapped (every page NULL: the bus), held in reset with
  * mode pins 0 */
 void dsp56k_init(dsp56k_t *d, const dsp56k_bus_t *bus);
+
+/* The translator (dsp56k_jit.c, in builds with DSP56K_JIT: the ESP32-P4's
+ * and the host's tests, which run its code through rvjit's host/rvsim.c):
+ * straight runs of code in the internal P: RAM ($0000-$01FF, operating
+ * modes 0 and 2) into RISC-V, the commonest parallel moves and ALU
+ * operations by code of their own, any other word that can't jump by the
+ * core's own code from within the block; a block ends before a word that
+ * may jump, after a plain JMP and at a DO loop's end, goes on into the next
+ * block by itself (the loop's start, the JMP's target, the next address) and
+ * takes the SSI's frames inside (dsp56k_ssi_frames()), and leaves at any
+ * instruction where the run would stop otherwise (its end, the SCI timer's
+ * tick, `attn`), so a run comes out the same as without it, clock for
+ * clock. A write into the internal
+ * P: RAM drops the blocks made from that word; a new map, OMR or BCR drops
+ * them all. dsp56k_jit_init() after dsp56k_init() (and dsp56k_set_ops()):
+ * state of dsp56k_jit_state_bytes(), code space (executable: the P4's
+ * PSRAM through the cache will do, aligned to its line; 256 KB or more).
+ * False (nothing changed) without DSP56K_JIT or with too little room.
+ */
+typedef struct {
+    uint32_t blocks, translations, drops, flushes;
+    uint64_t runs, insns;           /* blocks entered by the dispatcher, instructions run in blocks */
+    uint64_t helped;                /* of those, run by the core's code from within a block */
+    uint64_t chained, frames;       /* blocks gone on to from a block; SSI frames taken inside blocks */
+} dsp56k_jit_stats_t;
+uint32_t dsp56k_jit_state_bytes(void);
+bool dsp56k_jit_init(dsp56k_t *d, void *state, void *code, uint32_t code_bytes);
+void dsp56k_jit_stats(const dsp56k_t *d, dsp56k_jit_stats_t *st);
+/* (Tests, DSP56K_JIT builds: the word at the PC as a block of its own, run;
+ * its clocks, or -1: no block can be made for it) */
+int dsp56k_jit_step(dsp56k_t *d);
 
 /* Map `words` words of external memory (a multiple of 256, page aligned)
  * from DSP address `addr` in `space` to host memory (24 bits used per
@@ -401,6 +440,21 @@ void dsp56k_host_write(dsp56k_t *d, int reg, uint8_t v);
  * sync); returns the word STD sent in it, with *tx_flags.
  */
 uint32_t dsp56k_ssi_slot(dsp56k_t *d, uint32_t rx, unsigned rx_flags, unsigned *tx_flags);
+
+/* The SSI's frames on a clock of the machine's (the Indigo's codec drives
+ * the frame sync): frame(ctx) is called at the first instruction boundary
+ * at or past each frame's clock, `next` then every `period` DSP clocks
+ * (32.32 fixed point), and calls dsp56k_ssi_slot() as the machine would
+ * between runs; the run goes on across them (its slices needn't stop at
+ * each word: 96,000 a second on the Indigo). Not between a fast
+ * interrupt's two words; while RESET is held none (those due then are
+ * dropped: the next a period after the reset's run). frame NULL: none.
+ * dsp56k_ssi_frames_due(): those due now (a machine at a run's end).
+ * dsp56k_ssi_slot() sets `attn` only with the SSI's interrupts enabled in
+ * CRB (a frame makes nothing else due).
+ */
+void dsp56k_ssi_frames(dsp56k_t *d, void (*frame)(void *ctx), uint64_t next, uint64_t period_q32);
+void dsp56k_ssi_frames_due(dsp56k_t *d);
 
 /* SCI: a frame received on RXD (8 or 9 bits as SCR's format says) */
 void dsp56k_sci_receive(dsp56k_t *d, uint16_t data);

@@ -22,3 +22,7 @@
 enum { DSP56K_BENCH_IDLE, DSP56K_BENCH_SYNTH };
 
 void dsp56k_bench(dsp56k_t *d, uint32_t *sram, int which, uint32_t ms, uint32_t *insns, uint32_t *words);
+
+/* The translator for the next benchmarks (dsp56k_jit_init()'s state and
+ * code; NULL: none, as before) */
+void dsp56k_bench_jit(void *state, void *code, uint32_t code_bytes);

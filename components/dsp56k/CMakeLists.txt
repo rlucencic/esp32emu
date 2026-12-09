@@ -8,7 +8,14 @@
 # A machine maps them noflash in a fragment of its own only if its profile
 # says so
 idf_component_register(SRCS "dsp56k.c" "dsp56k_dis.c" "dsp56k_rom.c" "dsp56k_bench.c"
-                       INCLUDE_DIRS "include")
+                       INCLUDE_DIRS "include"
+                       PRIV_REQUIRES rvjit esp_mm)
+
+# The translator (dsp56k_jit.c, included by dsp56k.c): RISC-V, so the P4's
+# builds (a machine turns it on: dsp56k_jit_init())
+if(CONFIG_IDF_TARGET_ESP32P4)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE DSP56K_JIT)
+endif()
 
 # Runs in the emulation loop: jump tables for the instruction switches (the
 # IDF turns them off for code that may run with the flash cache disabled;
