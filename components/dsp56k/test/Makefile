@@ -62,8 +62,13 @@ build/bench: bench.c $(SRC) $(BENCH) ../include/dsp56k.h ../include/dsp56k_bench
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I../include -o $@ bench.c $(SRC) $(BENCH)
 
-bench: build/bench
+build/bench_jit: bench.c $(SRC) $(BENCH) ../dsp56k_jit.c ../include/dsp56k.h ../include/dsp56k_bench.h $(RVSIM)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(JIT) -I../include -o $@ bench.c $(SRC) $(BENCH) $(RVSIM)
+
+bench: build/bench build/bench_jit
 	./build/bench $(or $(MS),2000)
+	./build/bench_jit $(or $(MS),2000)
 
 diff: build/dsprun
 	$(PYTHON) -I diff_sim.py -n $(or $(N),2000) --seed $(or $(SEED),1)

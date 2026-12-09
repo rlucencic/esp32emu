@@ -1815,10 +1815,15 @@ int dsp56k_jit_step(dsp56k_t *d)
         return -1;
     }
     uint64_t start = d->clk;
+    uint32_t i0 = d->insns;
     j->budget = 1 << 30;
     j->clk0 = start;
     int32_t left = enter(j, d, b->entry);
     d->clk = j->clk0 + (uint32_t)(j->budget - left);
+    j->st.runs++;                                       /* (counted as jit_run() counts) */
+    j->st.insns += d->insns - i0;
+    j->st.chained += j->chains;
+    j->chains = 0;
     return (int)(d->clk - start);
 }
 
