@@ -26,7 +26,7 @@ enum {
 
 typedef struct {
     uint32_t *start, *p, *end;
-    bool full;                              /* ran out of room: the block is cut */
+    bool full;                              /* ran out of room (or an immediate didn't fit): the block is cut */
     int32_t label[RV_LABELS];               /* word offset, -1 unplaced */
     int nlabels;
     struct { int32_t at; int16_t label; uint8_t kind; } fixup[RV_FIXUPS];
@@ -40,6 +40,16 @@ static inline void rv_word(rv_t *r, uint32_t w)
     } else {
         r->full = true;
     }
+}
+
+/* A 12-bit immediate or offset: one that doesn't fit cuts the block (rather
+ * than code with its low bits only) */
+static inline int32_t rv_imm12(rv_t *r, int32_t imm)
+{
+    if (imm < -2048 || imm > 2047) {
+        r->full = true;
+    }
+    return imm;
 }
 
 static inline uint32_t rv_r(uint32_t f7, int rs2, int rs1, uint32_t f3, int rd, uint32_t op)
@@ -84,7 +94,7 @@ RV_OP(rem, 0x01, 6) RV_OP(remu, 0x01, 7)
 #undef RV_OP
 
 #define RV_OPI(name, f3) \
-    static inline void rv_##name(rv_t *r, int rd, int rs1, int32_t imm) { rv_word(r, rv_i(imm, rs1, f3, rd, 0x13)); }
+    static inline void rv_##name(rv_t *r, int rd, int rs1, int32_t imm) { rv_word(r, rv_i(rv_imm12(r, imm), rs1, f3, rd, 0x13)); }
 RV_OPI(addi, 0) RV_OPI(slti, 2) RV_OPI(sltiu, 3) RV_OPI(xori, 4) RV_OPI(ori, 6) RV_OPI(andi, 7)
 #undef RV_OPI
 
@@ -111,17 +121,17 @@ static inline void rv_li(rv_t *r, int rd, uint32_t v)
 }
 
 /* ---- Loads and stores ---- */
-static inline void rv_lb(rv_t *r, int rd, int32_t off, int rs1) { rv_word(r, rv_i(off, rs1, 0, rd, 0x03)); }
-static inline void rv_lh(rv_t *r, int rd, int32_t off, int rs1) { rv_word(r, rv_i(off, rs1, 1, rd, 0x03)); }
-static inline void rv_lw(rv_t *r, int rd, int32_t off, int rs1) { rv_word(r, rv_i(off, rs1, 2, rd, 0x03)); }
-static inline void rv_lbu(rv_t *r, int rd, int32_t off, int rs1) { rv_word(r, rv_i(off, rs1, 4, rd, 0x03)); }
-static inline void rv_lhu(rv_t *r, int rd, int32_t off, int rs1) { rv_word(r, rv_i(off, rs1, 5, rd, 0x03)); }
-static inline void rv_sb(rv_t *r, int rs2, int32_t off, int rs1) { rv_word(r, rv_s(off, rs2, rs1, 0, 0x23)); }
-static inline void rv_sh(rv_t *r, int rs2, int32_t off, int rs1) { rv_word(r, rv_s(off, rs2, rs1, 1, 0x23)); }
-static inline void rv_sw(rv_t *r, int rs2, int32_t off, int rs1) { rv_word(r, rv_s(off, rs2, rs1, 2, 0x23)); }
+static inline void rv_lb(rv_t *r, int rd, int32_t off, int rs1) { rv_word(r, rv_i(rv_imm12(r, off), rs1, 0, rd, 0x03)); }
+static inline void rv_lh(rv_t *r, int rd, int32_t off, int rs1) { rv_word(r, rv_i(rv_imm12(r, off), rs1, 1, rd, 0x03)); }
+static inline void rv_lw(rv_t *r, int rd, int32_t off, int rs1) { rv_word(r, rv_i(rv_imm12(r, off), rs1, 2, rd, 0x03)); }
+static inline void rv_lbu(rv_t *r, int rd, int32_t off, int rs1) { rv_word(r, rv_i(rv_imm12(r, off), rs1, 4, rd, 0x03)); }
+static inline void rv_lhu(rv_t *r, int rd, int32_t off, int rs1) { rv_word(r, rv_i(rv_imm12(r, off), rs1, 5, rd, 0x03)); }
+static inline void rv_sb(rv_t *r, int rs2, int32_t off, int rs1) { rv_word(r, rv_s(rv_imm12(r, off), rs2, rs1, 0, 0x23)); }
+static inline void rv_sh(rv_t *r, int rs2, int32_t off, int rs1) { rv_word(r, rv_s(rv_imm12(r, off), rs2, rs1, 1, 0x23)); }
+static inline void rv_sw(rv_t *r, int rs2, int32_t off, int rs1) { rv_word(r, rv_s(rv_imm12(r, off), rs2, rs1, 2, 0x23)); }
 
 /* ---- Jumps ---- */
-static inline void rv_jalr(rv_t *r, int rd, int rs1, int32_t off) { rv_word(r, rv_i(off, rs1, 0, rd, 0x67)); }
+static inline void rv_jalr(rv_t *r, int rd, int rs1, int32_t off) { rv_word(r, rv_i(rv_imm12(r, off), rs1, 0, rd, 0x67)); }
 static inline void rv_ret(rv_t *r) { rv_jalr(r, X0, RA, 0); }
 
 /* a call of the function at an absolute address (t6 holds its upper bits) */
