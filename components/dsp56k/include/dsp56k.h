@@ -329,8 +329,10 @@ void dsp56k_init(dsp56k_t *d, const dsp56k_bus_t *bus);
  * straight runs of code in the internal P: RAM ($0000-$01FF, operating
  * modes 0 and 2) and in the external memory the machine names
  * (dsp56k_code_memory()) into RISC-V, the commonest parallel moves and ALU
- * operations by code of their own, any other word that can't jump by the
- * core's own code from within the block; a block ends before a word that
+ * operations and MOVEC to and from M0-M7 by code of their own (an address
+ * the word holds with its page's wait states, worked out as it's
+ * translated), any other word that can't jump by the core's own code from
+ * within the block; a block ends before a word that
  * may jump, after a plain JMP and at a DO loop's end, goes on into the next
  * block by itself (the loop's start, the JMP's target, the next address) and
  * takes the SSI's frames inside (dsp56k_ssi_frames()), and leaves at any

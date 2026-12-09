@@ -38,8 +38,17 @@
  * Indigo's DMA does), where the machine writes the clock it sees into
  * Y:$0020-$0027; every other program writes there now and then.
  *
+ * The "moves" programs (every other) have MOVECs of M0-M7 now and then
+ * (#xx, #xxxx, to and from X:/Y: by register, absolute and short
+ * absolute, to and from another register: Mn flipping between $FFFF and
+ * small moduli, as the moves after them in a block use it) and L:, X: and
+ * Y: moves at absolute addresses inside and outside (the BCR's waits).
+ *
  * Built with DSP56K_JIT (runcheck_jit): the run's core has the translator
- * (dsp56k_jit.c, its code through rvjit's host/rvsim.c), the step's not.
+ * (dsp56k_jit.c, its code through rvjit's host/rvsim.c), the step's not;
+ * and three fixed checks first: patch_check() (code the program patches),
+ * baked_check() (a page a block writes by address, later code),
+ * mtrack_check() (M0-M2 as a block's MOVECs set them: no word handed over).
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -227,6 +236,34 @@ static void setup(inst_t *s, uint64_t seed)
             dsp56k_poke(d, DSP56K_P, (uint16_t)i, w);
             dsp56k_poke(d, DSP56K_P, (uint16_t)(i + 1), (uint32_t)i);
             i++;
+            continue;
+        }
+        if (moves && rnd() % 12 == 0 && i < base + 0x7F) {
+            /* (a MOVEC of M0-M7: the moves after it in the block use the Mn it
+               sets; or an L:, X: or Y: move at an absolute address: inside or
+               outside, the BCR's wait states) */
+            uint32_t mi = rnd() % 8, s = (rnd() % 2) << 6, ld = (rnd() % 2) << 15, ext = 0, code;
+            bool two = true;
+            uint16_t a = (uint16_t)(rnd() % 4 == 0 ? rnd() & 0x1FF : rnd() % 0xFF00);
+            switch (rnd() % 8) {
+            case 0: w = 0x0500A0 | (rnd() % 2 ? 0xFFu : rnd() % 16) << 8 | mi; two = false; break;   /* #xx,Mn */
+            case 1: w = 0x05F420 | mi; ext = rnd() % 2 ? 0xFFFF : rnd() % 3 ? rnd() % 16 : rnd() & 0xFFFF; break;
+            case 2: w = 0x054020 | ld | (rnd() % 0x28) << 8 | s | mi; two = false; break;  /* Mn,X/Y:(Rn)... or back */
+            case 3: w = 0x057020 | ld | s | mi; ext = a; break;                            /* Mn,X/Y:>a or back */
+            case 4: w = 0x050020 | ld | (rnd() % 64) << 8 | s | mi; two = false; break;   /* Mn,X/Y:<aa or back */
+            case 5: w = 0x0440A0 | ld | (4 + rnd() % 0x24) << 8 | mi; two = false; break; /* Mn,reg or back */
+            case 6: code = rnd() % 8; w = 0x407000 | ld | (code & 4) << 17 | (code & 3) << 16; ext = a; break;  /* L: */
+            default:
+                code = 4 + rnd() % 28;                                                     /* X: or Y: */
+                w = (4 | code >> 3) << 20 | (rnd() % 2) << 19 | (code & 7) << 16 | ld | 0x7000;
+                ext = a;
+                break;
+            }
+            dsp56k_poke(d, DSP56K_P, (uint16_t)i, w);
+            if (two) {
+                i++;
+                dsp56k_poke(d, DSP56K_P, (uint16_t)i, ext);
+            }
             continue;
         }
         dsp56k_poke(d, DSP56K_P, (uint16_t)i, w);
@@ -600,6 +637,102 @@ static int patch_check(void)
     dsp56k_jit_stats(d, &st);
     return s.p[0xC11] > 100 ? (int)st.rewritten : -100;  /* (it ran: the immediate counted up) */
 }
+
+/* A block that writes a page at an address of its own (MOVE X0,X:>$4010,
+ * in a DO loop: made before the page is code) and the page's words then
+ * taken as code (P:$4000, the same words through X:): the blocks must go
+ * then (static_mem()'s `baked`), or the next writes there leave a stale
+ * block (P:$4010 alternates ADD X0,A and SUB X0,A). The translator's run
+ * against a core without it: 0 the same */
+static int baked_check(void)
+{
+    static inst_t s[2];
+    static const uint32_t prog[][2] = {
+        { 0x100, 0x060480 }, { 0x101, 0x000104 },       /* DO #4,$104 */
+        { 0x102, 0x447000 }, { 0x103, 0x004010 },       /* MOVE X0,X:>$4010 */
+        { 0x104, 0x000000 },                            /* NOP */
+        { 0x105, 0x0AF080 }, { 0x106, 0x004000 },       /* JMP >$4000 */
+        { 0x4000, 0x208600 }, { 0x4001, 0x20A400 }, { 0x4002, 0x20C500 },  /* X0 and X1 swapped (through Y0) */
+        { 0x4010, 0x000000 },                           /* (ADD X0,A or SUB X0,A: written there) */
+        { 0x4011, 0x0C0100 } };                         /* JMP $100 */
+    for (int k = 0; k < 2; k++) {
+        inst_t *i = &s[k];
+        memset(i, 0, sizeof(*i));
+        dsp56k_t *d = &i->d;
+        dsp56k_init(d, NULL);
+        dsp56k_map(d, DSP56K_X, 0, 65536, i->x);
+        dsp56k_map(d, DSP56K_Y, 0, 65536, i->y);
+        dsp56k_map(d, DSP56K_P, 0, 65536, i->p);
+        dsp56k_map(d, DSP56K_X, 0x4000, 256, i->p + 0x4000);
+        dsp56k_code_memory(d, i->p, 65536);
+        dsp56k_set_reset(d, false, 0);
+        d->sr = 0x0300;
+        for (unsigned n = 0; n < sizeof(prog) / sizeof(prog[0]); n++) {
+            dsp56k_poke(d, DSP56K_P, (uint16_t)prog[n][0], prog[n][1]);
+        }
+        d->x0 = 0x200040;                               /* (ADD X0,A) */
+        d->x1 = 0x200044;                               /* (SUB X0,A) */
+        d->pc = 0x100;
+        if (k) {
+            jit_on(d);
+        }
+        for (int n = 0; n < 50; n++) {
+            d->until = d->clk + 1000;
+            dsp56k_run(d);
+        }
+    }
+    dsp56k_jit_stats_t st;
+    dsp56k_jit_stats(&s[1].d, &st);
+    if (st.insns < 1000) {
+        return -1;                                      /* (no blocks: nothing checked) */
+    }
+    return s[0].d.a.v != s[1].d.a.v || s[0].d.insns != s[1].d.insns || s[0].d.clk != s[1].d.clk;
+}
+
+/* A block whose MOVECs set M0-M2 before moves use them, entered with other
+ * values there (reset at its end): the moves run by the block's own code
+ * (it expects what the MOVECs set: #>xxxx, #xx, from another Mn), no word
+ * handed to the core. 0 if so */
+static int mtrack_check(void)
+{
+    static inst_t s;
+    memset(&s, 0, sizeof(s));
+    dsp56k_t *d = &s.d;
+    dsp56k_init(d, NULL);
+    dsp56k_map(d, DSP56K_X, 0, 65536, s.x);
+    dsp56k_map(d, DSP56K_Y, 0, 65536, s.y);
+    dsp56k_map(d, DSP56K_P, 0, 65536, s.p);
+    dsp56k_set_reset(d, false, 0);
+    d->sr = 0x0300;
+    static const uint32_t prog[] = {
+        0x05F420, 0x00FFFF,                             /* MOVEC #>$FFFF,M0 */
+        0x44D800,                                       /* MOVE X:(R0)+,X0 */
+        0x0507A1,                                       /* MOVEC #$7,M1 */
+        0x4ED900,                                       /* MOVE Y:(R1)+,Y0 */
+        0x0462A1,                                       /* MOVEC M1,M2 */
+        0x45DA00,                                       /* MOVE X:(R2)+,X1 */
+        0x0505A0, 0x0503A1, 0x0509A2,                   /* MOVEC #$5,M0; #$3,M1; #$9,M2 */
+        0x301000,                                       /* MOVE #$10,R0 (the internal X: RAM: no waits) */
+        0x0C0100 };                                     /* JMP $100 */
+    for (unsigned n = 0; n < sizeof(prog) / sizeof(prog[0]); n++) {
+        dsp56k_poke(d, DSP56K_P, (uint16_t)(0x100 + n), prog[n]);
+    }
+    d->m[0] = 5;
+    d->m[1] = 3;
+    d->m[2] = 9;
+    d->r[0] = 0x10;
+    d->r[1] = 0x20;
+    d->r[2] = 0x30;
+    d->pc = 0x100;
+    jit_on(d);
+    for (int n = 0; n < 20; n++) {
+        d->until = d->clk + 1000;
+        dsp56k_run(d);
+    }
+    dsp56k_jit_stats_t st;
+    dsp56k_jit_stats(d, &st);
+    return st.insns < 1000 ? -1 : (int)st.helped;
+}
 #endif
 
 int main(int argc, char **argv)
@@ -621,6 +754,14 @@ int main(int argc, char **argv)
         int r = patch_check();
         if (r != 1) {
             printf("  FAILED: patched code: %d words left out of blocks (1 expected; the machine's writes none)\n", r);
+            bad++;
+        }
+        if ((r = baked_check()) != 0) {
+            printf("  FAILED: a page written by host address, then code: %s\n", r < 0 ? "no blocks" : "differs");
+            bad++;
+        }
+        if ((r = mtrack_check()) != 0) {
+            printf("  FAILED: M0-M2 set by MOVECs in the block: %d words handed to the core (0 expected)\n", r);
             bad++;
         }
     }

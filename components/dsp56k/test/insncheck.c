@@ -126,6 +126,10 @@ static void state(inst_t *s, uint64_t seed)
         w &= 0xFFFFFF;
     } else if (kind == 4) {
         w &= 0x0FFFFF;                                  /* (and the rest: MOVEC, MOVEP, the bit instructions) */
+    } else if (kind == 5 && rnd() % 2) {                /* (MOVEC with M0-M7: #xx, ea, aa, a register) */
+        static const uint32_t form[4] = { 0x0500A0, 0x054020, 0x050020, 0x0440A0 };
+        unsigned f = rnd() % 4;
+        w = form[f] | (w & (f == 0 ? 0xFF07u : f == 3 ? 0xBF07u : 0xBF47u));
     }
     if (rnd() % 4 == 0) {                               /* (an absolute or immediate ea: rare at random) */
         w = (w & ~0x7F00u) | 0x4000u | (rnd() % 2 ? 0x3000u : 0x3400u);

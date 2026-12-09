@@ -21,17 +21,23 @@
  *
  * A block starts where the run comes to an address often enough (JIT_HOT)
  * and goes on while words can't jump (dsp56k.c's H_STRAIGHT forms but those
- * reaching SR, OMR, SP, the stack, LA or LC), to a DO loop's end (LA, as
+ * reaching SR, OMR, SP, the stack, LA or LC; MOVEC between M0-M7 and a
+ * register, HX_MOVEC_R), to a DO loop's end (LA, as
  * the translation saw it), a plain JMP (its last word) or JIT_INSNS. Each
  * word is one of:
  *   - native: a parallel move's common forms (none, I, R, U, X:/Y: by
  *     register indirect with or without Nn and -(Rn), absolute, short
  *     absolute or immediate, XY, L: to or from A10 B10 X Y, X:R and R:Y)
  *     with its ALU operation (the commonest by code of their own, the rest
- *     through alu()). Before anything changes it checks what the fast way
- *     assumes: every memory page it touches mapped with no wait states (and
- *     for XY and L: off port A), no reverse-carry Mn; else the word runs by
- *     the core's code (jit_one()) from where it stands;
+ *     through alu()); MOVEC to and from M0-M7 (#xx, #xxxx, short absolute,
+ *     absolute, register indirect, another register: hdsp.lod's interrupt
+ *     handlers save and restore them). An address the word holds is looked
+ *     up as it's translated: a mapped page, its wait states counted then
+ *     (static_mem(); port A's for L:). By register, before anything changes
+ *     it checks what the fast way assumes: every memory page it touches
+ *     mapped with no wait states (and for XY and L: off port A), Mn as the
+ *     block expects it (x->m), no reverse carry; else the word runs by the
+ *     core's code (jit_one()) from where it stands;
  *   - helped: jit_one(), the run's short way for that word, then the block
  *     goes on unless it left `attn` set.
  * Before each word but the first the block looks at the clocks left
@@ -58,9 +64,10 @@
  * so the address x 4 added gives the word's; else 0), s4 the core's pa
  * (XY and L: also off port A), s7-s8 a move's values, s9-s10 its host
  * addresses; the core's state stays in dsp56k_t (each word loads and
- * stores what it uses). Mn as the translation found it is checked, then
- * its arithmetic has constants (a block whose Mn changed runs the word the
- * core's way). A block may be entered at any of its words. A block's exit
+ * stores what it uses). Mn as the block expects it is checked, then its
+ * arithmetic has constants (the core's Mn at the translation, or what a
+ * MOVEC before it in the block set: a word entered with another Mn runs
+ * the core's way). A block may be entered at any of its words. A block's exit
  * writes the PC and the instructions run (one leaving after a word for
  * attention takes a DO loop's end there first: jit_after()); the
  * dispatcher (jit_run()) adds the clocks from the run's start (jit_more()
@@ -126,6 +133,8 @@ struct dsp56k_jit {
     uint8_t eun[3][2048];                   /* E U N (SR's bits) by bits 31-21 of a result's high word */
     uint32_t fast[4][256];                  /* X read, X write, Y read, Y write: a page with no wait states:
                                                its host address less page x 1024; 0 the slow way */
+    uint8_t baked[2][256];                  /* X: and Y: pages some block writes at an address of its own
+                                               (static_mem()) */
     dsp56k_t *d;
     dsp56k_jit_stats_t st;
     uint32_t chains;                        /* blocks gone on to from a block (the code counts; st.chained) */
@@ -193,6 +202,7 @@ static void build_fast(jit_t *j)
 static void drop_all(jit_t *j)
 {
     build_fast(j);
+    memset(j->baked, 0, sizeof(j->baked));
     memset(j->page, 0, sizeof(j->page));
     memset(j->pblk, 0, sizeof(j->pblk));
     memset(j->hcode, 0, sizeof(j->hcode));
@@ -211,7 +221,10 @@ static void jit_flush(dsp56k_t *d)
 }
 
 /* The core's data writes into a page of the code memory (its 256 words
- * from h) the slow way in every space that maps it: slow_write() */
+ * from h) the slow way in every space that maps it: slow_write(). A block
+ * that writes there at an address of its own has the page's host address
+ * in its code: everything goes at the next look between blocks (the
+ * translation under way too: jit_run()) */
 static void jit_protect(dsp56k_t *d, const uint32_t *h)
 {
     jit_t *j = d->jit;
@@ -222,6 +235,9 @@ static void jit_protect(dsp56k_t *d, const uint32_t *h)
                 d->wpage[s][p] = NULL;
                 if (s != DSP56K_P) {
                     j->fast[2 * s + 1][p] = 0;
+                    if (j->baked[s][p]) {
+                        j->flush = true;
+                    }
                 }
             }
         }
@@ -386,6 +402,10 @@ static void jit_run(dsp56k_t *d)
         jit_page_t *pg = j->page[pc >> 8];
         if (!pg) {
             pg = jit_page(d, pc >> 8);
+            if (j->flush) {
+                drop_all(j);                            /* (a block wrote that page by its host address) */
+                continue;
+            }
         }
         {
             jit_block_t *b = &pg->blk[pc & 255];
@@ -415,6 +435,9 @@ static void jit_run(dsp56k_t *d)
                 j->st.drops++;
             } else if (pg->heat[pc & 255] < 255 && ++pg->heat[pc & 255] >= JIT_HOT) {
                 translate(d, pc, JIT_INSNS);
+                if (j->flush) {
+                    drop_all(j);                        /* (a page it took was written by host address) */
+                }
                 continue;
             }
         }
@@ -499,7 +522,20 @@ typedef struct {
     int lexit;                              /* the shared exit (a1 the PC, a2 the words run) */
     int lfall;                              /* the word at hand: its way by jit_one() */
     bool slow;                              /* it can't have code of its own (reverse carry) */
+    uint16_t m[8];                          /* M0-M7 as the code expects them (checked where used): the core's
+                                               at the translation, then what the block's MOVECs set */
 } jx_t;
+
+/* A MOVEC between M0-M7 and a register (dsp56k.c's H_EXEC: the translator's
+ * own form): X0-B, R0-R7, N0-N7, M0-M7 on the other side, nothing that
+ * reaches SR, OMR, the stack, LA or LC */
+#define HX_MOVEC_R  31
+
+static inline bool movec_mreg(uint32_t w)
+{
+    unsigned e = (w >> 8) & 0x3F;
+    return (w & 0xFF40E0) == 0x0440A0 && (w & 0x18) == 0 && e >= 0x04 && e < 0x28;
+}
 
 /* An exit here: the PC and the words run so far */
 static void emit_exit(jx_t *x, uint16_t pc, unsigned k)
@@ -694,12 +730,12 @@ static void emit_add_const(jx_t *x, int rd, int rs, int32_t v)
 }
 
 /* out = agu_update(Rn = r, v, minus): v 1 or (use_n) Nn; r and out 16 bits
- * clean, neither of T0-T2, A3-A5. Mn as it is now, checked (another: to
- * lfall); reverse carry: no code of its own (x->slow) */
+ * clean, neither of T0-T2, A3-A5. Mn as the block expects it (x->m),
+ * checked (another: to lfall); reverse carry: no code of its own (x->slow) */
 static void emit_agu(jx_t *x, int rn, bool use_n, bool minus, int r, int out)
 {
     rv_t *R = x->R;
-    uint16_t m = x->d->m[rn];
+    uint16_t m = x->m[rn];
     int ldone = rv_new_label(R);
     if (m == 0) {
         x->slow = true;
@@ -843,15 +879,25 @@ static void emit_page2(jx_t *x, bool write, int addr, int px, int py)
     rv_add(R, py, py, T1);
 }
 
-/* The same for an address known now: its host address, or NULL (the slow way) */
-static uint32_t *static_page(jx_t *x, int space, bool write, bool pa, uint16_t a)
+/* An X: or Y: access at an address known now: its host address on a mapped
+ * page, its wait states added to *cyc (as page_waits(): the OMR's, BCR's
+ * and map's now, which the block's life keeps); NULL: the slow way (the
+ * bus, the peripherals, the data ROMs' writes, a page of the code memory:
+ * jit_protect()). A write's page is noted (`baked`): if a page of the code
+ * memory takes it later, the blocks go */
+static uint32_t *static_mem(jx_t *x, int space, bool write, uint16_t a, unsigned *cyc)
 {
     dsp56k_t *d = x->d;
-    uint32_t f = x->j->fast[space * 2 + (write ? 1 : 0)][a >> 8];
-    if (!f || (pa && d->pa[space][a >> 8])) {
+    uint32_t *p = (write ? d->wpage : d->rpage)[space][a >> 8];
+    if (!p) {
         return NULL;
     }
-    return (uint32_t *)(uintptr_t)(f + ((uint32_t)a << 2));
+    unsigned w = d->dws[space][a >> 8];
+    *cyc += w == 0xFF ? (internal_page(d, space, a) ? 0 : ext_waits(d, space, a)) : w;
+    if (write) {
+        x->j->baked[space][a >> 8] = 1;
+    }
+    return p + (a & 255);
 }
 
 /* ======================================================================
@@ -1318,7 +1364,7 @@ static bool emit_native(jx_t *x, uint16_t at, uint32_t w, uint32_t ext, unsigned
             *cyc += 2 + d->fws[(uint16_t)(at + 1) >> 8];
             imm = (ea & 4) != 0;
             if (!imm) {
-                uint32_t *p = static_page(x, space, !ld, false, (uint16_t)ext);
+                uint32_t *p = static_mem(x, space, !ld, (uint16_t)ext, cyc);
                 tx = !p && !ld && space == DSP56K_X && (uint16_t)ext == 0xFFEF;     /* (the SSI's TX: as periph_write()) */
                 if (!p && !tx) {
                     return false;
@@ -1328,7 +1374,7 @@ static bool emit_native(jx_t *x, uint16_t at, uint32_t w, uint32_t ext, unsigned
                 }
             }
         } else if (!eaf) {                              /* aa */
-            uint32_t *p = static_page(x, space, !ld, false, (uint16_t)ea);
+            uint32_t *p = static_mem(x, space, !ld, (uint16_t)ea, cyc);
             if (!p) {
                 return false;
             }
@@ -1421,18 +1467,17 @@ static bool emit_native(jx_t *x, uint16_t at, uint32_t w, uint32_t ext, unsigned
         if (lll >= 4) {
             return false;                               /* (A, B, AB, BA: limited 48 bits: the core's) */
         }
-        if (!(w & 0x4000)) {                            /* aa */
-            uint32_t *px = static_page(x, DSP56K_X, !ld, true, (uint16_t)ea);
-            uint32_t *py = static_page(x, DSP56K_Y, !ld, true, (uint16_t)ea);
-            if (!px || !py) {
-                return false;
+        if (!(w & 0x4000) || !ea_indirect(ea)) {        /* aa, absolute: both halves known now */
+            uint16_t a = (uint16_t)ea;
+            if (w & 0x4000) {
+                a = (uint16_t)ext;
+                *cyc += 2 + d->fws[(uint16_t)(at + 1) >> 8];
             }
-            rv_li(R, S9, addr32(px));
-            rv_li(R, S10, addr32(py));
-        } else if (!ea_indirect(ea)) {                  /* absolute */
-            *cyc += 2 + d->fws[(uint16_t)(at + 1) >> 8];
-            uint32_t *px = static_page(x, DSP56K_X, !ld, true, (uint16_t)ext);
-            uint32_t *py = static_page(x, DSP56K_Y, !ld, true, (uint16_t)ext);
+            if (on_port_a(d, DSP56K_X, a) && on_port_a(d, DSP56K_Y, a)) {
+                *cyc += 2;                              /* (both external: as H_L) */
+            }
+            uint32_t *px = static_mem(x, DSP56K_X, !ld, a, cyc);
+            uint32_t *py = static_mem(x, DSP56K_Y, !ld, a, cyc);
             if (!px || !py) {
                 return false;
             }
@@ -1511,7 +1556,7 @@ static bool emit_native(jx_t *x, uint16_t at, uint32_t w, uint32_t ext, unsigned
             *cyc += 2 + d->fws[(uint16_t)(at + 1) >> 8];
             imm = (ea & 4) != 0;
             if (!imm) {
-                uint32_t *p = static_page(x, space, !ld, false, (uint16_t)ext);
+                uint32_t *p = static_mem(x, space, !ld, (uint16_t)ext, cyc);
                 if (!p) {
                     return false;
                 }
@@ -1546,8 +1591,89 @@ static bool emit_native(jx_t *x, uint16_t at, uint32_t w, uint32_t ext, unsigned
         emit_wr(x, dreg, S8);
         return true;
     }
+    case H_MOVEC_M: {                                   /* (as the short way's: #xx, aa, absolute, #xxxx, (Rn)...) */
+        unsigned mi = w & 7, f6 = (w >> 8) & 0x3F;
+        int moff = o_m + 2 * (int)mi;
+        bool ld = (w >> 15) & 1, st = false;
+        int space = (w >> 6) & 1 ? DSP56K_Y : DSP56K_X;
+        if ((w & 0x80) || ((w & 0x4000) && f6 == 0x34)) {     /* #xx, #xxxx */
+            uint32_t v = (w & 0x80) ? (w >> 8) & 0xFF : ext & 0xFFFF;
+            if (!(w & 0x80)) {
+                *cyc += 2 + d->fws[(uint16_t)(at + 1) >> 8];
+            }
+            rv_addi(R, S1, S1, -(int32_t)*cyc);
+            rv_li(R, S7, v);
+            rv_sh(R, S7, moff, S0);
+            return true;
+        }
+        if (!(w & 0x4000) || f6 == 0x30) {             /* aa, absolute */
+            uint16_t a = (uint16_t)f6;
+            if (w & 0x4000) {
+                a = (uint16_t)ext;
+                *cyc += 2 + d->fws[(uint16_t)(at + 1) >> 8];
+            }
+            uint32_t *p = static_mem(x, space, !ld, a, cyc);
+            if (!p) {
+                return false;
+            }
+            rv_li(R, S9, addr32(p));
+        } else {                                        /* (Rn)-Nn (Rn)+Nn (Rn)- (Rn)+ (Rn): Mn's old value */
+            emit_ea(x, f6, A1, S10, &st, cyc);
+            emit_page(x, space, !ld, false, A1, S9);
+        }
+        rv_addi(R, S1, S1, -(int32_t)*cyc);
+        if (st) {
+            rv_sh(R, S10, o_r + 2 * (int)(f6 & 7), S0);
+        }
+        if (ld) {
+            rv_lw(R, S7, 0, S9);
+            rv_sh(R, S7, moff, S0);                     /* (its low 16 bits) */
+        } else {
+            rv_lhu(R, S7, moff, S0);
+            rv_sw(R, S7, 0, S9);
+        }
+        return true;
+    }
+    case HX_MOVEC_R: {                                  /* (as execute(): reg_read(), then reg_write()) */
+        unsigned e = (w >> 8) & 0x3F, mi = w & 7;
+        rv_addi(R, S1, S1, -(int32_t)*cyc);
+        if (w & 0x8000) {                               /* Mn = e */
+            if (e >= 0x20) {
+                rv_lhu(R, S7, o_m + 2 * (int)(e & 7), S0);
+            } else {
+                emit_rd(x, e, S7);
+            }
+            rv_sh(R, S7, o_m + 2 * (int)mi, S0);
+        } else {                                        /* e = Mn */
+            rv_lhu(R, S7, o_m + 2 * (int)mi, S0);
+            if (e >= 0x20) {
+                rv_sh(R, S7, o_m + 2 * (int)(e & 7), S0);
+            } else {
+                emit_wr(x, e, S7);
+            }
+        }
+        return true;
+    }
     default:
         return false;
+    }
+}
+
+/* What a word just translated leaves in M0-M7 (x->m: the block's
+ * expectations; a value from memory or another register: as it was) */
+static void track_m(jx_t *x, uint32_t w, unsigned h, uint32_t ext)
+{
+    unsigned mi = w & 7, e = (w >> 8) & 0x3F;
+    if (h == H_MOVEC_M && (w & 0x80)) {
+        x->m[mi] = (uint16_t)((w >> 8) & 0xFF);
+    } else if (h == H_MOVEC_M && (w & 0x4000) && e == 0x34) {
+        x->m[mi] = (uint16_t)ext;
+    } else if (h == HX_MOVEC_R && e >= 0x20) {
+        if (w & 0x8000) {
+            x->m[mi] = x->m[e & 7];
+        } else {
+            x->m[e & 7] = x->m[mi];
+        }
     }
 }
 
@@ -1571,6 +1697,9 @@ static int poll_field(uint32_t w, unsigned h, uint16_t at, uint32_t ext)
  * reaches SR, OMR, SP, the stack, LA, LC (MOVEP with a register) */
 static bool straight(uint32_t w, unsigned h)
 {
+    if (h == HX_MOVEC_R) {
+        return true;
+    }
     if (!((H_STRAIGHT >> h) & 1)) {
         return false;
     }
@@ -1789,6 +1918,7 @@ static void translate(dsp56k_t *d, uint16_t start, unsigned max)
         return;
     }
     jx_t xs = { .d = d, .j = j, .R = &j->rv, .scale = d->scale }, *x = &xs;
+    memcpy(x->m, d->m, sizeof(x->m));
     rv_t *R = x->R;
     R->start = R->p = (uint32_t *)(void *)j->top;
     R->end = (uint32_t *)(void *)j->end;
@@ -1811,6 +1941,9 @@ static void translate(dsp56k_t *d, uint16_t start, unsigned max)
         }
         uint32_t w = pg->host[at & 255] & W24;
         unsigned h = decode(w) >> 24;
+        if (h == H_EXEC && movec_mreg(w)) {
+            h = HX_MOVEC_R;
+        }
         int len = dsp56k_insn_words(w);
         bool fits = at + len <= 0xFFFF;                 /* (no block wraps round) */
         uint32_t ext = 0;
@@ -1927,6 +2060,7 @@ static void translate(dsp56k_t *d, uint16_t start, unsigned max)
                 emit_exit_after(x, at, len, k + 1);     /* (attention: the run's next look) */
             }
             rv_place(R, lnext);
+            track_m(x, w, h, ext);
         }
         last = at;
         at = (uint16_t)(at + len);
