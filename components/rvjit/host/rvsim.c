@@ -6,7 +6,9 @@
  * out; the caller-saved registers come back as garbage, as a callee may
  * leave them). Every address the code uses must fit in 32 bits: the build
  * is not position independent (code and globals low) and the heap stays in
- * brk's low memory (low_heap()).
+ * brk's low memory (low_heap()). RVSIM_CALLS=1 in the environment counts
+ * the host calls by function, printed at exit (addresses: name them with
+ * the binary's nm).
  */
 #include <malloc.h>
 #include <stdbool.h>
@@ -15,9 +17,52 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define CALL_SLOTS  128
+static bool s_count_calls;
+static struct { uint32_t fn; uint64_t n; } s_call[CALL_SLOTS];
+
+static void print_calls(void)
+{
+    uint64_t total = 0;
+    for (int i = 0; i < CALL_SLOTS; i++) {
+        total += s_call[i].n;
+    }
+    for (;;) {                              /* (the commonest first) */
+        int best = -1;
+        for (int i = 0; i < CALL_SLOTS; i++) {
+            if (s_call[i].n && (best < 0 || s_call[i].n > s_call[best].n)) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        fprintf(stderr, "rvsim call %08x %12llu %5.1f%%\n", (unsigned)s_call[best].fn,
+                (unsigned long long)s_call[best].n, total ? 100.0 * (double)s_call[best].n / (double)total : 0.0);
+        s_call[best].n = 0;
+    }
+}
+
+static void count_call(uint32_t fn)
+{
+    unsigned i = (fn >> 2) % CALL_SLOTS;
+    for (unsigned k = 0; k < CALL_SLOTS; k++, i = (i + 1) % CALL_SLOTS) {
+        if (s_call[i].fn == fn || !s_call[i].n) {
+            s_call[i].fn = fn;
+            s_call[i].n++;
+            return;
+        }
+    }
+}
+
 __attribute__((constructor)) static void low_heap(void)
 {
     mallopt(M_MMAP_MAX, 0);
+    const char *e = getenv("RVSIM_CALLS");
+    if (e && *e && *e != '0') {
+        s_count_calls = true;
+        atexit(print_calls);
+    }
 }
 
 #define ARENAS  4
@@ -86,6 +131,9 @@ uint32_t rvsim_call2(uint32_t entry, uint32_t a0, uint32_t a1)
             }
             /* a host function, then back to the return address */
             rvsim_calls++;
+            if (s_count_calls) {
+                count_call(pc);
+            }
             uint32_t r = (uint32_t)((host_fn)(uintptr_t)pc)(x[10], x[11], x[12], x[13]);
             static const int clobber[] = { 5, 6, 7, 11, 12, 13, 14, 15, 16, 17, 28, 29, 30, 31 };
             for (unsigned i = 0; i < sizeof(clobber) / sizeof(clobber[0]); i++) {
