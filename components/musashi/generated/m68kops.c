@@ -17,6 +17,14 @@ static void m68k_op_1010(void)
 
 static void m68k_op_1111(void)
 {
+	/* 68040 PFLUSH/PFLUSHA/PTEST ($F500-$F57F) */
+	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE) && (REG_IR & 0xFF80) == 0xF500)
+	{
+		if (FLAG_S)
+			return;
+		m68ki_exception_privilege_violation();
+		return;
+	}
 	m68ki_exception_1111();
 }
 
