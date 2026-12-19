@@ -685,9 +685,9 @@ static void end_run(void)
     s_end_on_write = false;
     check("end run: stops after the STR", s_cpu.pc, 0x8008);
     check("end run: R2 not run yet", s_cpu.r[2], 0);
-    check("end run: the ticks it used (MOV 1S, STR 1S + 2N)", (uint32_t)ran, 4);
-    check("end run: time went on by those", (uint32_t)(s_cpu.ticks - t0), 4);
-    check("end run: and arm2_now() with it", (uint32_t)(arm2_now(&s_cpu) - t0), 4);
+    check("end run: the ticks it used (MOV 1S, STR 2N)", (uint32_t)ran, 5);
+    check("end run: time went on by those", (uint32_t)(s_cpu.ticks - t0), 5);
+    check("end run: and arm2_now() with it", (uint32_t)(arm2_now(&s_cpu) - t0), 5);
 }
 
 static void conditions(void)

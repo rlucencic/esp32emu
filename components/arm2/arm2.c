@@ -912,6 +912,7 @@ static INLINE void single_transfer(arm2_t *c, run_t *r, uint32_t op, uint32_t pc
         } else {
             write_word(c, r, addr, v, wbit, 2, &abort);
         }
+        r->left -= CYC_FN - CYC_FS;         /* next fetch is N when uncached (STR: 2N) */
         if ((!pre || wb) && rn != R15_4) {
             REG(c, rn) = moved;
         }
@@ -978,7 +979,7 @@ static INLINE void block_transfer(arm2_t *c, run_t *r, uint32_t op, uint32_t pc,
         bool wb_first = wb && rn != 15 && (list & ((1u << rn) - 1));
         if (LIKELY(one_page && (e & wbit) && !psr_or_user)) {
             uint32_t *p = (uint32_t *)((e & ~(uintptr_t)0xFFF) + (addr & 0xFFC));
-            r->left -= MEM(CYC_MN + (n - 1) * CYC_MS) + CYC_I; /* 1N + (n-1)S + 1I */
+            r->left -= MEM(CYC_MN + (n - 1) * CYC_MS) + (CYC_FN - CYC_FS); /* 2N + (n-1)S uncached */
             WRITE_SEEN(c, addr);
             if (e & ARM2_WATCH) {
                 c->watch_hit = true;
@@ -1027,7 +1028,7 @@ static INLINE void block_transfer(arm2_t *c, run_t *r, uint32_t op, uint32_t pc,
             cost = 1;
             addr += 4;
         }
-        r->left -= CYC_I;
+        r->left -= CYC_FN - CYC_FS;
         if (UNLIKELY(abort)) {
             exception(c, r, ARM2_VEC_DATA_ABORT, ARM2_SVC, ((pc + 8) & ARM2_PC) | c->psr);
         }

@@ -63,6 +63,7 @@ static volatile bool s_present_busy;
 static volatile int s_present_held;
 static TaskHandle_t s_present_task;     /* woken after each frame (line keys) */
 static bool s_started;                  /* the emulation task runs */
+static bool s_speaker;                  /* speaker_start() succeeded (I2S paces frames) */
 static volatile bool s_supervising;     /* the supervisor reads the touch (the machine runs) */
 static SemaphoreHandle_t s_pause_lock;
 
@@ -155,7 +156,7 @@ static void emulation_task(void *arg)
 
 #if CONFIG_EMU_SPEAKER
         /* The speaker's I2S clock sets the pace: stay ~2 frames ahead of it */
-        if (M->audio_pending != NULL) {
+        if (s_speaker && M->audio_pending != NULL) {
             while (M->audio_pending() > M->audio_hz / 25 && !s_pause_request) {
                 vTaskDelay(1);
             }
@@ -1335,16 +1336,16 @@ void emu_run(const emu_machine_t *machine)
     }
     s_session_start = esp_timer_get_time();
 
-    if (s_fb != NULL) {
-        make_task(present_task, "present", 4096, s_fb, 5, &s_present_task, 0);
-    }
 #if CONFIG_EMU_SPEAKER
     if (M->audio_render) {
-        speaker_start(M->audio_hz, M->audio_render);
+        s_speaker = speaker_start(M->audio_hz, M->audio_render);
     }
 #endif
     if (!make_task(emulation_task, "emulation", 8192, NULL, 10, NULL, 1)) {
         emu_set_message("Not enough memory for the emulation's task: see the log.");
+    }
+    if (s_fb != NULL) {
+        make_task(present_task, "present", 4096, s_fb, 5, &s_present_task, 0);
     }
     s_started = true;
 #if CONFIG_EMU_SETUP_SCREEN
