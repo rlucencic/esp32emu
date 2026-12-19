@@ -62,7 +62,7 @@
 #define M68K_PACKED_TABLE
 #endif
 
-#if defined(M68K_68020) || defined(M68K_68030) || defined(M68K_RUNTIME) || defined(M68K_RUNTIME_030)
+#if defined(M68K_68020) || defined(M68K_68030) || defined(M68K_RUNTIME) || defined(M68K_RUNTIME_030) || defined(M68K_RUNTIME_040)
 /* Musashi's CPU_TYPE_IS_010_LESS() and friends are only right with the
  * models below it on too (with just the 020, the 68000's address errors
  * stayed in); with the type fixed they fold to constants all the same
@@ -79,9 +79,14 @@
 #define M68K_EMULATE_030            OPT_ON
 #define M68K_EMULATE_PMMU           OPT_ON
 #define M68K_FIXED_CPU_TYPE         CPU_TYPE_030
+#elif defined(M68K_RUNTIME_040)
+#define M68K_EMULATE_030            OPT_ON
+#define M68K_EMULATE_PMMU           OPT_ON
+#define M68K_EMULATE_040            OPT_ON
 #elif defined(M68K_RUNTIME_030)
 #define M68K_EMULATE_030            OPT_ON
 #define M68K_EMULATE_PMMU           OPT_ON
+#define M68K_EMULATE_040            OPT_OFF
 #elif defined(M68K_68020)
 #define M68K_EMULATE_030            OPT_OFF
 #define M68K_EMULATE_PMMU           OPT_OFF
@@ -94,7 +99,9 @@
 #define M68K_EMULATE_PMMU           OPT_OFF
 #define M68K_FIXED_CPU_TYPE         CPU_TYPE_000
 #endif
+#if !defined(M68K_EMULATE_040)
 #define M68K_EMULATE_040            OPT_OFF
+#endif
 
 /* ---- Bus ---- */
 /* Instruction words and PC-relative operands through their own callbacks

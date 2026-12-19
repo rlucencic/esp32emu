@@ -4386,6 +4386,15 @@ M68KMAKE_OP(cmpm, 32, ., .)
 
 M68KMAKE_OP(cpbcc, 32, ., .)
 {
+	/* 68040 CINV/CPUSH ($F4xx, scope != 0) and PFLUSH/PTEST ($F500-$F57F) */
+	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE) &&
+	    (((REG_IR & 0xFF00) == 0xF400 && (REG_IR & 0x0018)) || (REG_IR & 0xFF80) == 0xF500))
+	{
+		if (FLAG_S)
+			return;
+		m68ki_exception_privilege_violation();
+		return;
+	}
 	/* a coprocessor other than the MMU (0) or the FPU (1): none answers its
 	   interface's bus cycle, so line 1111 (the 68030's manual); it ran as
 	   nothing, and a 68040's CINV/CPUSH ($F4xx) passed for one on a 68030 */
@@ -4395,6 +4404,14 @@ M68KMAKE_OP(cpbcc, 32, ., .)
 
 M68KMAKE_OP(cpdbcc, 32, ., .)
 {
+	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE) &&
+	    (((REG_IR & 0xFF00) == 0xF400 && (REG_IR & 0x0018)) || (REG_IR & 0xFF80) == 0xF500))
+	{
+		if (FLAG_S)
+			return;
+		m68ki_exception_privilege_violation();
+		return;
+	}
 	/* a coprocessor other than the MMU (0) or the FPU (1): none answers its
 	   interface's bus cycle, so line 1111 (the 68030's manual); it ran as
 	   nothing, and a 68040's CINV/CPUSH ($F4xx) passed for one on a 68030 */
@@ -4404,6 +4421,14 @@ M68KMAKE_OP(cpdbcc, 32, ., .)
 
 M68KMAKE_OP(cpgen, 32, ., .)
 {
+	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE) &&
+	    (((REG_IR & 0xFF00) == 0xF400 && (REG_IR & 0x0018)) || (REG_IR & 0xFF80) == 0xF500))
+	{
+		if (FLAG_S)
+			return;
+		m68ki_exception_privilege_violation();
+		return;
+	}
 	/* a coprocessor other than the MMU (0) or the FPU (1): none answers its
 	   interface's bus cycle, so line 1111 (the 68030's manual); it ran as
 	   nothing, and a 68040's CINV/CPUSH ($F4xx) passed for one on a 68030 */
@@ -4413,6 +4438,14 @@ M68KMAKE_OP(cpgen, 32, ., .)
 
 M68KMAKE_OP(cpscc, 32, ., .)
 {
+	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE) &&
+	    (((REG_IR & 0xFF00) == 0xF400 && (REG_IR & 0x0018)) || (REG_IR & 0xFF80) == 0xF500))
+	{
+		if (FLAG_S)
+			return;
+		m68ki_exception_privilege_violation();
+		return;
+	}
 	/* a coprocessor other than the MMU (0) or the FPU (1): none answers its
 	   interface's bus cycle, so line 1111 (the 68030's manual); it ran as
 	   nothing, and a 68040's CINV/CPUSH ($F4xx) passed for one on a 68030 */
@@ -4422,6 +4455,14 @@ M68KMAKE_OP(cpscc, 32, ., .)
 
 M68KMAKE_OP(cptrapcc, 32, ., .)
 {
+	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE) &&
+	    (((REG_IR & 0xFF00) == 0xF400 && (REG_IR & 0x0018)) || (REG_IR & 0xFF80) == 0xF500))
+	{
+		if (FLAG_S)
+			return;
+		m68ki_exception_privilege_violation();
+		return;
+	}
 	m68ki_exception_1111();         /* (as cpgen) */
 }
 
@@ -6974,7 +7015,7 @@ M68KMAKE_OP(movec, 32, rc, .)
 					   cache enable (then its CINVA, line 1111 on a 68030) */
 					if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 					{
-						REG_CACR = REG_DA[(word2 >> 12) & 15];
+						REG_CACR = REG_DA[(word2 >> 12) & 15] & 0x80008000u;
 					}
 					else if (CPU_TYPE_IS_030_PLUS(CPU_TYPE))
 					{

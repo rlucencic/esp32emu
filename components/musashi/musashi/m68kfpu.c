@@ -1569,12 +1569,19 @@ void m68040_fpu_op0(void)
  */
 static int fsave_idle_longs(void)
 {
+	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
+		return 0;                                          // 68040 IDLE frame is 4 bytes (0x41000000)
 	return m68ki_cpu.has_fpu == 2 ? 14 : 6;
 }
 
 static void perform_fsave(uint32 addr, int inc)
 {
 	int n = fsave_idle_longs(), i;
+	if (n == 0)
+	{
+		m68ki_write_32(addr, 0x41000000);                  // 68040 IDLE, version 0x41, size 0
+		return;
+	}
 	uint32 format = n == 14 ? 0x1f380000 : 0x1f180000;     // 68882 or 68881 IDLE, version 0x1f
 	if (inc)
 	{
