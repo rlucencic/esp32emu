@@ -27,6 +27,35 @@ typedef struct {
     uint32_t page;
 } run_t;
 
+/* An instruction's cycles in ticks: a fetch besides its own, sequential
+ * (S) or not (N); an internal cycle; a memory access, S or N. The ARM2's
+ * are constants (the memory clock's: S 1, N 2); an ARM3 build's are the
+ * arm2_t's (arm3_costs()), the ARM2's again without arm3.
+ */
+#ifdef ARM2_ARM3
+#include <stdlib.h>
+#define CYC_FS          (c->cyc_fs)
+#define CYC_FN          (c->cyc_fn)
+#define CYC_I           (c->cyc_i)
+#define CYC_MS          (c->cyc_ms)
+#define CYC_MN          (c->cyc_mn)
+#define CYC_SYNC        (c->cyc_sync)
+#else
+#define CYC_FS          1
+#define CYC_FN          2
+#define CYC_I           1
+#define CYC_MS          1
+#define CYC_MN          2
+#define CYC_SYNC        0
+#endif
+#ifdef ARM2_ARM3
+#define CYC_M(n)        ((n) > 1 ? CYC_MN : CYC_MS)     /* a memory access: n 2 N, 1 S */
+#else
+#define CYC_M(n)        (n)
+#endif
+#define CYC_REFILL      (CYC_FS + CYC_FN)               /* a branch's: + 1S + 1N fetched */
+#define CYC_EXCEPTION   (2 * CYC_FS + CYC_FN)           /* 2S + 1N */
+
 #define NZCV        0xF0000000u
 #define IF          (ARM2_I | ARM2_F)
 
@@ -162,7 +191,7 @@ static INLINE void exception(arm2_t *c, run_t *r, uint32_t vector, uint32_t mode
 {
     enter_mode(c, mode, r14);
     r->pc = vector;
-    r->left -= 4;                           /* 2S + 1N */
+    r->left -= CYC_EXCEPTION;               /* 2S + 1N */
     refresh(c, r);
 }
 
@@ -243,6 +272,171 @@ static inline uint32_t *user_reg(arm2_t *c, int reg)
     return &c->usr[reg - 8];
 }
 
+/* ---- Cycles ---- */
+
+/* A memory access's ticks: `n` 2 non-sequential, 1 sequential; slow
+ * pages (ROM) the machine's slow_n, slow_s
+ */
+static INLINE int32_t mem_cycles(const arm2_t *c, uintptr_t e, int n)
+{
+    if (e & ARM2_SLOW) {
+        return n > 1 ? CYC_SYNC + c->slow_n : c->slow_s;
+    }
+    return CYC_M(n);
+}
+
+#ifdef ARM2_ARM3
+/* The ARM3's cycles by its clocks and the cache's state */
+static void arm3_costs(arm2_t *c)
+{
+    c->cache_on = c->arm3 && (c->cp15[2] & 1) && !(c->cp15[2] & 4);
+    int32_t f = c->fclk, m = c->mclk;
+    c->cyc_sync = c->cache_on ? (m + 1) / 2 : 0;    /* to the memory clock's next edge: half a cycle */
+    c->cyc_ms = m;
+    c->cyc_mn = 2 * m + c->cyc_sync;
+    if (c->cache_on) {
+        c->cyc_fs = c->cyc_fn = c->cyc_i = f;       /* (fetches the cache holds: the core's clock) */
+    } else {
+        c->cyc_fs = m;
+        c->cyc_fn = 2 * m;
+        c->cyc_i = m;
+    }
+}
+
+static void arm3_flush(arm2_t *c)
+{
+    for (int i = 0; i < 256; i++) {
+        uint32_t l = c->cache_line[i];
+        if (l) {
+            l--;
+            c->cache_bits[l >> 3] &= (uint8_t)~(1u << (l & 7));
+            c->cache_line[i] = 0;
+        }
+    }
+}
+
+/* A line the cache didn't hold, in at random among its set's 64 */
+static __attribute__((noinline)) void arm3_fill(arm2_t *c, uint32_t line)
+{
+    c->cache_rng = c->cache_rng * 1103515245u + 12345u;
+    unsigned place = (line & 3) * 64 + ((c->cache_rng >> 16) & 63);
+    uint32_t old = c->cache_line[place];
+    if (old) {
+        old--;
+        c->cache_bits[old >> 3] &= (uint8_t)~(1u << (old & 7));
+    }
+    c->cache_line[place] = line + 1;
+    c->cache_bits[line >> 3] |= (uint8_t)(1u << (line & 7));
+    c->cache_misses++;
+}
+
+/* Ticks on the bus (counted, `mem_ticks`) */
+static INLINE int32_t arm3_mem(arm2_t *c, int32_t t)
+{
+    c->mem_ticks += (uint32_t)t;
+    return t;
+}
+
+/* A read through the cache (on, the area cacheable): a hit the core's
+ * cycle, a miss its line filled (N + 3S from the page: RAM or ROM);
+ * else `uncached`
+ */
+static INLINE int32_t arm3_read(arm2_t *c, uint32_t addr, uintptr_t e, int32_t uncached)
+{
+    addr &= ARM2_ADDR_MASK;
+    if (!c->cache_on || !((c->cp15[3] >> (addr >> 21)) & 1)) {
+        return arm3_mem(c, uncached);
+    }
+    uint32_t line = addr >> 4;
+    if (c->cache_bits[line >> 3] & (1u << (line & 7))) {
+        c->cache_hits++;
+        return c->fclk;
+    }
+    arm3_fill(c, line);
+    return arm3_mem(c, (e & ARM2_SLOW) ? CYC_SYNC + c->slow_n + 3 * c->slow_s : CYC_MN + 3 * CYC_MS);
+}
+
+/* An instruction's fetch (the cache on): through it, or the page's S */
+static INLINE int32_t arm3_fetch(arm2_t *c, uint32_t pc, int32_t code_s)
+{
+    return arm3_read(c, pc, c->page[(pc & ARM2_ADDR_MASK) >> ARM2_PAGE_SHIFT], code_s);
+}
+
+/* A write to a disruptive area flushes the cache (RISC OS marks MEMC's) */
+static INLINE void arm3_write(arm2_t *c, uint32_t addr)
+{
+    if (UNLIKELY((c->cp15[5] >> ((addr & ARM2_ADDR_MASK) >> 21)) & 1)) {
+        arm3_flush(c);
+    }
+}
+
+#define READ_COST(c, addr, e, uncached)     arm3_read(c, addr, e, uncached)
+#define MEM(t)                              arm3_mem(c, (t))
+#define FETCH_COST(pc, s)                   (UNLIKELY(c->cache_on) ? arm3_fetch(c, pc, s) : (s))
+#define WRITE_SEEN(c, addr)                 arm3_write(c, addr)
+
+bool arm2_set_arm3(arm2_t *c, bool arm3, int fclk, int mclk)
+{
+    if (arm3 && c->cache_bits == NULL) {
+        c->cache_bits = calloc(1, (ARM2_ADDR_MASK + 1u) >> 7);     /* a bit a 16-byte line: 512 KB */
+        if (c->cache_bits == NULL) {
+            return false;
+        }
+    }
+    if (c->cache_bits) {
+        arm3_flush(c);
+    }
+    c->arm3 = arm3;
+    c->fclk = (uint16_t)(arm3 ? fclk : 1);
+    c->mclk = (uint16_t)(arm3 ? mclk : 1);
+    memset(c->cp15, 0, sizeof(c->cp15));
+    c->cache_hits = c->cache_misses = 0;
+    arm3_costs(c);
+    c->code_page = ~0u;                     /* (its S cycle again) */
+    return true;
+}
+
+/* MRC and MCR on coprocessor 15 in a privileged mode (else, and CDP, LDC
+ * and STC, the undefined instruction trap): false
+ */
+static bool arm3_cp15(arm2_t *c, uint32_t op)
+{
+    if ((op & 0x0F000010) != 0x0E000010 || !(c->psr & ARM2_MODE)) {
+        return false;
+    }
+    unsigned crn = (op >> 16) & 15, rd = (op >> 12) & 15;
+    if (op & (1u << 20)) {                  /* MRC */
+        uint32_t v = crn == 0 ? 0x41560300u : crn >= 2 && crn <= 5 ? c->cp15[crn] : 0;
+        if (rd != 15) {
+            c->r[rd] = v;
+        }
+        return true;
+    }
+    uint32_t v = rd == 15 ? ((c->pc + 8) & ARM2_PC) | c->psr : c->r[rd];
+    switch (crn) {
+    case 1:
+        arm3_flush(c);
+        break;
+    case 2:
+        c->cp15[2] = v & 7;
+        arm3_costs(c);
+        c->code_page = ~0u;
+        break;
+    case 3: case 4: case 5:
+        c->cp15[crn] = v;
+        break;
+    default:
+        break;
+    }
+    return true;
+}
+#else
+#define READ_COST(c, addr, e, uncached)     (uncached)
+#define MEM(t)                              (t)
+#define FETCH_COST(pc, s)                   (s)
+#define WRITE_SEEN(c, addr)                 do { } while (0)
+#endif
+
 /* ---- Memory ---- */
 
 static inline uint32_t rd_bit(const arm2_t *c)
@@ -293,9 +487,9 @@ static INLINE uint32_t read_word(arm2_t *c, run_t *r, uint32_t addr, uint32_t bi
     uint32_t v;
     if (LIKELY(e & bit)) {
         v = *(const uint32_t *)((e & ~(uintptr_t)0xFFF) + (addr & 0xFFC));
-        r->left -= (e & ARM2_SLOW) ? (n > 1 ? c->slow_n : c->slow_s) : n;
+        r->left -= READ_COST(c, addr, e, mem_cycles(c, e, n));
     } else {
-        r->left -= n;
+        r->left -= MEM(CYC_M(n));
         v = bus_read(c, r, addr, false, abort);
     }
     return (addr & 3) ? ror32(v, (addr & 3) * 8) : v;
@@ -305,10 +499,10 @@ static INLINE uint32_t read_byte(arm2_t *c, run_t *r, uint32_t addr, uint32_t bi
 {
     uintptr_t e = c->page[addr >> ARM2_PAGE_SHIFT];
     if (LIKELY(e & bit)) {
-        r->left -= (e & ARM2_SLOW) ? c->slow_n : 2;
+        r->left -= READ_COST(c, addr, e, mem_cycles(c, e, 2));
         return *(const uint8_t *)((e & ~(uintptr_t)0xFFF) + (addr & 0xFFF));
     }
-    r->left -= 2;
+    r->left -= MEM(CYC_MN);
     return bus_read(c, r, addr, true, abort) & 0xFF;
 }
 
@@ -367,7 +561,8 @@ static uint32_t prefetched(arm2_t *c, uint32_t pc, uint32_t op)
 static INLINE void write_word(arm2_t *c, run_t *r, uint32_t addr, uint32_t v, uint32_t bit, int n, bool *abort)
 {
     uintptr_t e = c->page[addr >> ARM2_PAGE_SHIFT];
-    r->left -= n;
+    r->left -= MEM(CYC_M(n));
+    WRITE_SEEN(c, addr);
     if (LIKELY(e & bit)) {
         PREFETCH_STORE(c, r, addr, (e & ~(uintptr_t)0xFFF) + (addr & 0xFFC));
         *(uint32_t *)((e & ~(uintptr_t)0xFFF) + (addr & 0xFFC)) = v;
@@ -382,7 +577,8 @@ static INLINE void write_word(arm2_t *c, run_t *r, uint32_t addr, uint32_t v, ui
 static INLINE void write_byte(arm2_t *c, run_t *r, uint32_t addr, uint32_t v, uint32_t bit, bool *abort)
 {
     uintptr_t e = c->page[addr >> ARM2_PAGE_SHIFT];
-    r->left -= 2;
+    r->left -= MEM(CYC_MN);
+    WRITE_SEEN(c, addr);
     if (LIKELY(e & bit)) {
         PREFETCH_STORE(c, r, addr, (e & ~(uintptr_t)0xFFF) + (addr & 0xFFC));
         *(uint8_t *)((e & ~(uintptr_t)0xFFF) + (addr & 0xFFF)) = (uint8_t)v;
@@ -451,7 +647,7 @@ static INLINE uint32_t operand2(arm2_t *c, run_t *r, uint32_t op, uint32_t pc, u
     unsigned amount;
     if (form == OP2_SHIFT_REG) {
         /* An internal cycle, and R15 reads 4 more */
-        r->left -= 1;
+        r->left -= CYC_I;
         v = rm == R15_4 ? ((pc + 12) & ARM2_PC) | c->psr : REG(c, rm);
         unsigned rs = RS4(op);
         amount = (rs == R15_4 ? pc + 12 : REG(c, rs)) & 0xFF;
@@ -613,7 +809,7 @@ to_pc:
         run_write_psr(c, run, r);
     }
     run->pc = r & ARM2_PC;
-    run->left -= 3;                         /* refill: + 1S + 1N */
+    run->left -= CYC_REFILL;                /* refill: + 1S + 1N */
 }
 
 static INLINE void multiply(arm2_t *c, run_t *run, uint32_t op)
@@ -626,7 +822,7 @@ static INLINE void multiply(arm2_t *c, run_t *run, uint32_t op)
     }
     /* Booth's algorithm, two bits of Rs a cycle, ending early */
     int m = rs ? (33 - __builtin_clz(rs)) >> 1 : 1;
-    run->left -= m > 16 ? 16 : m;
+    run->left -= (m > 16 ? 16 : m) * CYC_I;
     if (rd != 15) {
         c->r[rd] = r;
     }
@@ -658,7 +854,7 @@ static INLINE void swap(arm2_t *c, run_t *r, uint32_t op, uint32_t pc)
             write_word(c, r, addr, c->r[rm], wr_bit(c), 2, &abort);
         }
     }
-    r->left -= 1;
+    r->left -= CYC_I;
     if (abort) {
         exception(c, r, ARM2_VEC_DATA_ABORT, ARM2_SVC, ((pc + 8) & ARM2_PC) | c->psr);
         return;
@@ -694,7 +890,7 @@ static INLINE void single_transfer(arm2_t *c, run_t *r, uint32_t op, uint32_t pc
     }
     if (load) {
         uint32_t v = byte ? read_byte(c, r, addr, rbit, &abort) : read_word(c, r, addr, rbit, 2, &abort);
-        r->left -= 1;                       /* + 1I */
+        r->left -= CYC_I;                   /* + 1I */
         if ((!pre || wb) && rn != R15_4) {
             REG(c, rn) = moved;             /* the base is updated even if it aborts */
         }
@@ -704,7 +900,7 @@ static INLINE void single_transfer(arm2_t *c, run_t *r, uint32_t op, uint32_t pc
         }
         if (rd == R15_4) {
             r->pc = v & ARM2_PC;            /* the PC alone */
-            r->left -= 3;
+            r->left -= CYC_REFILL;
         } else {
             REG(c, rd) = v;
         }
@@ -782,7 +978,8 @@ static INLINE void block_transfer(arm2_t *c, run_t *r, uint32_t op, uint32_t pc,
         bool wb_first = wb && rn != 15 && (list & ((1u << rn) - 1));
         if (LIKELY(one_page && (e & wbit) && !psr_or_user)) {
             uint32_t *p = (uint32_t *)((e & ~(uintptr_t)0xFFF) + (addr & 0xFFC));
-            r->left -= n + 2;               /* 1N + (n-1)S + 1I */
+            r->left -= MEM(CYC_MN + (n - 1) * CYC_MS) + CYC_I; /* 1N + (n-1)S + 1I */
+            WRITE_SEEN(c, addr);
             if (e & ARM2_WATCH) {
                 c->watch_hit = true;
             }
@@ -830,7 +1027,7 @@ static INLINE void block_transfer(arm2_t *c, run_t *r, uint32_t op, uint32_t pc,
             cost = 1;
             addr += 4;
         }
-        r->left -= 1;
+        r->left -= CYC_I;
         if (UNLIKELY(abort)) {
             exception(c, r, ARM2_VEC_DATA_ABORT, ARM2_SVC, ((pc + 8) & ARM2_PC) | c->psr);
         }
@@ -846,7 +1043,19 @@ static INLINE void block_transfer(arm2_t *c, run_t *r, uint32_t op, uint32_t pc,
     uint32_t v[16];
     if (LIKELY(one_page && (e & rbit))) {
         const uint32_t *p = (const uint32_t *)((e & ~(uintptr_t)0xFFF) + (addr & 0xFFC));
+#ifdef ARM2_ARM3
+        if (c->cache_on) {
+            int32_t t = CYC_I;              /* each word through the cache: a line filled once */
+            for (int i = 0; i < n; i++) {
+                t += arm3_read(c, addr + 4 * (uint32_t)i, e, mem_cycles(c, e, i ? 1 : 2));
+            }
+            r->left -= t;
+        } else {
+            r->left -= mem_cycles(c, e, 2) + (n - 1) * mem_cycles(c, e, 1) + CYC_I;    /* 1N + (n-1)S + 1I */
+        }
+#else
         r->left -= ((e & ARM2_SLOW) ? c->slow_n + (n - 1) * c->slow_s : n + 1) + 1;     /* + 1I */
+#endif
         if (UNLIKELY(user)) {
             for (int i = 0; i < 15; i++) {
                 if (list & (1u << i)) {
@@ -881,7 +1090,7 @@ static INLINE void block_transfer(arm2_t *c, run_t *r, uint32_t op, uint32_t pc,
             cost = 1;
             addr += 4;
         }
-        r->left -= 1;
+        r->left -= CYC_I;
         if (UNLIKELY(abort)) {
             exception(c, r, ARM2_VEC_DATA_ABORT, ARM2_SVC, ((pc + 8) & ARM2_PC) | c->psr);
             return;
@@ -903,7 +1112,7 @@ static INLINE void block_transfer(arm2_t *c, run_t *r, uint32_t op, uint32_t pc,
         run_write_psr(c, r, v[15]);         /* LDM ^ with the PC: the PSR too */
     }
     r->pc = v[15] & ARM2_PC;
-    r->left -= 3;
+    r->left -= CYC_REFILL;
 }
 
 /* ---- Running ---- */
@@ -929,7 +1138,7 @@ static INLINE bool code_page(arm2_t *c, uint32_t pc, const uint8_t **code, int32
     }
     c->code_page = pc >> ARM2_PAGE_SHIFT;
     c->code = (const uint8_t *)((e & ~(uintptr_t)0xFFF) - (pc & ~(uintptr_t)0xFFF));
-    c->code_s = (e & ARM2_SLOW) ? c->slow_s : 1;
+    c->code_s = (e & ARM2_SLOW) ? c->slow_s : CYC_MS;
     *code = c->code;
     *code_s = c->code_s;
     return true;
@@ -949,6 +1158,17 @@ static INLINE void coprocessor(arm2_t *c, run_t *r, uint32_t op, uint32_t pc)
 {
     c->left = r->left;
     c->pc = r->pc & ARM2_ADDR_MASK;
+#ifdef ARM2_ARM3
+    if (c->arm3 && ((op >> 8) & 15) == 15) {
+        bool ok = arm3_cp15(c, op);         /* (its cycles: an internal one, the code page again) */
+        r->left = c->left - CYC_I;
+        refresh(c, r);
+        if (!ok) {
+            exception(c, r, ARM2_VEC_UNDEFINED, ARM2_SVC, ((pc + 4) & ARM2_PC) | c->psr);
+        }
+        return;
+    }
+#endif
     bool taken = c->bus.coprocessor && c->bus.coprocessor(c->bus.ctx, c, op);
     r->left = c->left;
     r->pc = c->pc;
@@ -1045,7 +1265,7 @@ void arm2_host_hook(arm2_t *c);         /* host builds: tracing */
         pc = r->pc;                                                             \
         if (UNLIKELY((pc >> ARM2_PAGE_SHIFT) != r->page)) goto slow;            \
         op = *(const uint32_t *)(code + pc);                                    \
-        r->left -= code_s;                                                      \
+        r->left -= FETCH_COST(pc, code_s);                                      \
         HOST_HOOK();                                                            \
         r->pc = pc + 4;                                                         \
         insns++;                                                                \
@@ -1137,14 +1357,14 @@ slow:
     pc &= ARM2_PC;
     if ((pc >> ARM2_PAGE_SHIFT) == c->code_page) {
         op = *(const uint32_t *)(code + pc);
-        r->left -= code_s;
+        r->left -= FETCH_COST(pc, code_s);
     } else if (code_page(c, pc, &code, &code_s)) {
         op = *(const uint32_t *)(code + pc);
-        r->left -= code_s;
+        r->left -= FETCH_COST(pc, code_s);
     } else {
         bool abort = false;
         op = fetch_bus(c, r, pc, &abort);
-        r->left -= 2;
+        r->left -= MEM(CYC_MN);
         if (abort) {
             exception(c, r, ARM2_VEC_PREFETCH_ABORT, ARM2_SVC, ((pc + 4) & ARM2_PC) | c->psr);
             goto next;
@@ -1238,7 +1458,7 @@ cond_b:
     }
 b:
     r->pc += 4 + (uint32_t)((int32_t)(op << 8) >> 6);
-    r->left -= 3;
+    r->left -= CYC_REFILL;
     NEXT();
 
 swi:
@@ -1299,8 +1519,16 @@ static void make_conditions(void)
 void arm2_init(arm2_t *c, const arm2_bus_t *bus, const uintptr_t *page)
 {
     bool swp = c->swp;
+#ifdef ARM2_ARM3
+    uint8_t *cache_bits = c->cache_bits;    /* (kept for the next ARM3) */
+#endif
     memset(c, 0, sizeof(*c));
     c->swp = swp;
+#ifdef ARM2_ARM3
+    c->cache_bits = cache_bits;
+    c->fclk = c->mclk = 1;
+    arm3_costs(c);
+#endif
     c->bus = *bus;
     c->page = page;
     c->slow_s = c->slow_n = 4;
@@ -1319,5 +1547,12 @@ void arm2_reset(arm2_t *c)
     c->pc = 0;
     c->code_page = ~0u;
     c->prefetched_n = 0;
+#ifdef ARM2_ARM3
+    if (c->arm3) {                          /* the cache off and empty */
+        memset(c->cp15, 0, sizeof(c->cp15));
+        arm3_flush(c);
+        arm3_costs(c);
+    }
+#endif
     update_pending(c);
 }

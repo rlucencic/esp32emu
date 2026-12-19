@@ -1,6 +1,9 @@
 /*
  * ARM2 core (ARMv2: the Acorn Archimedes' CPU, ../esp32arc), and with
- * `swp` the ARM250's and ARM3's SWP.
+ * `swp` the ARM250's and ARM3's SWP. ARM2_ARM3 builds (the desktop's:
+ * sdlarc, the host's tests) have the ARM3 too: coprocessor 15 and its
+ * cache as timing (arm2_set_arm3(), below); without it the code is the
+ * ARM2's alone, its ticks the same constants.
  *
  * 26-bit addresses: R15 holds the PC (bits 25-2) and the PSR (N Z C V in
  * bits 31-28, I and F in 27-26, the mode in 1-0). Four modes with their
@@ -150,7 +153,46 @@ struct arm2 {
      */
     const uint8_t *volatile dbg_map;
     void *dbg;
+
+#ifdef ARM2_ARM3
+    /* The ARM3 (ARM2_ARM3 builds only: the desktop's; arm2_set_arm3()):
+     * coprocessor 15's registers (0 the ID, 1 a flush, 2 the control: bit 0
+     * the cache on, bit 2 monitor mode; 3, 4, 5 the cacheable, updateable
+     * and disruptive areas, a bit each 2 MB) and its 4 KB cache as timing
+     * alone: which 16-byte lines it holds (logical addresses: 4 sets of 64
+     * lines, the set by address bits 5-4, a line replaced at random).
+     * Time in ticks of a clock both the core's (`fclk` ticks a cycle) and
+     * the memory's (`mclk`) divide: a cache hit and an internal cycle the
+     * core's, a line fill (N + 3S), an uncached access and every write
+     * (write-through) the memory's, after the clocks' synchronization. With
+     * the cache off the ARM3 runs on the memory clock: an ARM2 at its rate.
+     * Without arm3 the costs are the ARM2's (fclk = mclk = 1).
+     */
+    bool arm3;
+    bool cache_on;                  /* control bit 0, not monitor mode */
+    uint32_t cp15[6];
+    uint16_t fclk, mclk;            /* a core cycle, a memory cycle, in ticks */
+    int32_t cyc_fs, cyc_fn;         /* a fetch (sequential, not) the pipeline makes besides its own */
+    int32_t cyc_i;                  /* an internal cycle */
+    int32_t cyc_ms, cyc_mn;         /* a memory cycle (sequential, not), the synchronization in mn */
+    int32_t cyc_sync;               /* the clocks' synchronization before a memory access (cache on) */
+    uint8_t *cache_bits;            /* a bit a line of the 64 MB: in the cache (arm2_set_arm3()) */
+    uint32_t cache_line[256];       /* each place's line + 1 (0: empty): set * 64 + way */
+    uint32_t cache_rng;
+    uint64_t cache_hits, cache_misses;
+    uint32_t mem_ticks;             /* ticks on the bus (the cache on: line fills, uncached
+                                       accesses, writes) since the machine last took them: what
+                                       waits for its video's DMA, which a cache hit doesn't */
+#endif
 };
+
+#ifdef ARM2_ARM3
+/* An ARM3 (true) with its core's and memory's cycles in ticks, or the ARM2
+ * again (false: fclk and mclk 1). Its cache starts off and empty, as at
+ * reset. False if the cache's table can't be had.
+ */
+bool arm2_set_arm3(arm2_t *cpu, bool arm3, int fclk, int mclk);
+#endif
 
 void arm2_init(arm2_t *cpu, const arm2_bus_t *bus, const uintptr_t *page);
 
