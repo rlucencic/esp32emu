@@ -1,0 +1,32 @@
+From 7d0da60788c160f68a93b93f85f99eb395e68785 Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Sat, 19 Dec 2026 23:31:26 +0100
+Subject: [PATCH 39/41] Musashi 68040: handle PFLUSH/PFLUSHA/PTEST
+ ($F500-$F57F) in m68k_op_1111
+
+---
+ m68k_in.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/m68k_in.c b/m68k_in.c
+index 8af0ba4..4d577b1 100644
+--- a/m68k_in.c
++++ b/m68k_in.c
+@@ -933,6 +933,14 @@ M68KMAKE_OP(1010, 0, ., .)
+ 
+ M68KMAKE_OP(1111, 0, ., .)
+ {
++	/* 68040 PFLUSH/PFLUSHA/PTEST ($F500-$F57F) */
++	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE) && (REG_IR & 0xFF80) == 0xF500)
++	{
++		if (FLAG_S)
++			return;
++		m68ki_exception_privilege_violation();
++		return;
++	}
+ 	m68ki_exception_1111();
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,163 @@
+From 4540e10a3ecb1b33fc825636bcac1cecad64310a Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Sun, 20 Dec 2026 08:36:30 +0100
+Subject: [PATCH 40/41] Add 68030 Format A MMU fault delivery and emudbg 6502
+ data watchpoints
+
+---
+ m68k_in.c | 20 ++++++++++++++++++++
+ m68kcpu.h | 28 ++++++++++++++++++++--------
+ m68kmmu.h | 29 +++++++++++++++++++++--------
+ 3 files changed, 61 insertions(+), 16 deletions(-)
+
+diff --git a/m68k_in.c b/m68k_in.c
+index 4d577b1..ffd80a0 100644
+--- a/m68k_in.c
++++ b/m68k_in.c
+@@ -9479,6 +9479,26 @@ rte_loop:
+ 				CPU_INSTR_MODE = INSTRUCTION_YES;
+ 				CPU_RUN_MODE = RUN_MODE_NORMAL;
+ 				return;
++			case 0xA: /* Short bus cycle fault (16 words: 4 header + 12 body) */
++				new_sr = m68ki_pull_16();
++				new_pc = m68ki_pull_32();
++				m68ki_fake_pull_16();	/* format word */
++				REG_A[7] += 24;
++				m68ki_jump(new_pc);
++				m68ki_set_sr(new_sr);
++				CPU_INSTR_MODE = INSTRUCTION_YES;
++				CPU_RUN_MODE = RUN_MODE_NORMAL;
++				return;
++			case 0xB: /* Long bus cycle fault (46 words: 4 header + 42 body) */
++				new_sr = m68ki_pull_16();
++				new_pc = m68ki_pull_32();
++				m68ki_fake_pull_16();	/* format word */
++				REG_A[7] += 84;
++				m68ki_jump(new_pc);
++				m68ki_set_sr(new_sr);
++				CPU_INSTR_MODE = INSTRUCTION_YES;
++				CPU_RUN_MODE = RUN_MODE_NORMAL;
++				return;
+ 		}
+ 		/* Not handling long or short bus fault */
+ 		CPU_INSTR_MODE = INSTRUCTION_YES;
+diff --git a/m68kcpu.h b/m68kcpu.h
+index 00e4710..7d0c8d1 100644
+--- a/m68kcpu.h
++++ b/m68kcpu.h
+@@ -2174,7 +2174,7 @@ static inline void m68ki_stack_frame_1010(uint sr, uint vector, uint pc)
+ 	m68ki_push_16(0);
+ 
+ 	/* DATA CYCLE FAULT ADDRESS (2 words) */
+-	m68ki_push_32(0);
++	m68ki_push_32(m68ki_aerr_address);
+ 
+ 	/* INSTRUCTION PIPE STAGE B */
+ 	m68ki_push_16(0);
+@@ -2182,8 +2182,13 @@ static inline void m68ki_stack_frame_1010(uint sr, uint vector, uint pc)
+ 	/* INSTRUCTION PIPE STAGE C */
+ 	m68ki_push_16(0);
+ 
+-	/* SPECIAL STATUS REGISTER */
+-	m68ki_push_16(0);
++	/* SPECIAL STATUS REGISTER (MC68030 §8.2.1): FC(15) or DF(8), RW(6), FC2-0(2:0) */
++	{
++		uint ssw = (((m68ki_aerr_fc & 3) == FUNCTION_CODE_USER_PROGRAM) ? 0x8000u : 0x0100u)
++			| ((m68ki_aerr_write_mode == MODE_READ) ? 0x0040u : 0u)
++			| (m68ki_aerr_fc & 7u);
++		m68ki_push_16(ssw);
++	}
+ 
+ 	/* INTERNAL REGISTER */
+ 	m68ki_push_16(0);
+@@ -2246,7 +2251,7 @@ static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
+ 	m68ki_push_16(0);
+ 
+ 	/* DATA CYCLE FAULT ADDRESS (2 words) */
+-	m68ki_push_32(0);
++	m68ki_push_32(m68ki_aerr_address);
+ 
+ 	/* INSTRUCTION PIPE STAGE B */
+ 	m68ki_push_16(0);
+@@ -2254,8 +2259,13 @@ static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
+ 	/* INSTRUCTION PIPE STAGE C */
+ 	m68ki_push_16(0);
+ 
+-	/* SPECIAL STATUS REGISTER */
+-	m68ki_push_16(0);
++	/* SPECIAL STATUS REGISTER (MC68030 §8.2.1): FC(15) or DF(8), RW(6), FC2-0(2:0) */
++	{
++		uint ssw = (((m68ki_aerr_fc & 3) == FUNCTION_CODE_USER_PROGRAM) ? 0x8000u : 0x0100u)
++			| ((m68ki_aerr_write_mode == MODE_READ) ? 0x0040u : 0u)
++			| (m68ki_aerr_fc & 7u);
++		m68ki_push_16(ssw);
++	}
+ 
+ 	/* INTERNAL REGISTER */
+ 	m68ki_push_16(0);
+@@ -2446,8 +2456,10 @@ static inline void m68ki_exception_bus_error(void)
+ 
+ 	uint sr = m68ki_init_exception();
+ 
+-	/* Note: This is implemented for 68010 only! */
+-	m68ki_stack_frame_1000(REG_PPC, sr, EXCEPTION_BUS_ERROR);
++	if(CPU_TYPE_IS_020_PLUS(CPU_TYPE))
++		m68ki_stack_frame_1010(sr, EXCEPTION_BUS_ERROR, REG_PPC);
++	else
++		m68ki_stack_frame_1000(REG_PPC, sr, EXCEPTION_BUS_ERROR);
+ 
+ 	m68ki_jump_vector(EXCEPTION_BUS_ERROR);
+ 
+diff --git a/m68kmmu.h b/m68kmmu.h
+index 9d8824e..cdda097 100644
+--- a/m68kmmu.h
++++ b/m68kmmu.h
+@@ -283,7 +283,8 @@ static uint pmmu_walk(uint addr, uint fc, int write, int update, uint *status, u
+ 		if (dt == 1)
+ 		{
+ 			/* a page descriptor (above the last level: early termination) */
+-			d = pmmu_mark(at, d, write, update);
++			int fault = (s & MMUSR_L) || ((s & MMUSR_W) && write) || ((s & MMUSR_S) && !(fc & 4));
++			d = pmmu_mark(at, d, write && !fault, update && !fault);
+ 			if (d & 0x10)
+ 				s |= MMUSR_M;
+ 			*status = s | levels;
+@@ -342,16 +343,28 @@ static uint pmmu_atc_load(uint addr, uint fc, int write)
+ 	pmmu_walking = 1;
+ 	uint phys = pmmu_walk(addr, fc, write, 1, &status, &desc_at);
+ 	pmmu_walking = 0;
+-	if (status & MMUSR_I)
++	int fault = (status & (MMUSR_I | MMUSR_L)) || ((status & MMUSR_W) && write) ||
++		((status & MMUSR_S) && !(fc & 4));
++	if (fault)
+ 	{
+-		char what[48];
+-		snprintf(what, sizeof(what), "invalid descriptor, fc %u %s, level %u", fc,
+-			write ? "write" : "read", status & 7);
+-		pmmu_log(what, addr);
++#if M68K_BUS_ERR_ENABLE
++		m68ki_aerr_address = addr;
++		m68ki_aerr_write_mode = write ? MODE_WRITE : MODE_READ;
++		m68ki_aerr_fc = fc;
++		m68ki_exception_bus_error();
++#else
++		if (status & MMUSR_I)
++		{
++			char what[48];
++			snprintf(what, sizeof(what), "invalid descriptor, fc %u %s, level %u", fc,
++				write ? "write" : "read", status & 7);
++			pmmu_log(what, addr);
++		}
++		else if ((status & MMUSR_W) && write)
++			pmmu_log("write to a protected page", addr);
++#endif
+ 		return addr;
+ 	}
+-	if ((status & MMUSR_W) && write)
+-		pmmu_log("write to a protected page", addr);
+ 	e->tag = tag;
+ 	e->phys = phys & ~((1u << ps) - 1);
+ 	e->modified = (status & MMUSR_M) != 0;
+-- 
+2.54.0 (Apple Git-157)
+

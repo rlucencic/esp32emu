@@ -1,0 +1,127 @@
+From 0e5636a65e4e53483a33e66a9cc5c5a97b39ec2b Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Sat, 19 Dec 2026 23:07:18 +0100
+Subject: [PATCH 38/41] Musashi 68040: M68K_RUNTIME_040, CACR 0x80008000,
+ CINV/CPUSH/PFLUSH, 040 FSAVE
+
+---
+ m68k_in.c | 43 ++++++++++++++++++++++++++++++++++++++++++-
+ m68kfpu.c |  7 +++++++
+ 2 files changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/m68k_in.c b/m68k_in.c
+index d4bebed..8af0ba4 100644
+--- a/m68k_in.c
++++ b/m68k_in.c
+@@ -4386,6 +4386,15 @@ M68KMAKE_OP(cmpm, 32, ., .)
+ 
+ M68KMAKE_OP(cpbcc, 32, ., .)
+ {
++	/* 68040 CINV/CPUSH ($F4xx, scope != 0) and PFLUSH/PTEST ($F500-$F57F) */
++	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE) &&
++	    (((REG_IR & 0xFF00) == 0xF400 && (REG_IR & 0x0018)) || (REG_IR & 0xFF80) == 0xF500))
++	{
++		if (FLAG_S)
++			return;
++		m68ki_exception_privilege_violation();
++		return;
++	}
+ 	/* a coprocessor other than the MMU (0) or the FPU (1): none answers its
+ 	   interface's bus cycle, so line 1111 (the 68030's manual); it ran as
+ 	   nothing, and a 68040's CINV/CPUSH ($F4xx) passed for one on a 68030 */
+@@ -4395,6 +4404,14 @@ M68KMAKE_OP(cpbcc, 32, ., .)
+ 
+ M68KMAKE_OP(cpdbcc, 32, ., .)
+ {
++	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE) &&
++	    (((REG_IR & 0xFF00) == 0xF400 && (REG_IR & 0x0018)) || (REG_IR & 0xFF80) == 0xF500))
++	{
++		if (FLAG_S)
++			return;
++		m68ki_exception_privilege_violation();
++		return;
++	}
+ 	/* a coprocessor other than the MMU (0) or the FPU (1): none answers its
+ 	   interface's bus cycle, so line 1111 (the 68030's manual); it ran as
+ 	   nothing, and a 68040's CINV/CPUSH ($F4xx) passed for one on a 68030 */
+@@ -4404,6 +4421,14 @@ M68KMAKE_OP(cpdbcc, 32, ., .)
+ 
+ M68KMAKE_OP(cpgen, 32, ., .)
+ {
++	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE) &&
++	    (((REG_IR & 0xFF00) == 0xF400 && (REG_IR & 0x0018)) || (REG_IR & 0xFF80) == 0xF500))
++	{
++		if (FLAG_S)
++			return;
++		m68ki_exception_privilege_violation();
++		return;
++	}
+ 	/* a coprocessor other than the MMU (0) or the FPU (1): none answers its
+ 	   interface's bus cycle, so line 1111 (the 68030's manual); it ran as
+ 	   nothing, and a 68040's CINV/CPUSH ($F4xx) passed for one on a 68030 */
+@@ -4413,6 +4438,14 @@ M68KMAKE_OP(cpgen, 32, ., .)
+ 
+ M68KMAKE_OP(cpscc, 32, ., .)
+ {
++	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE) &&
++	    (((REG_IR & 0xFF00) == 0xF400 && (REG_IR & 0x0018)) || (REG_IR & 0xFF80) == 0xF500))
++	{
++		if (FLAG_S)
++			return;
++		m68ki_exception_privilege_violation();
++		return;
++	}
+ 	/* a coprocessor other than the MMU (0) or the FPU (1): none answers its
+ 	   interface's bus cycle, so line 1111 (the 68030's manual); it ran as
+ 	   nothing, and a 68040's CINV/CPUSH ($F4xx) passed for one on a 68030 */
+@@ -4422,6 +4455,14 @@ M68KMAKE_OP(cpscc, 32, ., .)
+ 
+ M68KMAKE_OP(cptrapcc, 32, ., .)
+ {
++	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE) &&
++	    (((REG_IR & 0xFF00) == 0xF400 && (REG_IR & 0x0018)) || (REG_IR & 0xFF80) == 0xF500))
++	{
++		if (FLAG_S)
++			return;
++		m68ki_exception_privilege_violation();
++		return;
++	}
+ 	m68ki_exception_1111();         /* (as cpgen) */
+ }
+ 
+@@ -6974,7 +7015,7 @@ M68KMAKE_OP(movec, 32, rc, .)
+ 					   cache enable (then its CINVA, line 1111 on a 68030) */
+ 					if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
+ 					{
+-						REG_CACR = REG_DA[(word2 >> 12) & 15];
++						REG_CACR = REG_DA[(word2 >> 12) & 15] & 0x80008000u;
+ 					}
+ 					else if (CPU_TYPE_IS_030_PLUS(CPU_TYPE))
+ 					{
+diff --git a/m68kfpu.c b/m68kfpu.c
+index 16c10bd..cca625e 100644
+--- a/m68kfpu.c
++++ b/m68kfpu.c
+@@ -1569,12 +1569,19 @@ void m68040_fpu_op0(void)
+  */
+ static int fsave_idle_longs(void)
+ {
++	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
++		return 0;                                          // 68040 IDLE frame is 4 bytes (0x41000000)
+ 	return m68ki_cpu.has_fpu == 2 ? 14 : 6;
+ }
+ 
+ static void perform_fsave(uint32 addr, int inc)
+ {
+ 	int n = fsave_idle_longs(), i;
++	if (n == 0)
++	{
++		m68ki_write_32(addr, 0x41000000);                  // 68040 IDLE, version 0x41, size 0
++		return;
++	}
+ 	uint32 format = n == 14 ? 0x1f380000 : 0x1f180000;     // 68882 or 68881 IDLE, version 0x1f
+ 	if (inc)
+ 	{
+-- 
+2.54.0 (Apple Git-157)
+

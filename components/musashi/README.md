@@ -86,6 +86,10 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 35. `0035` FMOVEM: the address worked out once, the registers in their own order.
 36. `0036` the FPU's operands take every addressing mode the 68881/68882 do.
 37. `0037` FINT and FINTRZ round in the extended format, whatever the size.
+38. `0038` 68040 runtime selection, cache controls and FPU save frames.
+39. `0039` 68040 PFLUSH and PTEST dispatch.
+40. `0040` 68030 MMU fault delivery and return from fault frames.
+41. `0041` data breakpoints after completed data-space reads and writes.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
