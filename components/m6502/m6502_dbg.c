@@ -91,6 +91,17 @@ static void set_map(emudbg_cpu_t *cpu, const uint8_t *map)
     c->dbg_map = map;
 }
 
+static void set_watch_map(emudbg_cpu_t *cpu, const uint8_t *rmap, const uint8_t *wmap)
+{
+    m6502_t *c = cpu->core;
+    c->dbg = cpu;
+    c->watch_rmap = rmap;
+    c->watch_wmap = wmap;
+    if (!rmap && !wmap) {
+        c->watch_pending = false;
+    }
+}
+
 const emudbg_arch_t emudbg_arch_6502 = {
     .arch = "6502",
     .addr_bits = 16,
@@ -104,4 +115,5 @@ const emudbg_arch_t emudbg_arch_6502 = {
     .insn = insn,
     .interrupts = interrupts,
     .set_map = set_map,
+    .set_watch_map = set_watch_map,
 };

@@ -96,6 +96,8 @@ typedef struct {
     uint32_t (*stack)(emudbg_cpu_t *cpu);
     /* Give the core its map (NULL: no checks) and the cpu for emudbg_hit() */
     void (*set_map)(emudbg_cpu_t *cpu, const uint8_t *map);
+    /* Optional: watchpoint read/write maps (NULL: CPU has no data watchpoints) */
+    void (*set_watch_map)(emudbg_cpu_t *cpu, const uint8_t *rmap, const uint8_t *wmap);
 } emudbg_arch_t;
 
 /* A CPU of the machine */
@@ -200,6 +202,11 @@ extern const emudbg_arch_t emudbg_arch_x86_32; /* the 386 and 486: 32-bit regist
  * changed the registers
  */
 void emudbg_hit(emudbg_cpu_t *cpu, uint32_t pc);
+
+/* After a guest instruction read or wrote an address whose bit was set in
+ * the watchpoint map: may block until the debugger lets the machine go on
+ */
+void emudbg_watch_hit(emudbg_cpu_t *cpu, uint32_t pc, uint32_t addr, bool write);
 
 /* Is the map's bit for this address set: 16-bit maps by address, 24-bit
  * ones by page

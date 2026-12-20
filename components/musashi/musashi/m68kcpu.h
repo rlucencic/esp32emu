@@ -2174,7 +2174,7 @@ static inline void m68ki_stack_frame_1010(uint sr, uint vector, uint pc)
 	m68ki_push_16(0);
 
 	/* DATA CYCLE FAULT ADDRESS (2 words) */
-	m68ki_push_32(0);
+	m68ki_push_32(m68ki_aerr_address);
 
 	/* INSTRUCTION PIPE STAGE B */
 	m68ki_push_16(0);
@@ -2182,8 +2182,13 @@ static inline void m68ki_stack_frame_1010(uint sr, uint vector, uint pc)
 	/* INSTRUCTION PIPE STAGE C */
 	m68ki_push_16(0);
 
-	/* SPECIAL STATUS REGISTER */
-	m68ki_push_16(0);
+	/* SPECIAL STATUS REGISTER (MC68030 §8.2.1): FC(15) or DF(8), RW(6), FC2-0(2:0) */
+	{
+		uint ssw = (((m68ki_aerr_fc & 3) == FUNCTION_CODE_USER_PROGRAM) ? 0x8000u : 0x0100u)
+			| ((m68ki_aerr_write_mode == MODE_READ) ? 0x0040u : 0u)
+			| (m68ki_aerr_fc & 7u);
+		m68ki_push_16(ssw);
+	}
 
 	/* INTERNAL REGISTER */
 	m68ki_push_16(0);
@@ -2246,7 +2251,7 @@ static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
 	m68ki_push_16(0);
 
 	/* DATA CYCLE FAULT ADDRESS (2 words) */
-	m68ki_push_32(0);
+	m68ki_push_32(m68ki_aerr_address);
 
 	/* INSTRUCTION PIPE STAGE B */
 	m68ki_push_16(0);
@@ -2254,8 +2259,13 @@ static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
 	/* INSTRUCTION PIPE STAGE C */
 	m68ki_push_16(0);
 
-	/* SPECIAL STATUS REGISTER */
-	m68ki_push_16(0);
+	/* SPECIAL STATUS REGISTER (MC68030 §8.2.1): FC(15) or DF(8), RW(6), FC2-0(2:0) */
+	{
+		uint ssw = (((m68ki_aerr_fc & 3) == FUNCTION_CODE_USER_PROGRAM) ? 0x8000u : 0x0100u)
+			| ((m68ki_aerr_write_mode == MODE_READ) ? 0x0040u : 0u)
+			| (m68ki_aerr_fc & 7u);
+		m68ki_push_16(ssw);
+	}
 
 	/* INTERNAL REGISTER */
 	m68ki_push_16(0);
@@ -2446,8 +2456,10 @@ static inline void m68ki_exception_bus_error(void)
 
 	uint sr = m68ki_init_exception();
 
-	/* Note: This is implemented for 68010 only! */
-	m68ki_stack_frame_1000(REG_PPC, sr, EXCEPTION_BUS_ERROR);
+	if(CPU_TYPE_IS_020_PLUS(CPU_TYPE))
+		m68ki_stack_frame_1010(sr, EXCEPTION_BUS_ERROR, REG_PPC);
+	else
+		m68ki_stack_frame_1000(REG_PPC, sr, EXCEPTION_BUS_ERROR);
 
 	m68ki_jump_vector(EXCEPTION_BUS_ERROR);
 

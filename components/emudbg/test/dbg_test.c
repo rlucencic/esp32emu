@@ -506,6 +506,69 @@ static void testscreen(void)
     CHECK(wrong == 0, "screen: %d pixels not the lines' first %d", wrong, SCR_W);
 }
 
+static void testwatch(void)
+{
+    /* 0400: LDA #$42; STA $0500; LDA $0501; JMP $0400 */
+    static const uint8_t prog[] = {
+        0xA9, 0x42,             /* 0400: LDA #$42 */
+        0x8D, 0x00, 0x05,       /* 0402: STA $0500 */
+        0xAD, 0x01, 0x05,       /* 0405: LDA $0501 */
+        0x4C, 0x00, 0x04,       /* 0408: JMP $0400 */
+    };
+    memset(s_ram, 0, sizeof(s_ram));
+    memcpy(s_ram + 0x400, prog, sizeof(prog));
+    s_ram[0x501] = 0x99;
+    s_ram[0xFFFC] = 0x00; s_ram[0xFFFD] = 0x04;
+    s_ram[0xFFFE] = 0x00; s_ram[0xFFFF] = 0x04;
+
+    m6502_bus_t bus = { .read = io_read, .write = io_write };
+    m6502_init(&s_cpu, &bus);
+    for (int p = 0; p < 256; p++) {
+        s_cpu.rd[p] = s_ram + p * 256;
+        s_cpu.wr[p] = s_ram + p * 256;
+    }
+    m6502_reset(&s_cpu);
+
+    emudbg_set_machine(&s_m6502);
+    emudbg_client(true);
+    s_run = true;
+    pthread_t th;
+    pthread_create(&th, NULL, run6502, NULL);
+
+    /* hello advertises watchpoints on 6502 */
+    const char *r = cmd("hello");
+    CHECK(strstr(r, "\"watchpoints\":true") != NULL, "hello watchpoints: %.160s", r);
+
+    /* Pause, set write watchpoint at $0500, verify debugger read/write do NOT trigger it */
+    char reason[32];
+    long pc;
+    CHECK(strstr(cmd("pause"), "\"ok\":true") != NULL, "watch pause");
+    pc = expect_stop(reason, sizeof(reason));
+    CHECK(strcmp(reason, "pause") == 0 && pc >= 0, "watch pause stop: %s @ %ld", reason, pc);
+    CHECK(strstr(cmd("wps 0 w:0x0500"), "\"count\":1") != NULL, "wps write");
+    CHECK(strstr(cmd("write 0 0x0500 77"), "\"ok\":true") != NULL, "dbg write");
+    CHECK(strstr(cmd("read 0 0x0500 1"), "\"data\":\"77\"") != NULL, "dbg read");
+
+    /* Continue: guest STA $0500 triggers watchpoint and writes $42 */
+    CHECK(strstr(cmd("continue"), "\"ok\":true") != NULL, "watch cont 1");
+    pc = expect_stop(reason, sizeof(reason));
+    CHECK(strcmp(reason, "watchpoint") == 0 && pc == 0x0405, "watch write stop: %s @ %04lx", reason, pc);
+    CHECK(s_ram[0x0500] == 0x42, "guest write landed: %02x", s_ram[0x0500]);
+
+    /* Switch to read watchpoint at $0501: guest LDA $0501 triggers watchpoint */
+    CHECK(strstr(cmd("wps 0 r:0x0501"), "\"count\":1") != NULL, "wps read");
+    CHECK(strstr(cmd("continue"), "\"ok\":true") != NULL, "watch cont 2");
+    pc = expect_stop(reason, sizeof(reason));
+    CHECK(strcmp(reason, "watchpoint") == 0 && pc == 0x0408, "watch read stop: %s @ %04lx", reason, pc);
+
+    /* Clear watchpoints and detach cleanly */
+    CHECK(strstr(cmd("wps 0"), "\"count\":0") != NULL, "wps clear");
+    CHECK(strstr(cmd("detach"), "\"ok\":true") != NULL, "watch detach");
+    emudbg_client(false);
+    s_run = false;
+    pthread_join(th, NULL);
+}
+
 int main(void)
 {
     pthread_mutexattr_t attr;
@@ -513,6 +576,7 @@ int main(void)
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&s_lock, &attr);
     test6502();
+    testwatch();
     testz80();
     testscreen();
     printf("%d checks, %d failed\n", s_checks, s_failures);

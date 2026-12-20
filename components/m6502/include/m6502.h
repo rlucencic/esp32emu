@@ -116,6 +116,10 @@ struct m6502 {
      * never). Set by emudbg_arch_6502; m6502_init() clears them.
      */
     const uint8_t *volatile dbg_map;
+    const uint8_t *volatile watch_rmap;
+    const uint8_t *volatile watch_wmap;
+    uint16_t watch_addr;
+    bool watch_pending, watch_write;
     void *dbg;
     /* Memory without side effects in a page the core has no pointer for
      * (NULL: those read $FF): the machine's RAM behind its callbacks, for

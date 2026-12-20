@@ -283,7 +283,8 @@ static uint pmmu_walk(uint addr, uint fc, int write, int update, uint *status, u
 		if (dt == 1)
 		{
 			/* a page descriptor (above the last level: early termination) */
-			d = pmmu_mark(at, d, write, update);
+			int fault = (s & MMUSR_L) || ((s & MMUSR_W) && write) || ((s & MMUSR_S) && !(fc & 4));
+			d = pmmu_mark(at, d, write && !fault, update && !fault);
 			if (d & 0x10)
 				s |= MMUSR_M;
 			*status = s | levels;
@@ -342,16 +343,28 @@ static uint pmmu_atc_load(uint addr, uint fc, int write)
 	pmmu_walking = 1;
 	uint phys = pmmu_walk(addr, fc, write, 1, &status, &desc_at);
 	pmmu_walking = 0;
-	if (status & MMUSR_I)
+	int fault = (status & (MMUSR_I | MMUSR_L)) || ((status & MMUSR_W) && write) ||
+		((status & MMUSR_S) && !(fc & 4));
+	if (fault)
 	{
-		char what[48];
-		snprintf(what, sizeof(what), "invalid descriptor, fc %u %s, level %u", fc,
-			write ? "write" : "read", status & 7);
-		pmmu_log(what, addr);
+#if M68K_BUS_ERR_ENABLE
+		m68ki_aerr_address = addr;
+		m68ki_aerr_write_mode = write ? MODE_WRITE : MODE_READ;
+		m68ki_aerr_fc = fc;
+		m68ki_exception_bus_error();
+#else
+		if (status & MMUSR_I)
+		{
+			char what[48];
+			snprintf(what, sizeof(what), "invalid descriptor, fc %u %s, level %u", fc,
+				write ? "write" : "read", status & 7);
+			pmmu_log(what, addr);
+		}
+		else if ((status & MMUSR_W) && write)
+			pmmu_log("write to a protected page", addr);
+#endif
 		return addr;
 	}
-	if ((status & MMUSR_W) && write)
-		pmmu_log("write to a protected page", addr);
 	e->tag = tag;
 	e->phys = phys & ~((1u << ps) - 1);
 	e->modified = (status & MMUSR_M) != 0;

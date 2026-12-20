@@ -19,6 +19,7 @@
 
 #define MAX_CPUS        4
 #define MAX_BPS         128             /* breakpoints per CPU */
+#define MAX_WPS         32              /* data watchpoints per CPU */
 #define MAP_BYTES       8192            /* 65536 bits: addresses (16-bit) or pages (24-bit) */
 #define MAX_READ        4096            /* bytes per read command */
 #define MAX_DISASM      64              /* instructions per disasm command */
@@ -32,11 +33,22 @@
 typedef enum { STEP_NONE, STEP_INTO, STEP_OVER, STEP_OUT } step_mode_t;
 
 typedef struct {
+    uint32_t addr;
+    uint32_t len;
+    bool read, write;
+} watchpoint_t;
+
+typedef struct {
     uint32_t bp[MAX_BPS];
     volatile int bp_count;
+    watchpoint_t wp[MAX_WPS];
+    volatile int wp_count;
     uint8_t *maps[2];                   /* the core reads one while the other is built */
     int map_cur;
     const uint8_t *given;               /* the map the core has */
+    uint8_t *wmaps_r[2], *wmaps_w[2];   /* watchpoint read/write maps (allocated on demand) */
+    int wmap_cur;
+    const uint8_t *given_wr, *given_ww;
     int sp_reg, pc_reg;                 /* register indexes (-1: none) */
 } cpu_state_t;
 
@@ -192,10 +204,66 @@ static bool is_bp(int i, uint32_t pc)
     return false;
 }
 
+static bool is_wp(int i, uint32_t addr, bool write)
+{
+    cpu_state_t *st = &s_cpu[i];
+    int n = st->wp_count;
+    for (int k = 0; k < n; k++) {
+        const watchpoint_t *w = &st->wp[k];
+        if ((write ? w->write : w->read) && addr >= w->addr && addr < w->addr + w->len) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void map_set(const emudbg_cpu_t *cpu, uint8_t *map, uint32_t a)
 {
     uint32_t bit = cpu->arch->addr_bits > 16 ? (a >> 8) & 0xFFFF : a & 0xFFFF;
     map[bit >> 3] |= 1 << (bit & 7);
+}
+
+static void apply_watch_maps(int i)
+{
+    cpu_state_t *st = &s_cpu[i];
+    emudbg_cpu_t *cpu = cpu_at(i);
+    if (cpu->arch->set_watch_map == NULL) {
+        return;
+    }
+    const uint8_t *rmap = NULL, *wmap = NULL;
+    if (!s_suspended && !s_quiet && s_client && st->wp_count > 0) {
+        int next = st->wmap_cur ^ 1;
+        if (st->wmaps_r[next] == NULL) {
+            st->wmaps_r[next] = emudbg_os_alloc(MAP_BYTES);
+            st->wmaps_w[next] = emudbg_os_alloc(MAP_BYTES);
+        }
+        if (st->wmaps_r[next] && st->wmaps_w[next]) {
+            memset(st->wmaps_r[next], 0, MAP_BYTES);
+            memset(st->wmaps_w[next], 0, MAP_BYTES);
+            bool any_r = false, any_w = false;
+            for (int k = 0; k < st->wp_count; k++) {
+                const watchpoint_t *w = &st->wp[k];
+                for (uint32_t off = 0; off < w->len; off++) {
+                    if (w->read) {
+                        map_set(cpu, st->wmaps_r[next], (w->addr + off) & addr_mask(cpu));
+                        any_r = true;
+                    }
+                    if (w->write) {
+                        map_set(cpu, st->wmaps_w[next], (w->addr + off) & addr_mask(cpu));
+                        any_w = true;
+                    }
+                }
+            }
+            st->wmap_cur = next;
+            rmap = any_r ? st->wmaps_r[next] : NULL;
+            wmap = any_w ? st->wmaps_w[next] : NULL;
+        }
+    }
+    if (rmap != st->given_wr || wmap != st->given_ww) {
+        st->given_wr = rmap;
+        st->given_ww = wmap;
+        cpu->arch->set_watch_map(cpu, rmap, wmap);
+    }
 }
 
 /* Give each core the map it needs now (under the lock) */
@@ -222,6 +290,7 @@ static void apply_maps(void)
             st->given = map;
             cpu->arch->set_map(cpu, map);
         }
+        apply_watch_maps(i);
     }
 }
 
@@ -340,6 +409,23 @@ void emudbg_hit(emudbg_cpu_t *cpu, uint32_t pc)
     stop(i, pc, reason);
 }
 
+void emudbg_watch_hit(emudbg_cpu_t *cpu, uint32_t pc, uint32_t addr, bool write)
+{
+    if (s_quiet || s_suspended || s_machine == NULL || !s_client) {
+        return;
+    }
+    int i = cpu_index(cpu);
+    if (i < 0 || !is_wp(i, addr, write)) {
+        return;
+    }
+    emudbg_os_lock();
+    if (s_quiet || s_suspended || !s_client) {
+        emudbg_os_unlock();
+        return;
+    }
+    stop(i, pc, "watchpoint");
+}
+
 void emudbg_frame_end(void)
 {
     s_frame_count++;
@@ -435,7 +521,9 @@ void emudbg_set_machine(const emudbg_machine_t *machine)
     for (int i = 0; i < MAX_CPUS; i++) {
         cpu_state_t *st = &s_cpu[i];
         st->bp_count = 0;
+        st->wp_count = 0;
         st->given = NULL;
+        st->given_wr = st->given_ww = NULL;
         st->sp_reg = st->pc_reg = -1;
         if (i < cpu_count()) {
             const emudbg_arch_t *a = cpu_at(i)->arch;
@@ -448,6 +536,9 @@ void emudbg_set_machine(const emudbg_machine_t *machine)
                 }
             }
             cpu_at(i)->arch->set_map(cpu_at(i), NULL);
+            if (cpu_at(i)->arch->set_watch_map) {
+                cpu_at(i)->arch->set_watch_map(cpu_at(i), NULL, NULL);
+            }
         }
     }
     s_step.mode = STEP_NONE;
@@ -466,7 +557,11 @@ void emudbg_rearm(void)
     emudbg_os_lock();
     for (int i = 0; i < cpu_count(); i++) {
         s_cpu[i].given = NULL;
+        s_cpu[i].given_wr = s_cpu[i].given_ww = NULL;
         cpu_at(i)->arch->set_map(cpu_at(i), NULL);
+        if (cpu_at(i)->arch->set_watch_map) {
+            cpu_at(i)->arch->set_watch_map(cpu_at(i), NULL, NULL);
+        }
     }
     apply_maps();
     emudbg_os_unlock();
@@ -510,6 +605,7 @@ static void detach(void)
 {
     for (int i = 0; i < MAX_CPUS; i++) {
         s_cpu[i].bp_count = 0;
+        s_cpu[i].wp_count = 0;
     }
     s_step.mode = STEP_NONE;
     s_pause_req = false;
@@ -595,7 +691,11 @@ static void cmd_hello(out_t *o)
         const emudbg_arch_t *a = cpu->arch;
         out_printf(o, "%s{\"name\":", i ? "," : "");
         out_str(o, cpu->name);
-        out_printf(o, ",\"arch\":\"%s\",\"addr_bits\":%d,\"regs\":[", a->arch, a->addr_bits);
+        out_printf(o, ",\"arch\":\"%s\",\"addr_bits\":%d", a->arch, a->addr_bits);
+        if (a->set_watch_map) {
+            out_printf(o, ",\"watchpoints\":true");
+        }
+        out_printf(o, ",\"regs\":[");
         for (int r = 0; r < a->reg_count; r++) {
             const emudbg_reg_t *reg = &a->regs[r];
             out_printf(o, "%s{\"name\":\"%s\",\"bits\":%d,\"flags\":%d", r ? "," : "",
@@ -907,7 +1007,7 @@ void emudbg_command(char *line)
     /* Commands with a CPU: its index first */
     int cpu = -1;
     static const char *const with_cpu[] = { "step", "next", "out", "regs", "setreg", "read", "write",
-                                            "disasm", "bps" };
+                                            "disasm", "bps", "wps" };
     for (size_t k = 0; k < sizeof(with_cpu) / sizeof(with_cpu[0]); k++) {
         if (strcmp(cmd, with_cpu[k]) == 0) {
             uint32_t n;
@@ -999,6 +1099,50 @@ void emudbg_command(char *line)
         cmd_disasm(o, id, cpu, argc > 0 ? args[0] : NULL, argc > 1 ? args[1] : NULL);
     } else if (strcmp(cmd, "bps") == 0) {
         cmd_bps(o, id, cpu, args, argc);
+    } else if (strcmp(cmd, "wps") == 0) {
+        if (cpu_at(cpu)->arch->set_watch_map == NULL) {
+            reply_error(o, id, "watchpoints not supported on this CPU");
+        } else if (argc > MAX_WPS) {
+            reply_error(o, id, "too many watchpoints (max 32)");
+        } else {
+            watchpoint_t wps[MAX_WPS];
+            bool bad = false;
+            uint32_t mask = addr_mask(cpu_at(cpu));
+            for (int k = 0; k < argc; k++) {
+                char copy[64];
+                snprintf(copy, sizeof(copy), "%s", args[k]);
+                char *c1 = strchr(copy, ':');
+                if (!c1) {
+                    bad = true;
+                    break;
+                }
+                *c1++ = '\0';
+                bool r = strchr(copy, 'r') != NULL;
+                bool w = strchr(copy, 'w') != NULL;
+                char *c2 = strchr(c1, ':');
+                uint32_t addr = 0, len = 1;
+                if (c2) {
+                    *c2++ = '\0';
+                    if (!parse_num(c2, &len) || len == 0 || len > 256) {
+                        bad = true;
+                        break;
+                    }
+                }
+                if ((!r && !w) || !parse_num(c1, &addr)) {
+                    bad = true;
+                    break;
+                }
+                wps[k] = (watchpoint_t){ .addr = addr & mask, .len = len, .read = r, .write = w };
+            }
+            if (bad) {
+                reply_error(o, id, "usage: wps cpu [r|w|rw:addr[:len] ...]");
+            } else {
+                memcpy(s_cpu[cpu].wp, wps, (size_t)argc * sizeof(wps[0]));
+                s_cpu[cpu].wp_count = argc;
+                apply_maps();
+                out_printf(o, ",\"count\":%d", argc);
+            }
+        }
     } else if (strcmp(cmd, "screen") == 0) {
         cmd_screen(o, id, args, argc);
     } else if (strcmp(cmd, "type") == 0) {
@@ -1020,6 +1164,14 @@ void emudbg_hit(emudbg_cpu_t *cpu, uint32_t pc)
 {
     (void)cpu;
     (void)pc;
+}
+
+void emudbg_watch_hit(emudbg_cpu_t *cpu, uint32_t pc, uint32_t addr, bool write)
+{
+    (void)cpu;
+    (void)pc;
+    (void)addr;
+    (void)write;
 }
 
 #endif

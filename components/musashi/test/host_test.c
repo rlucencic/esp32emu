@@ -1001,6 +1001,92 @@ static void test_trace(int cpu020)
     }
 }
 
+#ifdef M68K_68030
+static void test_mmu_faults(void)
+{
+    memset(ram, 0, sizeof(ram));
+    wr32(0x0000, 0x00003000);       /* initial SSP */
+    wr32(0x0004, 0x00001000);       /* initial PC */
+    wr32(0x0008, 0x00002000);       /* vector 2: bus error */
+
+    /* CRP (short table at $4000) and TC (E=1, PS=12 (4 KB), IS=12, TIA=8) */
+    wr32(0x3F00, 0x80000002);
+    wr32(0x3F04, 0x00004000);
+    wr32(0x3F08, 0x80CC8000);
+
+    /* Identity-map pages 0..5 ($0000..$5FFF) RW; page 6 unmapped; page 7 WP */
+    for (unsigned p = 0; p < 6; p++) {
+        wr32(0x4000 + p * 4, (p << 12) | 1);
+    }
+    wr32(0x4000 + 6 * 4, 0x00000000);           /* unmapped */
+    wr32(0x4000 + 7 * 4, 0x00007005);           /* valid + WP */
+
+    wr32(0x6000, 0xCAFEBABE);
+    wr32(0x7000, 0x11111111);
+
+    /* Guest program at $1000 */
+    static const unsigned short prog[] = {
+        0xF038, 0x4C00, 0x3F00,                 /* $1000: PMOVE ($3F00).W, CRP */
+        0xF038, 0x4000, 0x3F08,                 /* $1006: PMOVE ($3F08).W, TC */
+        0x2038, 0x6000,                         /* $100C: MOVE.L ($6000).W, D0 (unmapped read fault) */
+        0x21FC, 0xDEAD, 0xBEEF, 0x7000,         /* $1010: MOVE.L #$DEADBEEF, ($7000).W (WP write fault) */
+        0x4E72, 0x2700                          /* $1018: STOP #$2700 */
+    };
+    for (unsigned i = 0; i < sizeof(prog) / 2; i++) {
+        wr16(0x1000 + i * 2, prog[i]);
+    }
+
+    /* Bus error handler at $2000: logs each fault (16 bytes at $5000 + n*16),
+     * repairs the page descriptor, PFLUSHA, RTE.
+     */
+    static const unsigned short handler[] = {
+        0x48E7, 0xC080,                         /* MOVEM.L D0-D1/A0, -(SP) (+12 bytes on stack) */
+        0x2038, 0x5100,                         /* MOVE.L ($5100).W, D0 (fault index) */
+        0x2200,                                 /* MOVE.L D0, D1 */
+        0xE989,                                 /* LSL.L #4, D1 (offset = index * 16) */
+        0x41F8, 0x5000,                         /* LEA ($5000).W, A0 */
+        0xD1C1,                                 /* ADDA.L D1, A0 */
+        0x30EF, 0x0012,                         /* MOVE.W 18(SP), (A0)+ (format/vec = 6+12) */
+        0x30EF, 0x0016,                         /* MOVE.W 22(SP), (A0)+ (SSW = 10+12) */
+        0x20EF, 0x000E,                         /* MOVE.L 14(SP), (A0)+ (PC = 2+12) */
+        0x20EF, 0x001C,                         /* MOVE.L 28(SP), (A0)+ (fault addr = 16+12) */
+        0x52B8, 0x5100,                         /* ADDQ.L #1, ($5100).W */
+        0x222F, 0x001C,                         /* MOVE.L 28(SP), D1 (fault addr) */
+        0x0C81, 0x0000, 0x6000,                 /* CMPI.L #$6000, D1 */
+        0x660A,                                 /* BNE.S +10 */
+        0x21FC, 0x0000, 0x6001, 0x4018,         /* MOVE.L #$6001, ($4018).W */
+        0x6008,                                 /* BRA.S +8 */
+        0x21FC, 0x0000, 0x7001, 0x401C,         /* MOVE.L #$7001, ($401C).W */
+        0xF000, 0x2400,                         /* PFLUSHA */
+        0x4CDF, 0x0103,                         /* MOVEM.L (SP)+, D0-D1/A0 */
+        0x4E73                                  /* RTE */
+    };
+    for (unsigned i = 0; i < sizeof(handler) / 2; i++) {
+        wr16(0x2000 + i * 2, handler[i]);
+    }
+
+    m68k_pulse_reset();
+    m68k_execute(10000);
+
+    unsigned count = rd32(0x5100);
+    CHECK(count == 2, "mmu fault count = %u, want 2", count);
+    /* Fault 1: unmapped read at $6000 from PC $100C */
+    CHECK(rd16(0x5000) == 0xA008, "fault 1 format/vec = %04x, want A008", rd16(0x5000));
+    CHECK(rd16(0x5002) == 0x0145, "fault 1 SSW = %04x, want 0145", rd16(0x5002));
+    CHECK(rd32(0x5004) == 0x100C, "fault 1 PC = %08x, want 0000100C", rd32(0x5004));
+    CHECK(rd32(0x5008) == 0x6000, "fault 1 addr = %08x, want 00006000", rd32(0x5008));
+    /* Fault 2: WP write at $7000 from PC $1010 */
+    CHECK(rd16(0x5010) == 0xA008, "fault 2 format/vec = %04x, want A008", rd16(0x5010));
+    CHECK(rd16(0x5012) == 0x0105, "fault 2 SSW = %04x, want 0105", rd16(0x5012));
+    CHECK(rd32(0x5014) == 0x1010, "fault 2 PC = %08x, want 00001010", rd32(0x5014));
+    CHECK(rd32(0x5018) == 0x7000, "fault 2 addr = %08x, want 00007000", rd32(0x5018));
+    /* Both restarted instructions completed cleanly */
+    CHECK(m68k_get_reg(NULL, M68K_REG_D0) == 0xCAFEBABE, "restarted read D0 = %08x, want CAFEBABE",
+          m68k_get_reg(NULL, M68K_REG_D0));
+    CHECK(rd32(0x7000) == 0xDEADBEEF, "restarted write [$7000] = %08x, want DEADBEEF", rd32(0x7000));
+}
+#endif
+
 static int done(void)
 {
 #ifdef M68K_HOST_LOOP
@@ -1033,6 +1119,7 @@ int main(void)
     test_fint();
 #ifdef M68K_68030
     test_movem_pd_writes(1);
+    test_mmu_faults();
 #else
     test_movem_pd_writes(0);
 #endif

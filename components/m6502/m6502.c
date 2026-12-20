@@ -180,6 +180,14 @@ INLINE void resync(m6502_t *c, regs_t *r)
 
 INLINE uint8_t rd(m6502_t *c, regs_t *r, uint16_t a)
 {
+#if EMUDBG_ENABLED
+    const uint8_t *wrm = c->watch_rmap;
+    if (__builtin_expect(wrm != NULL, 0) && emudbg_map16(wrm, a)) {
+        c->watch_pending = true;
+        c->watch_addr = a;
+        c->watch_write = false;
+    }
+#endif
     const uint8_t *p = c->rd[a >> 8];
     if (__builtin_expect(p != NULL && r->n < r->lim, 1)) {
 #if M6502_SLOW
@@ -205,6 +213,14 @@ slow:;
 
 INLINE void wr(m6502_t *c, regs_t *r, uint16_t a, uint8_t v)
 {
+#if EMUDBG_ENABLED
+    const uint8_t *wwm = c->watch_wmap;
+    if (__builtin_expect(wwm != NULL, 0) && emudbg_map16(wwm, a)) {
+        c->watch_pending = true;
+        c->watch_addr = a;
+        c->watch_write = true;
+    }
+#endif
     uint8_t *p = c->wr[a >> 8];
     if (__builtin_expect(p != NULL && r->n < r->wlim, 1)) {
 #if M6502_SLOW
@@ -573,6 +589,20 @@ void m6502_run(m6502_t *c)
         m6502_host_hook(c);
 #endif
 #if EMUDBG_ENABLED
+        if (__builtin_expect(c->watch_pending, 0)) {
+            uint16_t wa = c->watch_addr;
+            bool ww = c->watch_write;
+            c->watch_pending = false;
+            c->poll_i = i_before;
+            c->poll_cycle = r->base + (int64_t)poll;
+            c->irq_seen = irq_seen;
+            store(c, r);
+            emudbg_watch_hit(c->dbg, c->pc, wa, ww);
+            load(c, r);
+            i_before = c->poll_i;
+            irq_seen = c->irq_seen;
+            poll = poll_relative(c, r);
+        }
         const uint8_t *map = c->dbg_map;
         if (__builtin_expect(map != NULL, 0) && emudbg_map16(map, r->pc)) {
             /* The debugger may stop here and change the registers */
