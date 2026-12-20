@@ -31,7 +31,8 @@ static bool s_woken;
 static char *s_q[QN];
 static int s_qh, s_qt;
 
-void *emudbg_os_alloc(size_t size) { return calloc(1, size); }
+static bool fail_alloc;
+void *emudbg_os_alloc(size_t size) { return fail_alloc ? NULL : calloc(1, size); }
 void emudbg_os_lock(void) { pthread_mutex_lock(&s_lock); }
 void emudbg_os_unlock(void) { pthread_mutex_unlock(&s_lock); }
 
@@ -414,6 +415,19 @@ static void testz80(void)
     const char *r = cmd("disasm 0 0x0100 2");
     CHECK(strstr(r, "IM 1") && strstr(r, "EI"), "z80 disasm: %s", r);
 
+    /* Watch the stack word pushed by CALL and read by RET. Instruction
+     * fetches in the loop and the debugger's own reads must not stop it. */
+    cmd("wps 0 r:0x100:32 w:0xeffe:2");
+    cmd("read 0 0x100 4");
+    pc = stop_after("continue", -1, reason, sizeof(reason));
+    CHECK(!strcmp(reason, "watchpoint") && (pc == 0x110 || pc == 0x38),
+          "z80 stack write: %lx %s", pc, reason);
+    cmd("wps 0 r:0xeffe:2");
+    pc = stop_after("continue", -1, reason, sizeof(reason));
+    CHECK(!strcmp(reason, "watchpoint") && pc >= 0x103 && pc <= 0x108,
+          "z80 stack read: %lx %s", pc, reason);
+    cmd("wps 0");
+
     /* The machine holds the CPU (a PCW waiting for its boot disk): a pause
      * and then a step stop between frames, where it is
      */
@@ -545,6 +559,10 @@ static void testwatch(void)
     CHECK(strstr(cmd("pause"), "\"ok\":true") != NULL, "watch pause");
     pc = expect_stop(reason, sizeof(reason));
     CHECK(strcmp(reason, "pause") == 0 && pc >= 0, "watch pause stop: %s @ %ld", reason, pc);
+    CHECK(strstr(cmd("wps 0 boguswrite:0x500"), "\"ok\":false"), "invalid watch mode");
+    fail_alloc = true;
+    CHECK(strstr(cmd("wps 0 rw:0x500"), "no memory"), "watch map allocation failure");
+    fail_alloc = false;
     CHECK(strstr(cmd("wps 0 w:0x0500"), "\"count\":1") != NULL, "wps write");
     CHECK(strstr(cmd("write 0 0x0500 77"), "\"ok\":true") != NULL, "dbg write");
     CHECK(strstr(cmd("read 0 0x0500 1"), "\"data\":\"77\"") != NULL, "dbg read");

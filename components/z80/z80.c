@@ -14,6 +14,8 @@
 
 z80_t z80;
 const uint8_t *volatile z80_dbg_map;
+emudbg_cpu_t *z80_dbg_cpu;
+const uint8_t *volatile z80_watch_read, *volatile z80_watch_write;
 uint8_t *z80_rd[Z80_BANKS];
 uint8_t *z80_wr[Z80_BANKS];
 #if Z80_MSX
@@ -246,14 +248,31 @@ static inline uint8_t mem(uint16_t a)
 #endif
 }
 
-static inline uint8_t rd(uint16_t a)
+static inline uint8_t timed_byte(uint16_t a)
 {
     contend(a, 3);
     return mem(a);
 }
 
+static inline uint8_t rd(uint16_t a)
+{
+#if EMUDBG_ENABLED
+    const uint8_t *map = z80_watch_read;
+    if (__builtin_expect(map != NULL, 0) && emudbg_map16(map, a)) {
+        z80_dbg_cpu->watch_pending = true;
+    }
+#endif
+    return timed_byte(a);
+}
+
 static inline void wr(uint16_t a, uint8_t v)
 {
+#if EMUDBG_ENABLED
+    const uint8_t *map = z80_watch_write;
+    if (__builtin_expect(map != NULL, 0) && emudbg_map16(map, a)) {
+        z80_dbg_cpu->watch_pending = true;
+    }
+#endif
     contend(a, 3);
     uint8_t *p = z80_wr[a >> Z80_BANK_SHIFT];
 #if Z80_MSX
@@ -293,13 +312,13 @@ static inline uint8_t fetch_op(void)
 
 static inline uint8_t fetch(void)
 {
-    return rd(PC++);
+    return timed_byte(PC++);
 }
 
 static inline uint16_t fetch16(void)
 {
-    uint16_t v = rd(PC);
-    v |= rd(PC + 1) << 8;
+    uint16_t v = timed_byte(PC);
+    v |= timed_byte(PC + 1) << 8;
     PC += 2;
     return v;
 }
@@ -1005,7 +1024,7 @@ int Z80_HOT z80_step(void)
 #endif
 #if EMUDBG_ENABLED
     const uint8_t *map = z80_dbg_map;
-    if (__builtin_expect(map != NULL, 0) && !z80.halted && emudbg_map16(map, z80.pc.w)) {
+    if (__builtin_expect(map != NULL, 0) && (z80_dbg_cpu->watch_pending || (!z80.halted && emudbg_map16(map, z80.pc.w)))) {
         z80_dbg_hit();
     }
 #endif

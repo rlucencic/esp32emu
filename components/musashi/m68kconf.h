@@ -201,12 +201,26 @@ void m68k_host_exception(unsigned int vector);
 #include <stdint.h>
 #include "emudbg.h"
 extern const uint8_t *volatile m68k_dbg_map;
+extern emudbg_cpu_t *m68k_dbg_cpu;
+extern const uint8_t *volatile m68k_watch_read, *volatile m68k_watch_write;
+
+static inline void m68k_dbg_access(uint32_t addr, unsigned size, bool write)
+{
+#if EMUDBG_ENABLED
+    const uint8_t *map = write ? m68k_watch_write : m68k_watch_read;
+    if (__builtin_expect(map != 0, 0) &&
+        (emudbg_map24(map, addr) || emudbg_map24(map, addr + size - 1))) {
+        emudbg_watch_access(m68k_dbg_cpu, addr, size, write);
+    }
+#endif
+}
+
 void m68k_dbg_hit(unsigned int pc);
 static inline void m68k_dbg_instruction(unsigned int pc)
 {
 #if EMUDBG_ENABLED
     const uint8_t *map = m68k_dbg_map;
-    if (__builtin_expect(map != 0, 0) && emudbg_map24(map, pc)) {
+    if (__builtin_expect(map != 0, 0) && (m68k_dbg_cpu->watch_pending || emudbg_map24(map, pc))) {
         m68k_dbg_hit(pc);
     }
 #else

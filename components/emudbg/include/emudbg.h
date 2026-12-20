@@ -111,6 +111,8 @@ struct emudbg_cpu {
     uint8_t (*peek)(void *ctx, uint32_t addr);
     void (*poke)(void *ctx, uint32_t addr, uint8_t v);
     void *ctx;
+    /* Set by guest data accesses, consumed at the next instruction boundary. */
+    bool watch_pending;
 };
 
 typedef struct {
@@ -207,6 +209,10 @@ void emudbg_hit(emudbg_cpu_t *cpu, uint32_t pc);
  * the watchpoint map: may block until the debugger lets the machine go on
  */
 void emudbg_watch_hit(emudbg_cpu_t *cpu, uint32_t pc, uint32_t addr, bool write);
+
+/* Filter multi-byte accesses exactly before latching a stop. A page map
+ * alone cannot distinguish adjacent operands or 32-bit address aliases. */
+void emudbg_watch_access(emudbg_cpu_t *cpu, uint32_t addr, unsigned size, bool write);
 
 /* Is the map's bit for this address set: 16-bit maps by address, 24-bit
  * ones by page

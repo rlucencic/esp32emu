@@ -1521,6 +1521,8 @@ static inline uint m68ki_read_8_fc(uint address, uint fc)
 	m68ki_note_address(address);
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 
+	const uint logical = address;
+
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
 	    address = pmmu_translate(address, fc, 0);
@@ -1530,7 +1532,10 @@ static inline uint m68ki_read_8_fc(uint address, uint fc)
 	if ((fc & 3) == FUNCTION_CODE_USER_PROGRAM)    /* (2 and 6: a constant where inlined) */
 		return m68k_fetch_memory_8(ADDRESS_68K(address));
 #endif
-	return m68k_read_memory_8(ADDRESS_68K(address));
+	uint result = m68k_read_memory_8(ADDRESS_68K(address));
+	if ((fc & 3) == FUNCTION_CODE_USER_DATA)
+		m68k_dbg_access(logical, 1, false);
+	return result;
 }
 static inline uint m68ki_read_16_fc(uint address, uint fc)
 {
@@ -1538,6 +1543,8 @@ static inline uint m68ki_read_16_fc(uint address, uint fc)
 	m68ki_note_address(address);
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_READ, fc); /* auto-disable (see m68kcpu.h) */
+
+	const uint logical = address;
 
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
@@ -1548,7 +1555,10 @@ static inline uint m68ki_read_16_fc(uint address, uint fc)
 	if ((fc & 3) == FUNCTION_CODE_USER_PROGRAM)    /* (2 and 6: a constant where inlined) */
 		return m68k_fetch_memory_16(ADDRESS_68K(address));
 #endif
-	return m68k_read_memory_16(ADDRESS_68K(address));
+	uint result = m68k_read_memory_16(ADDRESS_68K(address));
+	if ((fc & 3) == FUNCTION_CODE_USER_DATA)
+		m68k_dbg_access(logical, 2, false);
+	return result;
 }
 static inline uint m68ki_read_32_fc(uint address, uint fc)
 {
@@ -1556,6 +1566,8 @@ static inline uint m68ki_read_32_fc(uint address, uint fc)
 	m68ki_note_address(address);
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_READ, fc); /* auto-disable (see m68kcpu.h) */
+
+	const uint logical = address;
 
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
@@ -1566,7 +1578,10 @@ static inline uint m68ki_read_32_fc(uint address, uint fc)
 	if ((fc & 3) == FUNCTION_CODE_USER_PROGRAM)    /* (2 and 6: a constant where inlined) */
 		return m68k_fetch_memory_32(ADDRESS_68K(address));
 #endif
-	return m68k_read_memory_32(ADDRESS_68K(address));
+	uint result = m68k_read_memory_32(ADDRESS_68K(address));
+	if ((fc & 3) == FUNCTION_CODE_USER_DATA)
+		m68k_dbg_access(logical, 4, false);
+	return result;
 }
 
 static inline void m68ki_write_8_fc(uint address, uint fc, uint value)
@@ -1577,12 +1592,16 @@ static inline void m68ki_write_8_fc(uint address, uint fc, uint value)
 	m68ki_note_address(address);
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 
+	const uint logical = address;
+
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
 	    address = pmmu_translate(address, fc, 1);
 #endif
 
 	m68k_write_memory_8(ADDRESS_68K(address), value);
+	if ((fc & 3) == FUNCTION_CODE_USER_DATA)
+		m68k_dbg_access(logical, 1, true);
 }
 static inline void m68ki_write_16_fc(uint address, uint fc, uint value)
 {
@@ -1592,12 +1611,16 @@ static inline void m68ki_write_16_fc(uint address, uint fc, uint value)
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_WRITE, fc); /* auto-disable (see m68kcpu.h) */
 
+	const uint logical = address;
+
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
 	    address = pmmu_translate(address, fc, 1);
 #endif
 
 	m68k_write_memory_16(ADDRESS_68K(address), value);
+	if ((fc & 3) == FUNCTION_CODE_USER_DATA)
+		m68k_dbg_access(logical, 2, true);
 }
 static inline void m68ki_write_32_fc(uint address, uint fc, uint value)
 {
@@ -1607,12 +1630,16 @@ static inline void m68ki_write_32_fc(uint address, uint fc, uint value)
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_WRITE, fc); /* auto-disable (see m68kcpu.h) */
 
+	const uint logical = address;
+
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
 	    address = pmmu_translate(address, fc, 1);
 #endif
 
 	m68k_write_memory_32(ADDRESS_68K(address), value);
+	if ((fc & 3) == FUNCTION_CODE_USER_DATA)
+		m68k_dbg_access(logical, 4, true);
 }
 
 #if M68K_SIMULATE_PD_WRITES
@@ -1624,12 +1651,16 @@ static inline void m68ki_write_32_pd_fc(uint address, uint fc, uint value)
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_WRITE, fc); /* auto-disable (see m68kcpu.h) */
 
+	const uint logical = address;
+
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
 	    address = pmmu_translate(address, fc, 1);
 #endif
 
 	m68k_write_memory_32_pd(ADDRESS_68K(address), value);
+	if ((fc & 3) == FUNCTION_CODE_USER_DATA)
+		m68k_dbg_access(logical, 4, true);
 }
 #endif
 

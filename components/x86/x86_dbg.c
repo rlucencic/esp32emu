@@ -175,6 +175,13 @@ static uint32_t stack(emudbg_cpu_t *cpu)
     return linear(c, X86_SS, c->r.w[(X86_SP) << 1]);
 }
 
+static void set_watch_map(emudbg_cpu_t *cpu, const uint8_t *r, const uint8_t *w)
+{
+    x86_t *c = cpu->core;
+    c->watch_read = r;
+    c->watch_write = w;
+}
+
 static void set_map(emudbg_cpu_t *cpu, const uint8_t *map)
 {
     x86_t *c = cpu->core;
@@ -334,6 +341,7 @@ const emudbg_arch_t emudbg_arch_x86_32 = {
     .interrupts = interrupts32,
     .stack = stack32,
     .set_map = set_map,
+    .set_watch_map = set_watch_map,
 };
 
 const emudbg_arch_t emudbg_arch_x86 = {
@@ -350,4 +358,5 @@ const emudbg_arch_t emudbg_arch_x86 = {
     .interrupts = interrupts,
     .stack = stack,
     .set_map = set_map,
+    .set_watch_map = set_watch_map,
 };

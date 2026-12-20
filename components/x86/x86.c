@@ -12,6 +12,7 @@
 #include "x87.h"
 #include "x386.h"
 #include "emudbg.h"
+#include "x86_watch.h"
 
 #define LIKELY(x)       __builtin_expect(!!(x), 1)
 #define UNLIKELY(x)     __builtin_expect(!!(x), 0)
@@ -502,7 +503,7 @@ static NOINLINE void wr16_slow(x86_t *c, int s, uint16_t off, uint16_t v)
 #define get_rm16(c, m)          get_rm16_(c, m, i286)
 #define set_rm16(c, m, v)       set_rm16_(c, m, v, i286)
 
-static INLINE uint8_t rd8_(x86_t *c, int s, uint16_t off, const bool i286)
+static INLINE uint8_t raw_rd8_(x86_t *c, int s, uint16_t off, const bool i286)
 {
     const x86_seg_t *g = &c->seg[s];
     c->busy += i286 ? 1 : c->xfer;
@@ -513,7 +514,14 @@ static INLINE uint8_t rd8_(x86_t *c, int s, uint16_t off, const bool i286)
     return rd8_slow(c, s, off);
 }
 
-static INLINE void wr8_(x86_t *c, int s, uint16_t off, uint8_t v, const bool i286)
+static INLINE uint8_t rd8_(x86_t *c, int s, uint16_t off, const bool i286)
+{
+    uint8_t value = raw_rd8_(c, s, off, i286);
+    x86_watch(c, s, off, 1, false);
+    return value;
+}
+
+static INLINE void raw_wr8_(x86_t *c, int s, uint16_t off, uint8_t v, const bool i286)
 {
     const x86_seg_t *g = &c->seg[s];
     c->busy += i286 ? 1 : c->xfer;
@@ -528,7 +536,13 @@ static INLINE void wr8_(x86_t *c, int s, uint16_t off, uint8_t v, const bool i28
     wr8_slow(c, s, off, v);
 }
 
-static INLINE uint16_t rd16_(x86_t *c, int s, uint16_t off, const bool i286)
+static INLINE void wr8_(x86_t *c, int s, uint16_t off, uint8_t v, const bool i286)
+{
+    raw_wr8_(c, s, off, v, i286);
+    x86_watch(c, s, off, 1, true);
+}
+
+static INLINE uint16_t raw_rd16_(x86_t *c, int s, uint16_t off, const bool i286)
 {
     const x86_seg_t *g = &c->seg[s];
     const uintptr_t p = g->host + off;      /* (its parity is the linear address's) */
@@ -540,7 +554,14 @@ static INLINE uint16_t rd16_(x86_t *c, int s, uint16_t off, const bool i286)
     return rd16_slow(c, s, off);
 }
 
-static INLINE void wr16_(x86_t *c, int s, uint16_t off, uint16_t v, const bool i286)
+static INLINE uint16_t rd16_(x86_t *c, int s, uint16_t off, const bool i286)
+{
+    uint16_t value = raw_rd16_(c, s, off, i286);
+    x86_watch(c, s, off, 2, false);
+    return value;
+}
+
+static INLINE void raw_wr16_(x86_t *c, int s, uint16_t off, uint16_t v, const bool i286)
 {
     const x86_seg_t *g = &c->seg[s];
     const uintptr_t p = g->host + off;
@@ -556,6 +577,12 @@ static INLINE void wr16_(x86_t *c, int s, uint16_t off, uint16_t v, const bool i
         return;
     }
     wr16_slow(c, s, off, v);
+}
+
+static INLINE void wr16_(x86_t *c, int s, uint16_t off, uint16_t v, const bool i286)
+{
+    raw_wr16_(c, s, off, v, i286);
+    x86_watch(c, s, off, 2, true);
 }
 
 static INLINE void push16_(x86_t *c, uint16_t v, const bool i286)
@@ -3868,7 +3895,7 @@ static INLINE void run_body(x86_t *c, const bool i286, const bool dbg)
 #if EMUDBG_ENABLED
             if (dbg && c->dbg_map != NULL) {
                 uint32_t lin = (c->seg[CS].base + c->ip) & c->addr_mask;
-                if (emudbg_map24(c->dbg_map, lin)) {
+                if (((emudbg_cpu_t *)c->dbg)->watch_pending || emudbg_map24(c->dbg_map, lin)) {
                     emudbg_hit((emudbg_cpu_t *)c->dbg, lin);
                     code_start(c, &q, c->ip);   /* (it may have changed IP) */
                 }

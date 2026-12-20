@@ -52,7 +52,7 @@ and written at any time.
 | `frames <n>` | | Runs n frames and stops between frames (reason `frames`). Useful after a reset, to let the machine start up |
 | `reset [stop]` | | A cold reset at the end of the frame; with `stop` the machine stops at the first instruction |
 | `bps <cpu> [addr...]` | `count` | Sets that CPU's breakpoints, replacing all of them (up to 128). Addresses are CPU addresses (24-bit on the 65C816 and 68000; linear on the x86) |
-| `wps <cpu> [r\|w\|rw:addr[:len]...]` | `count` | Sets that CPU's data watchpoints, replacing all of them (up to 32; CPUs with `"watchpoints":true` in `hello`, e.g. 6502). Fires on guest reads/writes only (not debugger `read`/`write`), stopping with `reason`: `watchpoint` |
+| `wps <cpu> [r\|w\|rw:addr[:len]...]` | `count` | Sets that CPU's data watchpoints, replacing all of them (up to 32; CPUs with `"watchpoints":true` in `hello`, 6502, Z80, 68000 and x86 adapters). Use `r`, `w` or `rw` for 1 to 256 bytes (default 1). A matching guest data access stops at the next instruction boundary with reason `watchpoint`. Debugger reads and writes do not fire it |
 | `regs <cpu>` | `regs` | The values, in `hello`'s order |
 | `setreg <cpu> <name> <value>` | `value` | |
 | `read <cpu> <addr> <len>` | `data` | Memory as the CPU sees it, without side effects (I/O reads `ff`). `data` is hex. Up to 4096 bytes |
@@ -92,3 +92,16 @@ and written at any time.
   against the 6502 and Z80 cores (`test/`). The cores' adapters:
   `m6502_dbg.c`, `z80_dbg.c`, `w65816_dbg.c`, `musashi/m68k_dbg.c`. Each
   machine describes its CPUs to `emudbg_set_machine()` when it starts.
+
+## Data breakpoint examples
+
+`wps 0 w:0x30fe:4 r:0x4000` replaces CPU 0's list with a four-byte write
+range and a one-byte read range. `wps 0` clears the list. An invalid request
+or an allocation failure leaves the previous list in effect.
+
+The Z80 checks data cycles separately from fetches. Musashi checks the
+logical address of data-space accesses, using the adapter's 24-bit mask.
+The x86 adapter checks segmented memory operands at their linear addresses.
+A word or long access can touch a watched byte even when the operand starts
+on the preceding page. The stop reports the next PC. DMA and peripheral
+transfers outside these CPU paths do not trigger a stop.

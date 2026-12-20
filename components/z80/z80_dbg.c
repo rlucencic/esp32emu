@@ -6,8 +6,6 @@
 #include "z80.h"
 #include "emudbg.h"
 
-static emudbg_cpu_t *s_cpu;
-
 static const emudbg_reg_t s_regs[] = {
     { "PC", 16, EMUDBG_REG_PC, NULL },
     { "SP", 16, EMUDBG_REG_SP, NULL },
@@ -134,15 +132,24 @@ static int interrupts(emudbg_cpu_t *cpu, uint32_t *entries, int max)
     return z80.im == 2 ? 3 : 2;
 }
 
+extern emudbg_cpu_t *z80_dbg_cpu;
+extern const uint8_t *volatile z80_watch_read, *volatile z80_watch_write;
+
+static void set_watch_map(emudbg_cpu_t *cpu, const uint8_t *r, const uint8_t *w)
+{
+    z80_watch_read = r;
+    z80_watch_write = w;
+}
+
 static void set_map(emudbg_cpu_t *cpu, const uint8_t *map)
 {
-    s_cpu = cpu;
+    z80_dbg_cpu = cpu;
     z80_dbg_map = map;
 }
 
 void z80_dbg_hit(void)
 {
-    emudbg_hit(s_cpu, z80.pc.w);
+    emudbg_hit(z80_dbg_cpu, z80.pc.w);
 }
 
 const emudbg_arch_t emudbg_arch_z80 = {
@@ -158,4 +165,5 @@ const emudbg_arch_t emudbg_arch_z80 = {
     .insn = insn,
     .interrupts = interrupts,
     .set_map = set_map,
+    .set_watch_map = set_watch_map,
 };

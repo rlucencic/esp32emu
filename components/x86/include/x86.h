@@ -387,6 +387,7 @@ struct x86 {
      */
     const uint8_t *volatile dbg_map;
     void *dbg;
+    const uint8_t *volatile watch_read, *volatile watch_write;
 
     /* The coprocessor (x86_set_fpu()) */
     bool has_fpu;

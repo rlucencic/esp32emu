@@ -16,7 +16,14 @@
 #endif
 
 const uint8_t *volatile m68k_dbg_map;
-static emudbg_cpu_t *s_cpu;
+emudbg_cpu_t *m68k_dbg_cpu;
+const uint8_t *volatile m68k_watch_read, *volatile m68k_watch_write;
+
+static void set_watch_map(emudbg_cpu_t *cpu, const uint8_t *r, const uint8_t *w)
+{
+    m68k_watch_read = r;
+    m68k_watch_write = w;
+}
 
 static const emudbg_reg_t s_regs[] = {
     { "PC", 24, EMUDBG_REG_PC, NULL },
@@ -132,13 +139,13 @@ static uint32_t stack(emudbg_cpu_t *cpu)
 
 static void set_map(emudbg_cpu_t *cpu, const uint8_t *map)
 {
-    s_cpu = cpu;
+    m68k_dbg_cpu = cpu;
     m68k_dbg_map = map;
 }
 
 void m68k_dbg_hit(unsigned int pc)
 {
-    emudbg_hit(s_cpu, pc & 0xFFFFFF);
+    emudbg_hit(m68k_dbg_cpu, pc & 0xFFFFFF);
 }
 
 const emudbg_arch_t emudbg_arch_68000 = {
@@ -155,4 +162,5 @@ const emudbg_arch_t emudbg_arch_68000 = {
     .interrupts = interrupts,
     .stack = stack,
     .set_map = set_map,
+    .set_watch_map = set_watch_map,
 };

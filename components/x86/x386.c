@@ -36,6 +36,7 @@
 #include "x87.h"
 #include "x386.h"
 #include "emudbg.h"
+#include "x86_watch.h"
 
 #if X86_HAS_386
 
@@ -1000,7 +1001,7 @@ static NOINLINE void wr_slow(x86_t *c, int s, uint32_t off, uint32_t v, int n)
     }
 }
 
-static INLINE uint8_t rd8(x86_t *c, int s, uint32_t off)
+static INLINE uint8_t raw_rd8(x86_t *c, int s, uint32_t off)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->rd_lim)) {
@@ -1010,7 +1011,14 @@ static INLINE uint8_t rd8(x86_t *c, int s, uint32_t off)
     return (uint8_t)rd_slow(c, s, off, 1);
 }
 
-static INLINE uint16_t rd16(x86_t *c, int s, uint32_t off)
+static INLINE uint8_t rd8(x86_t *c, int s, uint32_t off)
+{
+    uint8_t value = raw_rd8(c, s, off);
+    x86_watch(c, s, off, 1, false);
+    return value;
+}
+
+static INLINE uint16_t raw_rd16(x86_t *c, int s, uint32_t off)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->rd_lim - 1 && g->rd_lim > 1)) {
@@ -1021,7 +1029,14 @@ static INLINE uint16_t rd16(x86_t *c, int s, uint32_t off)
     return (uint16_t)rd_slow(c, s, off, 2);
 }
 
-static INLINE uint32_t rd32(x86_t *c, int s, uint32_t off)
+static INLINE uint16_t rd16(x86_t *c, int s, uint32_t off)
+{
+    uint16_t value = raw_rd16(c, s, off);
+    x86_watch(c, s, off, 2, false);
+    return value;
+}
+
+static INLINE uint32_t raw_rd32(x86_t *c, int s, uint32_t off)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->rd_lim - 3 && g->rd_lim > 3)) {
@@ -1032,7 +1047,14 @@ static INLINE uint32_t rd32(x86_t *c, int s, uint32_t off)
     return rd_slow(c, s, off, 4);
 }
 
-static INLINE void wr8(x86_t *c, int s, uint32_t off, uint8_t v)
+static INLINE uint32_t rd32(x86_t *c, int s, uint32_t off)
+{
+    uint32_t value = raw_rd32(c, s, off);
+    x86_watch(c, s, off, 4, false);
+    return value;
+}
+
+static INLINE void raw_wr8(x86_t *c, int s, uint32_t off, uint8_t v)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->wr_lim)) {
@@ -1043,7 +1065,13 @@ static INLINE void wr8(x86_t *c, int s, uint32_t off, uint8_t v)
     wr_slow(c, s, off, v, 1);
 }
 
-static INLINE void wr16(x86_t *c, int s, uint32_t off, uint16_t v)
+static INLINE void wr8(x86_t *c, int s, uint32_t off, uint8_t v)
+{
+    raw_wr8(c, s, off, v);
+    x86_watch(c, s, off, 1, true);
+}
+
+static INLINE void raw_wr16(x86_t *c, int s, uint32_t off, uint16_t v)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->wr_lim - 1 && g->wr_lim > 1)) {
@@ -1056,7 +1084,13 @@ static INLINE void wr16(x86_t *c, int s, uint32_t off, uint16_t v)
     wr_slow(c, s, off, v, 2);
 }
 
-static INLINE void wr32(x86_t *c, int s, uint32_t off, uint32_t v)
+static INLINE void wr16(x86_t *c, int s, uint32_t off, uint16_t v)
+{
+    raw_wr16(c, s, off, v);
+    x86_watch(c, s, off, 2, true);
+}
+
+static INLINE void raw_wr32(x86_t *c, int s, uint32_t off, uint32_t v)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->wr_lim - 3 && g->wr_lim > 3)) {
@@ -1069,6 +1103,12 @@ static INLINE void wr32(x86_t *c, int s, uint32_t off, uint32_t v)
         return;
     }
     wr_slow(c, s, off, v, 4);
+}
+
+static INLINE void wr32(x86_t *c, int s, uint32_t off, uint32_t v)
+{
+    raw_wr32(c, s, off, v);
+    x86_watch(c, s, off, 4, true);
 }
 
 /* By width: 0 byte, 1 word, 2 doubleword */
@@ -4989,7 +5029,7 @@ static INLINE void run_body(x86_t *c)
 #if EMUDBG_ENABLED
             if (c->dbg_map != NULL) {
                 uint32_t lin = (c->seg[CS].base + c->eip) & c->addr_mask;
-                if (emudbg_map24(c->dbg_map, lin)) {
+                if (((emudbg_cpu_t *)c->dbg)->watch_pending || emudbg_map24(c->dbg_map, lin)) {
                     emudbg_hit((emudbg_cpu_t *)c->dbg, lin);
                     code_start(c, &q, c->eip);
                 }

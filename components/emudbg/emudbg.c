@@ -48,6 +48,7 @@ typedef struct {
     const uint8_t *given;               /* the map the core has */
     uint8_t *wmaps_r[2], *wmaps_w[2];   /* watchpoint read/write maps (allocated on demand) */
     int wmap_cur;
+    const uint8_t *active_r, *active_w;
     const uint8_t *given_wr, *given_ww;
     int sp_reg, pc_reg;                 /* register indexes (-1: none) */
 } cpu_state_t;
@@ -210,17 +211,73 @@ static bool is_wp(int i, uint32_t addr, bool write)
     int n = st->wp_count;
     for (int k = 0; k < n; k++) {
         const watchpoint_t *w = &st->wp[k];
-        if ((write ? w->write : w->read) && addr >= w->addr && addr < w->addr + w->len) {
+        if ((write ? w->write : w->read) && ((addr - w->addr) & addr_mask(cpu_at(i))) < w->len) {
             return true;
         }
     }
     return false;
 }
 
+void emudbg_watch_access(emudbg_cpu_t *cpu, uint32_t addr, unsigned size, bool write)
+{
+    if (s_quiet || s_suspended || !s_client || cpu->watch_pending) {
+        return;
+    }
+    emudbg_os_lock();
+    int i = cpu_index(cpu);
+    if (i >= 0 && !s_quiet && !s_suspended && s_client) {
+        for (unsigned k = 0; k < size; k++) {
+            if (is_wp(i, addr + k, write)) {
+                cpu->watch_pending = true;
+                break;
+            }
+        }
+    }
+    emudbg_os_unlock();
+}
+
 static void map_set(const emudbg_cpu_t *cpu, uint8_t *map, uint32_t a)
 {
     uint32_t bit = cpu->arch->addr_bits > 16 ? (a >> 8) & 0xFFFF : a & 0xFFFF;
     map[bit >> 3] |= 1 << (bit & 7);
+}
+
+/* Prepare an inactive map before replacing the current set. A failed
+ * allocation leaves the old watchpoints intact and is reported to the client. */
+static bool prepare_watch_maps(int i, const watchpoint_t *wp, int count)
+{
+    cpu_state_t *st = &s_cpu[i];
+    emudbg_cpu_t *cpu = cpu_at(i);
+    int next = st->wmap_cur ^ 1;
+    bool read = false, write = false;
+    for (int k = 0; k < count; k++) {
+        read |= wp[k].read;
+        write |= wp[k].write;
+    }
+    if (read && !st->wmaps_r[next]) {
+        st->wmaps_r[next] = emudbg_os_alloc(MAP_BYTES);
+    }
+    if (write && !st->wmaps_w[next]) {
+        st->wmaps_w[next] = emudbg_os_alloc(MAP_BYTES);
+    }
+    uint8_t *r = read ? st->wmaps_r[next] : NULL;
+    uint8_t *w = write ? st->wmaps_w[next] : NULL;
+    if ((read && !r) || (write && !w)) {
+        return false;
+    }
+    if (r) memset(r, 0, MAP_BYTES);
+    if (w) memset(w, 0, MAP_BYTES);
+    for (int k = 0; k < count; k++) {
+        for (uint32_t off = 0; off < wp[k].len; off++) {
+            uint32_t a = (wp[k].addr + off) & addr_mask(cpu);
+            if (wp[k].read) map_set(cpu, r, a);
+            if (wp[k].write) map_set(cpu, w, a);
+        }
+    }
+    st->wmap_cur = next;
+    st->active_r = r;
+    st->active_w = w;
+    return true;
 }
 
 static void apply_watch_maps(int i)
@@ -230,34 +287,11 @@ static void apply_watch_maps(int i)
     if (cpu->arch->set_watch_map == NULL) {
         return;
     }
-    const uint8_t *rmap = NULL, *wmap = NULL;
-    if (!s_suspended && !s_quiet && s_client && st->wp_count > 0) {
-        int next = st->wmap_cur ^ 1;
-        if (st->wmaps_r[next] == NULL) {
-            st->wmaps_r[next] = emudbg_os_alloc(MAP_BYTES);
-            st->wmaps_w[next] = emudbg_os_alloc(MAP_BYTES);
-        }
-        if (st->wmaps_r[next] && st->wmaps_w[next]) {
-            memset(st->wmaps_r[next], 0, MAP_BYTES);
-            memset(st->wmaps_w[next], 0, MAP_BYTES);
-            bool any_r = false, any_w = false;
-            for (int k = 0; k < st->wp_count; k++) {
-                const watchpoint_t *w = &st->wp[k];
-                for (uint32_t off = 0; off < w->len; off++) {
-                    if (w->read) {
-                        map_set(cpu, st->wmaps_r[next], (w->addr + off) & addr_mask(cpu));
-                        any_r = true;
-                    }
-                    if (w->write) {
-                        map_set(cpu, st->wmaps_w[next], (w->addr + off) & addr_mask(cpu));
-                        any_w = true;
-                    }
-                }
-            }
-            st->wmap_cur = next;
-            rmap = any_r ? st->wmaps_r[next] : NULL;
-            wmap = any_w ? st->wmaps_w[next] : NULL;
-        }
+    bool enabled = !s_suspended && !s_quiet && s_client && st->wp_count > 0;
+    const uint8_t *rmap = enabled ? st->active_r : NULL;
+    const uint8_t *wmap = enabled ? st->active_w : NULL;
+    if (!rmap && !wmap) {
+        cpu->watch_pending = false;
     }
     if (rmap != st->given_wr || wmap != st->given_ww) {
         st->given_wr = rmap;
@@ -277,7 +311,8 @@ static void apply_maps(void)
             map = NULL;
         } else if (s_pause_req || (s_step.mode != STEP_NONE && s_step.cpu == i)) {
             map = s_ones;
-        } else if (st->bp_count > 0) {
+        } else if (st->bp_count > 0 || st->wp_count > 0) {
+            /* Keep cores with a fast execution loop checking for pending stops. */
             uint8_t *m = st->maps[st->map_cur ^ 1];
             memset(m, 0, MAP_BYTES);
             for (int k = 0; k < st->bp_count; k++) {
@@ -392,7 +427,10 @@ void emudbg_hit(emudbg_cpu_t *cpu, uint32_t pc)
     if (s_step.mode != STEP_NONE && s_step.cpu == i) {
         s_step.idle_frames = 0;
     }
-    if (s_pause_req) {
+    if (cpu->watch_pending) {
+        cpu->watch_pending = false;
+        reason = "watchpoint";
+    } else if (s_pause_req) {
         reason = "pause";
     } else if (s_step.mode != STEP_NONE && s_step.cpu == i && step_hit(i, cpu, pc)) {
         reason = "step";
@@ -1117,8 +1155,9 @@ void emudbg_command(char *line)
                     break;
                 }
                 *c1++ = '\0';
-                bool r = strchr(copy, 'r') != NULL;
-                bool w = strchr(copy, 'w') != NULL;
+                bool both = strcmp(copy, "rw") == 0;
+                bool r = both || strcmp(copy, "r") == 0;
+                bool w = both || strcmp(copy, "w") == 0;
                 char *c2 = strchr(c1, ':');
                 uint32_t addr = 0, len = 1;
                 if (c2) {
@@ -1136,7 +1175,10 @@ void emudbg_command(char *line)
             }
             if (bad) {
                 reply_error(o, id, "usage: wps cpu [r|w|rw:addr[:len] ...]");
+            } else if (argc && !prepare_watch_maps(cpu, wps, argc)) {
+                reply_error(o, id, "no memory for watchpoints");
             } else {
+                cpu_at(cpu)->watch_pending = false;
                 memcpy(s_cpu[cpu].wp, wps, (size_t)argc * sizeof(wps[0]));
                 s_cpu[cpu].wp_count = argc;
                 apply_maps();
