@@ -117,7 +117,13 @@ static struct {
     bool at_eot;                /* ended with "end of cylinder", result unread */
     bool moving_on;             /* looking for the next sector after one went through */
     bool at_no_next;            /* that found none ("no data"), result unread */
+    int scan_cmp;               /* SCAN: 0 equal so far, -1 disk < cpu, +1 disk > cpu */
 } f;
+
+static bool is_scan(uint8_t op)
+{
+    return op == 0x11 || op == 0x19 || op == 0x1D;
+}
 
 /* ---- Images ---- */
 
@@ -711,6 +717,7 @@ static void terminal_count(void)
 static void next_sector(void)
 {
     bool write = f.op == 0x05 || f.op == 0x09;
+    bool scan = is_scan(f.op);
     bool deleted_cmd = f.op == 0x0C || f.op == 0x09;
     for (;;) {
         if (f.op == 0x02) {
@@ -736,7 +743,7 @@ static void next_sector(void)
                         end_of_cylinder();
                         return;
                     }
-                    f.r++;
+                    f.r += scan && f.dtl == 2 ? 2 : 1;
                     continue;
                 }
             }
@@ -744,6 +751,7 @@ static void next_sector(void)
         break;
     }
     light();
+    f.scan_cmp = 0;
     if (disk()->raw) {
         f.xfer = s_sector;
         f.xfer_len = f.sec->len;
@@ -756,8 +764,8 @@ static void next_sector(void)
                 rw_error(0x40, f.st1 | 0x20, f.st2 | 0x20);     /* data error */
                 return;
             }
-            f.phase = PH_EXEC_READ;
-            f.msr = 0xF0;
+            f.phase = scan ? PH_EXEC_WRITE : PH_EXEC_READ;
+            f.msr = scan ? 0xB0 : 0xF0;
             s_stat.reads[f.drive]++;
         }
         f.xfer_pos = 0;
@@ -788,8 +796,8 @@ static void next_sector(void)
             }
             f.xfer = s_sector;
         }
-        f.phase = PH_EXEC_READ;
-        f.msr = 0xF0;
+        f.phase = scan ? PH_EXEC_WRITE : PH_EXEC_READ;
+        f.msr = scan ? 0xB0 : 0xF0;
         s_stat.reads[f.drive]++;
     }
     f.xfer_pos = 0;
@@ -801,7 +809,8 @@ static void next_sector(void)
 /* A sector's bytes are through */
 static void sector_done(void)
 {
-    if (f.phase == PH_EXEC_WRITE) {
+    bool scan = is_scan(f.op);
+    if (f.phase == PH_EXEC_WRITE && !scan) {
         if (disk()->raw) {
             if (!disk()->raw->write(f.drive, f.sec->c, f.sec->h, f.sec->r, s_sector)) {
                 rw_error(0x40, f.st1 | 0x20, f.st2);
@@ -812,12 +821,32 @@ static void sector_done(void)
         }
     }
     uint8_t s1 = f.sec->st1 & 0x25, s2 = f.sec->st2 & 0x61;
-    if (f.phase == PH_EXEC_READ && ((s1 & 0x20) || (s2 & 0x20))) {
+    if ((f.phase == PH_EXEC_READ || scan) && ((s1 & 0x20) || (s2 & 0x20))) {
         rw_error(0x40, f.st1 | s1, f.st2 | s2);     /* data error, as the image says */
         return;
     }
     if ((f.st2 & 0x40) && f.op != 0x02 && !f.sk) {
         rw_error(0x40, f.st1, f.st2);               /* stops after a control mark */
+        return;
+    }
+    if (scan) {
+        bool eq = f.scan_cmp == 0;
+        bool hit = eq || (f.op == 0x19 && f.scan_cmp < 0) || (f.op == 0x1D && f.scan_cmp > 0);
+        if (hit) {
+            f.st0 = st0_base();
+            f.st2 = (f.st2 & ~0x0Cu) | (eq ? 0x08u : 0u);
+            rw_result();
+            return;
+        }
+        if (f.r >= f.eot) {
+            f.st2 = (f.st2 & ~0x08u) | 0x04u;       /* SN: scan not satisfied */
+            end_of_cylinder();
+            return;
+        }
+        f.r += f.dtl == 2 ? 2 : 1;
+        f.moving_on = true;
+        next_sector();
+        f.moving_on = false;
         return;
     }
     if (f.op == 0x02) {
@@ -1073,6 +1102,7 @@ static void execute(void)
         break;
     }
     case 0x02: case 0x05: case 0x06: case 0x09: case 0x0C:
+    case 0x11: case 0x19: case 0x1D:
         start_rw();
         break;
     case 0x0D:                          /* FORMAT TRACK */
@@ -1128,7 +1158,7 @@ void upd765_tc(void)
             rw_result();
             return;
         }
-        if (f.phase == PH_EXEC_WRITE) {
+        if (f.phase == PH_EXEC_WRITE && !is_scan(f.op)) {
             /* the rest of the sector as zeros, as the chip writes it */
             memset(f.xfer + f.xfer_pos, 0, f.xfer_len - f.xfer_pos);
             if (disk()->raw) {
@@ -1139,6 +1169,10 @@ void upd765_tc(void)
             } else {
                 f.trk->dirty = true;
             }
+        } else if (f.phase == PH_EXEC_WRITE && is_scan(f.op)) {
+            bool eq = f.scan_cmp == 0;
+            bool hit = eq || (f.op == 0x19 && f.scan_cmp < 0) || (f.op == 0x1D && f.scan_cmp > 0);
+            f.st2 = (f.st2 & ~0x0Cu) | (eq ? 0x08u : 0u) | (hit ? 0u : 0x04u);
         }
         terminal_count();
         return;
@@ -1204,6 +1238,14 @@ void upd765_write(uint8_t v)
             f.fmt[f.xfer_pos++] = v;
             if (f.xfer_pos >= f.fmt_len) {
                 format_done();
+            }
+        } else if (is_scan(f.op)) {
+            uint8_t disk_b = f.xfer[f.xfer_pos++];
+            if (v != 0xFF && f.scan_cmp == 0 && disk_b != v) {
+                f.scan_cmp = disk_b < v ? -1 : 1;
+            }
+            if (f.xfer_pos >= f.xfer_len) {
+                sector_done();
             }
         } else {
             f.xfer[f.xfer_pos++] = v;
