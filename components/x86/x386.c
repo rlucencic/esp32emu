@@ -425,10 +425,10 @@ static INLINE void phys_wr32(x86_t *c, uint32_t lin, uint32_t v)
 typedef struct {
     uint32_t tag;                   /* the linear page | 1, 0: empty */
     uint32_t phys;                  /* its physical page */
-    uint8_t user, rw, dirty;        /* U/S and R/W of both levels; D set */
+    uint8_t user, rw, dirty, pcd;   /* U/S and R/W of both levels; D set; 486 PCD */
 } tlb_t;
 
-enum { PTE_P = 0x01, PTE_RW = 0x02, PTE_US = 0x04, PTE_A = 0x20, PTE_D = 0x40 };
+enum { PTE_P = 0x01, PTE_RW = 0x02, PTE_US = 0x04, PTE_PWT = 0x08, PTE_PCD = 0x10, PTE_A = 0x20, PTE_D = 0x40 };
 
 #define PG(c)   ((c)->cr0 & X86_CR0_PG)
 /* The 486's WP (the 386's CR0 reads its reserved bits as 1: bit 16 too) */
@@ -484,6 +484,7 @@ static NOINLINE uint32_t walk(x86_t *c, uint32_t lin, bool write)
     t->user = us;
     t->rw = rw;
     t->dirty = (npte & PTE_D) != 0;
+    t->pcd = ((pde | npte) & PTE_PCD) != 0;
     return t->phys | (lin & 0xFFF);
 }
 
@@ -590,21 +591,27 @@ static INLINE bool uncached(const x86_t *c, uint32_t pa)
     return pa - c->slow_lo < c->slow_n || (c->cr0 & X86_CR0_CD);
 }
 
+static NOINLINE void read_uncached(x86_t *c, uint32_t pa, int w)
+{
+    const int32_t start = c->bus_free > c->clk ? c->bus_free : c->clk;
+    int t = c->fill_first;
+    if (pa - c->slow_lo < c->slow_n) {
+        t += (w == 2 ? 2 : 1) * c->slow_clk;
+    }
+    c->clk = start + t;
+    c->bus_free = start + t;
+}
+
 /* A read that missed (or isn't cached): `more` bursts past the first
  * transfer before the CPU goes on
  */
 static NOINLINE void read_miss(x86_t *c, uint32_t pa, int w, int more)
 {
-    const int32_t start = c->bus_free > c->clk ? c->bus_free : c->clk;
     if (uncached(c, pa)) {
-        int t = c->fill_first;
-        if (pa - c->slow_lo < c->slow_n) {
-            t += (w == 2 ? 2 : 1) * c->slow_clk;
-        }
-        c->clk = start + t;
-        c->bus_free = start + t;
+        read_uncached(c, pa, w);
         return;
     }
+    const int32_t start = c->bus_free > c->clk ? c->bus_free : c->clk;
     cache_t *k = c->cache;
     const uint32_t line = pa >> 4, set = line & (CACHE_SETS - 1);
     const uint8_t t = k->lru[set];
@@ -948,7 +955,12 @@ static NOINLINE uint32_t rd_slow(x86_t *c, int s, uint32_t off, int n)
         align_check(c, lin, n);
     }
     if (c->i486 && PG(c)) {
-        access_time(c, xlate(c, lin, false) & c->addr_mask, n >> 1, false);
+        uint32_t pa = xlate(c, lin, false) & c->addr_mask;
+        if (UNLIKELY(((const tlb_t *)c->tlb)[(lin >> 12) & (TLB_N - 1)].pcd)) {
+            read_uncached(c, pa, n >> 1);
+        } else {
+            access_time(c, pa, n >> 1, false);
+        }
     }
     switch (n) {
     case 1: return mem_rd8(c, lin);
@@ -3354,6 +3366,12 @@ static NOINLINE void esc_fpu(x86_t *c, uint8_t op, const modrm_t *m, bool o32)
     int rd = 0, wr = 0;
     if (m->mod != 3) {
         x87_operand(&c->fpu, op, m->reg, o32, &rd, &wr);
+        if (UNLIKELY(c->ac_armed)) {
+            int sz = rd > wr ? rd : wr;
+            int al = sz == 2 ? 2 : sz == 4 ? 4 : sz == 8 || sz == 10 ? 8 :
+                     sz == 14 || sz == 94 ? 2 : sz == 28 || sz == 108 ? 4 : 1;
+            align_check(c, c->seg[m->seg].base + m->off, al);
+        }
         for (int i = 0; i < rd || i < wr; i++) {
             buf[i] = rd8(c, m->seg, m->off + i);
         }

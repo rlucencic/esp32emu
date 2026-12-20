@@ -665,10 +665,10 @@ static void command(wd33c93_t *w, uint8_t cmd, uint64_t now)
             clear_command(w);
             w->busy = false;
             w->done_at = UINT64_MAX;
-        } else {
-            w->done_status = 0x40;                      /* (ours: refused, as the PROM expects) */
-            w->done_at = w->cip_until;
         }
+        /* Level 1 Disconnect never raises an interrupt, even when already
+         * disconnected (WD33C93A §6.2.15; IP20 PROM issues Disconnect after
+         * selection timeouts and treats a 0x40 interrupt as a phase error). */
         break;
     case C_SEL_ATN:
     case C_SEL:
