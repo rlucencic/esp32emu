@@ -653,6 +653,76 @@ static void udp_in(usernet_t *u, uint32_t src, uint32_t dst, const uint8_t *p, i
     send(f->fd, (const void *)(p + 8), (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL);
 }
 
+/* ---- DHCP ---- */
+
+/* The gateway as a DHCP server (2026-12-21, for Windows 95 and DOS
+ * clients, whose TCP/IP asks by default): DISCOVER gets an OFFER and
+ * REQUEST an ACK of the guest's address (cfg.guest, .15; the address it
+ * last showed once it has one), the /24's mask, the gateway, the DNS and a
+ * day's lease; a REQUEST for another address a NAK (the client starts
+ * again). Replies are broadcast (every client takes them so). p: the UDP
+ * header and the BOOTP message */
+static void dhcp_in(usernet_t *u, const uint8_t *mac, const uint8_t *p, int len)
+{
+    const uint8_t *b = p + 8;
+    int n = len - 8;
+    if (n < 240 || b[0] != 1 || b[1] != 1 || b[2] != 6 || get32(b + 236) != 0x63825363u) {
+        return;
+    }
+    int type = 0;
+    uint32_t want = 0;
+    for (int i = 240; i < n && b[i] != 255;) {
+        if (b[i] == 0) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= n || i + 2 + b[i + 1] > n) {
+            break;
+        }
+        if (b[i] == 53 && b[i + 1] >= 1) {
+            type = b[i + 2];
+        } else if (b[i] == 50 && b[i + 1] == 4) {
+            want = get32(b + i + 2);
+        }
+        i += 2 + b[i + 1];
+    }
+    if (!want && type == 3) {
+        want = get32(b + 12);                           /* (a renewal: ciaddr) */
+    }
+    if (type != 1 && type != 3) {
+        return;                                         /* (DISCOVER, REQUEST: the rest ignored) */
+    }
+    uint32_t addr = u->guest;
+    int reply = type == 1 ? 2 : (want && want != addr) ? 6 : 5;    /* OFFER, NAK, ACK */
+    uint8_t r[300];
+    memset(r, 0, sizeof(r));
+    r[0] = 2;
+    r[1] = 1;
+    r[2] = 6;
+    memcpy(r + 4, b + 4, 4);                            /* xid */
+    memcpy(r + 10, b + 10, 2);                          /* flags */
+    if (reply != 6) {
+        put32(r + 16, addr);                            /* yiaddr */
+        put32(r + 20, u->gw);                           /* siaddr */
+    }
+    memcpy(r + 28, b + 28, 16);                         /* chaddr */
+    put32(r + 236, 0x63825363u);
+    uint8_t *o = r + 240;
+    *o++ = 53; *o++ = 1; *o++ = (uint8_t)reply;
+    *o++ = 54; *o++ = 4; put32(o, u->gw); o += 4;
+    if (reply != 6) {
+        *o++ = 51; *o++ = 4; put32(o, 86400); o += 4;
+        *o++ = 1; *o++ = 4; put32(o, 0xFFFFFF00u); o += 4;
+        *o++ = 3; *o++ = 4; put32(o, u->gw); o += 4;
+        *o++ = 6; *o++ = 4; put32(o, u->dnsaddr); o += 4;
+    }
+    *o = 255;
+    udp_out(u, true, u->gw, 67, 0xFFFFFFFFu, 68, r, (int)sizeof(r));
+    if (reply == 5) {
+        learn(u, mac, addr);
+    }
+}
+
 /* ---- TCP ---- */
 
 static void tcp_out(usernet_t *u, tcp_t *c, int flags, uint32_t seq, const uint8_t *data, int len)
@@ -1077,6 +1147,10 @@ void usernet_from_guest(usernet_t *u, const uint8_t *f, int len)
         return;                                         /* (fragments) */
     }
     uint32_t src = get32(ip + 12), dst = get32(ip + 16);
+    if (ip[9] == 17 && total - hl >= 8 && get16(ip + hl + 2) == 67) {
+        dhcp_in(u, f + 6, ip + hl, total - hl);         /* (from 0.0.0.0 before it has an address) */
+        return;
+    }
     learn(u, f + 6, src);
     if (src != u->guest) {
         return;

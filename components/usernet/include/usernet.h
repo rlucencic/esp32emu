@@ -23,7 +23,9 @@
  *   .3 dns.usernet, else no such name), inverse queries (the same names,
  *   else not implemented), the two names' addresses;
  * - the guest: any other address, learned from its frames (cfg.guest until
- *   then).
+ *   then), or DHCP's: the gateway answers DISCOVER and REQUEST with the
+ *   guest's address (cfg.guest until it shows another), the /24's mask,
+ *   itself as the router, .3 as DNS, a day's lease.
  * TCP: the guest's connections end in usernet's own TCP (a 64 KB window
  * each way at most, retransmission to the guest, FIN and RST) and go on as
  * the host's TCP connections; UDP: each flow (the guest's port and the

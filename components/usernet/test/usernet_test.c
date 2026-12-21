@@ -497,6 +497,91 @@ static void test_slip(void)
     usernet_free(u);
 }
 
+/* ---- DHCP: a client from 0.0.0.0 gets the guest's address ---- */
+
+static void send_dhcp(int type, uint32_t want, uint32_t ciaddr)
+{
+    uint8_t f[14 + 20 + 8 + 300];
+    memset(f, 0, sizeof(f));
+    memset(f, 0xFF, 6);
+    memcpy(f + 6, GMAC, 6);
+    p16(f + 12, 0x0800);
+    uint8_t *ip = f + 14, *udp = ip + 20, *b = udp + 8;
+    b[0] = 1;
+    b[1] = 1;
+    b[2] = 6;
+    p32(b + 4, 0x12345678u);
+    p32(b + 12, ciaddr);
+    memcpy(b + 28, GMAC, 6);
+    p32(b + 236, 0x63825363u);
+    uint8_t *o = b + 240;
+    *o++ = 53; *o++ = 1; *o++ = (uint8_t)type;
+    if (want) {
+        *o++ = 50; *o++ = 4; p32(o, want); o += 4;
+    }
+    *o = 255;
+    p16(udp, 68);
+    p16(udp + 2, 67);
+    p16(udp + 4, 8 + 300);
+    ip[0] = 0x45;
+    p16(ip + 2, 20 + 8 + 300);
+    ip[8] = 64;
+    ip[9] = 17;
+    p32(ip + 12, ciaddr);
+    p32(ip + 16, 0xFFFFFFFFu);
+    p16(ip + 10, fold(sum(0, ip, 20)));
+    usernet_from_guest(u, f, (int)sizeof(f));
+}
+
+/* The reply's message type (option 53) and the options seen, 0 none */
+static int dhcp_reply(frame_t *fr, uint32_t *yiaddr, uint32_t *mask, uint32_t *router, uint32_t *dns)
+{
+    if (!next(fr) || fr->type != 0x0800 || fr->proto != 17 || g16(fr->l4) != 67 || g16(fr->l4 + 2) != 68 ||
+        !fr->ip_ok || !fr->l4_ok || fr->dst != 0xFFFFFFFFu || fr->l4len < 8 + 240) {
+        return 0;
+    }
+    const uint8_t *b = fr->l4 + 8;
+    int type = 0;
+    *yiaddr = g32(b + 16);
+    *mask = *router = *dns = 0;
+    if (g32(b + 4) != 0x12345678u || memcmp(b + 28, GMAC, 6) || g32(b + 236) != 0x63825363u) {
+        return 0;
+    }
+    for (int i = 240; i < fr->l4len - 8 && b[i] != 255; i += 2 + b[i + 1]) {
+        if (b[i] == 53) type = b[i + 2];
+        if (b[i] == 1) *mask = g32(b + i + 2);
+        if (b[i] == 3) *router = g32(b + i + 2);
+        if (b[i] == 6) *dns = g32(b + i + 2);
+    }
+    return type;
+}
+
+static void test_dhcp(void)
+{
+    usernet_config_t cfg = { .log = logger, .loopback_only = true, .dns = 0x7F000001u };
+    u = usernet_new(&cfg);
+    check(u != NULL, "DHCP: usernet_new");
+    frame_t fr;
+    uint32_t yi, mask, router, dns;
+    send_dhcp(1, 0, 0);
+    check(dhcp_reply(&fr, &yi, &mask, &router, &dns) == 2 && yi == SIP && mask == 0xFFFFFF00u && router == GW &&
+              dns == 0xC0000203u,
+          "DHCP: DISCOVER: an OFFER of .15, the mask, the gateway, the DNS");
+    usernet_stats_t st;
+    usernet_stats(u, &st);
+    check(!st.guest_seen, "DHCP: nothing learned from an OFFER");
+    send_dhcp(3, SIP, 0);
+    check(dhcp_reply(&fr, &yi, &mask, &router, &dns) == 5 && yi == SIP, "DHCP: REQUEST: an ACK");
+    usernet_stats(u, &st);
+    check(st.guest_seen && st.guest_ip == SIP && !memcmp(st.guest_mac, GMAC, 6), "DHCP: the guest learned");
+    send_dhcp(3, 0xC0000214u, 0);
+    check(dhcp_reply(&fr, &yi, &mask, &router, &dns) == 6 && yi == 0, "DHCP: another address: a NAK");
+    send_dhcp(3, 0, SIP);
+    check(dhcp_reply(&fr, &yi, &mask, &router, &dns) == 5 && yi == SIP, "DHCP: a renewal (ciaddr): an ACK");
+    usernet_free(u);
+    u = NULL;
+}
+
 int main(void)
 {
     srand(1);
@@ -896,6 +981,7 @@ int main(void)
     check(st.frames_dropped == 0, "no frame lost for a full queue");
     usernet_free(u);
     test_slip();
+    test_dhcp();
     printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }
