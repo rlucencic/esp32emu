@@ -4024,6 +4024,7 @@ void x86_init(x86_t *c, x86_model_t model, const x86_bus_t *bus, const uintptr_t
     c->model = model;
     c->bus = *bus;
     c->page = page;
+    c->pages = X86_PAGES;
     /* the address bus: 20 bits, the 286's and 386SX's 24, the 386DX's and 486s' 32 */
     c->addr_mask = X86_BUS32(model) ? 0xFFFFFFFF : model >= X86_80286 ? 0xFFFFFF : 0xFFFFF;
     c->max_len = model == X86_80286 ? 10 : model >= X86_80386 ? 15 : 255;
@@ -4225,6 +4226,12 @@ void x86_write16(x86_t *c, uint32_t addr, uint16_t v)
         return;
     }
     mem_wr16(c, addr, v);
+}
+
+void x86_set_memory_pages(x86_t *c, uint32_t pages)
+{
+    c->pages = X86_BUS32(c->model) && pages > X86_PAGES ? pages : X86_PAGES;
+    x86_flush(c);
 }
 
 bool x86_poke8(x86_t *c, uint32_t addr, uint8_t v)

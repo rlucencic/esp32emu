@@ -298,8 +298,9 @@ static NOINLINE void bus_wr8(x86_t *c, uint32_t lin, uint8_t v)
     c->bus.write(c->bus.ctx, lin, v);
 }
 
-/* A physical address's page table entry. The table covers 16 MB; past it
- * (the 386DX's and 486s' 32-bit bus) is the bus's, nothing on the AT, but
+/* A physical address's page table entry. The table covers 16 MB, or what
+ * x86_set_memory_pages() gave (the memory past it); past it (the 386DX's
+ * and 486s' 32-bit bus) is the bus's, nothing on the AT, but
  * for the top 64 KB of 4 GB, where their reset begins: the BIOS's 64 KB at
  * F0000h, as a PC's boards alias it there (not the 286's copy below 16 MB:
  * that would hide the last 64 KB of 15 MB of extended memory)
@@ -307,7 +308,7 @@ static NOINLINE void bus_wr8(x86_t *c, uint32_t lin, uint8_t v)
 static INLINE uintptr_t page_entry(const x86_t *c, uint32_t a)
 {
     uint32_t i = a >> X86_PAGE_SHIFT;
-    if (LIKELY(i < X86_PAGES)) {
+    if (LIKELY(i < c->pages)) {
         return c->page[i];
     }
     return a >= 0xFFFF0000u ? c->page[0xF0 | (i & 0x0F)] : (uintptr_t)(X86_NO_READ | X86_NO_WRITE);

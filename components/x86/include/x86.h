@@ -26,7 +26,8 @@
  *    (real mode's are 0-FFFF unless LOADALL set others).
  *
  * Memory goes through a table of 4 KB pages over the 286's 16 MB (the 8088
- * and 8086 use the first 256): each entry is a host address (4 KB aligned)
+ * and 8086 use the first 256; the 386DX's and 486s' may be longer,
+ * x86_set_memory_pages()): each entry is a host address (4 KB aligned)
  * with the bits below. Accesses the entry doesn't allow go to the bus
  * callbacks. Linear addresses are masked with addr_mask: 1 MB on the 8088
  * and 8086 (FFFF:0010 is 0000:0000), 16 MB on the 286 with bit 20 off
@@ -392,9 +393,17 @@ struct x86 {
     /* The coprocessor (x86_set_fpu()) */
     bool has_fpu;
     x87_t fpu;
+
+    /* The page table's entries (X86_PAGES unless x86_set_memory_pages()):
+     * the 386DX's and 486s' memory past 16 MB */
+    uint32_t pages;
 };
 
 void x86_init(x86_t *cpu, x86_model_t model, const x86_bus_t *bus, const uintptr_t *page);
+/* A page table of more than X86_PAGES entries (after x86_init()): the
+ * 32-bit bus's memory past 16 MB (the 386DX's and 486s'; the others' stays
+ * 16 MB). Fewer than X86_PAGES: X86_PAGES */
+void x86_set_memory_pages(x86_t *cpu, uint32_t pages);
 
 /* RESET: 8088/8086 CS:IP FFFF:0000; 286 F000:FFF0 with the CS base at
  * FF0000 (the top of 16 MB) until CS is loaded; flags clear, real mode
