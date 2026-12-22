@@ -322,6 +322,7 @@ struct x86 {
     uint8_t wait[2];                /* extra clocks of a word transfer at an even, odd address */
     uint8_t mem_wait;               /* wait states of each memory transfer (x86_set_wait()) */
     uint8_t xfer;                   /* bus clocks of a byte transfer (8088, 8086: 4; the 286's 2 and its wait states) */
+    int16_t q286_xfer2, q286_full;  /* the 286's queue in half clocks: a transfer's (2 xfer), a full queue's (6 xfer) */
     /* The code window: IPs win_lo to win_lo + win_n - 1 (one page, the
      * segment's end) are at host address win_base + IP. Empty (win_n 0)
      * when CS, the page table or the A20 gate change.

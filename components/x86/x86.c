@@ -18,6 +18,14 @@
 #define UNLIKELY(x)     __builtin_expect(!!(x), 0)
 #define INLINE          inline __attribute__((always_inline))
 #define NOINLINE        __attribute__((noinline))
+/* A value the optimizer may not see through (it would make a mask a branch
+ * again: queue_time()); nothing under MSVC's cl.exe
+ */
+#if defined(__GNUC__) || defined(__clang__)
+#define OPAQUE(v)       __asm__("" : "+r"(v))
+#else
+#define OPAQUE(v)       ((void)0)
+#endif
 
 enum { ES = X86_ES, CS = X86_CS, SS = X86_SS, DS = X86_DS };
 
@@ -1584,6 +1592,22 @@ static inline uint32_t desc_base(const desc_t *d)
 static void read_desc_at(x86_t *c, uint32_t addr, desc_t *d)
 {
     d->addr = addr;
+    /* Its six bytes in one page of RAM (an aligned table's always are):
+     * one look at the page table (Windows 3.x's Standard Mode loads a
+     * segment at every far call and return)
+     */
+    uint32_t lin = addr & c->addr_mask;
+    if (LIKELY((lin & 0xFFF) <= 0xFFA && ((addr + 5) & c->addr_mask) == lin + 5)) {
+        uintptr_t e = c->page[lin >> X86_PAGE_SHIFT];
+        if (LIKELY(!(e & X86_NO_READ))) {
+            const uint8_t *p = (const uint8_t *)(e & ~(uintptr_t)0xFFF) + (lin & 0xFFF);
+            d->w0 = (uint16_t)(p[0] | p[1] << 8);
+            d->w1 = (uint16_t)(p[2] | p[3] << 8);
+            d->b4 = p[4];
+            d->access = p[5];
+            return;
+        }
+    }
     d->w0 = mem_rd16(c, addr);
     d->w1 = mem_rd16(c, addr + 2);
     d->b4 = mem_rd8(c, addr + 4);
@@ -2474,8 +2498,8 @@ static NOINLINE void string_op(x86_t *c, uint8_t op, int rep, int so)
         if (CX == 0) {
             return;
         }
-        if (i286 && (op == 0xA4 || op == 0xA5 || op == 0xAA || op == 0xAB) && !(c->flags & DF) &&
-            !interrupt_due(c)) {
+        if (i286 && (op == 0xA4 || op == 0xA5 || op == 0xAA || op == 0xAB) &&
+            !(c->flags & (DF | TF)) && !interrupt_due(c)) {
             string_bulk(c, op, src);
             if (CX == 0) {
                 return;
@@ -2547,6 +2571,16 @@ static NOINLINE void string_op(x86_t *c, uint8_t op, int rep, int so)
                 return;
             }
             continue;
+        }
+        /* Single-stepping (TF) traps after each round on the 286, IP
+         * still on the instruction (its first prefix), as the 386 from
+         * its D1 stepping does (x386.c); the 8088 and 8086 run it whole
+         */
+        if (UNLIKELY(i286 && (c->flags & TF))) {
+            c->ip = c->ip0;
+            c->ip_set = true;
+            c->resync = true;
+            return;
         }
         if (UNLIKELY(interrupt_due(c))) {
             /* Resumed after the interrupt; the 8086 only with its last prefix */
@@ -3703,6 +3737,13 @@ static INLINE void execute(x86_t *c, code_t *q, const bool i286)
 
 /* ---- Running ---- */
 
+/* The 286's queue's constants from xfer (x86_init(), x86_set_wait()) */
+static void queue_consts(x86_t *c)
+{
+    c->q286_xfer2 = (int16_t)(2 * c->xfer);
+    c->q286_full = (int16_t)(6 * c->xfer);
+}
+
 /* The prefetch queue: the bus fetches code (4 clocks a byte on the 8088, 2
  * on the 8086) while the instruction doesn't use it for data; an
  * instruction whose bytes aren't there yet waits for them. The 286's: a
@@ -3720,25 +3761,37 @@ static INLINE void execute(x86_t *c, code_t *q, const bool i286)
 static INLINE int32_t queue_time(x86_t *c, int32_t t, const bool i286)
 {
     if (i286) {
-        const int per = c->xfer;
-        int cost = c->fetched * per;
-        int avail = 2 * (t - (int32_t)c->busy * per);
-        const int waits = c->busy < 2 ? (int)c->busy : 2;
-        if (c->bank < 0) {
+        /* Every instruction comes here: its tests by masks, not branches
+         * (the P4 mispredicted them: the short of bytes test goes either
+         * way by the instruction), and the same results as written out:
+         * waits = min(busy, 2); after a jump t += (cost + 1) / 2 and the
+         * cost and bank 0; if avail < cost, t += (cost - avail + 1) / 2
+         * and avail = cost, else avail += 2 * waits; then avail -= cost,
+         * t += waits, bank = flush ? -1 : min(avail, 6 * per)
+         */
+        const int32_t busy = (int32_t)c->busy;
+        int32_t cost = (int32_t)c->fetched * c->xfer;
+        const int32_t avail = 2 * t - busy * c->q286_xfer2;   /* (the bus's time left) */
+        const int32_t over = busy - 2;
+        const int32_t waits = 2 + (over & (over >> 31));
+        int32_t bank = c->bank;
+        if (UNLIKELY(bank < 0)) {
             t += (cost + 1) >> 1;
             cost = 0;
-        } else {
-            avail += c->bank;
+            bank = 0;
         }
-        if (avail < cost) {
-            t += (cost - avail + 1) >> 1;
-            avail = cost;
-        } else {
-            avail += 2 * waits;     /* (the fetch went on meanwhile) */
-        }
-        avail -= cost;
-        t += waits;
-        c->bank = (int16_t)(c->flush ? -1 : avail > 6 * per ? 6 * per : avail);
+        /* lack: what the instruction wanted past what came (avail + bank);
+         * short of bytes, the queue ends empty, else it keeps 2 waits more
+         * (the fetch went on meanwhile)
+         */
+        const int32_t lack = cost - avail - bank;
+        int32_t m = -(int32_t)(lack > 0);           /* all ones: short of bytes */
+        OPAQUE(m);
+        int32_t left = (2 * waits - lack) & ~m;
+        t += waits + (((lack + 1) >> 1) & m);
+        const int32_t room = left - c->q286_full;
+        left = c->q286_full + (room & (room >> 31));
+        c->bank = (int16_t)(left | -(int32_t)c->flush);
         return t;
     }
     const int per = c->model == X86_8088 ? 4 : 2;
@@ -4038,6 +4091,7 @@ void x86_init(x86_t *c, x86_model_t model, const x86_bus_t *bus, const uintptr_t
     case X86_8086: c->wait[0] = 0; c->wait[1] = 4; c->xfer = 4; break;
     default: c->wait[0] = 0; c->wait[1] = 2; c->xfer = 2; break;
     }
+    queue_consts(c);
     if (model >= X86_80386) {
         x86_set_wait(c, 0);         /* (the 386's bus table: its transfers) */
     }
@@ -4151,6 +4205,7 @@ void x86_set_wait(x86_t *c, int waits)
     if (c->model == X86_80286) {
         c->xfer = (uint8_t)(2 + waits);
     }
+    queue_consts(c);
     c->wait[0] = (uint8_t)(c->model == X86_8088 ? 4 + waits : waits);
     c->wait[1] = (uint8_t)(c->model >= X86_80286 ? 2 + 2 * waits : 4 + 2 * waits);
 }
