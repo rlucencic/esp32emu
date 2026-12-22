@@ -3220,7 +3220,12 @@ static NOINLINE void string_op(x86_t *c, uint8_t op, int rep, int so, int w, boo
         if (COUNT == 0) {
             return;
         }
-        if (!c->single && (c->clk >= c->budget || interrupt_due(c))) {
+        /* Single-stepping (TF) traps after each round, IP still on the
+         * instruction, as the 386 from its D1 stepping and the 486 do
+         * (Windows NT's setup tells the B1 and earlier, which trapped every
+         * second round, from them so: REP MOVSB with CX 2)
+         */
+        if ((c->eflags & TF) || (!c->single && (c->clk >= c->budget || interrupt_due(c)))) {
             set_ip(c, c->eip0);     /* (goes on later) */
             return;
         }
