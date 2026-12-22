@@ -1730,6 +1730,23 @@ static uint32_t muldiv486_clocks(int op, uint32_t v, int w)
     return op < 6 ? mul_clocks(v, op == 5, w) + 4 : div[op == 7][w];
 }
 
+/* DIV's flags, undefined in Intel's books: a restoring divide's last trial
+ * subtraction, the partial remainder less the divisor (the remainder, plus
+ * the divisor when the quotient's last bit is set), as the SingleStepTests'
+ * 386EX leaves them in every byte and word case (1,021 of 1,021); the 486
+ * so too, unmeasured. A Cyrix leaves them alone, and that is how programs
+ * tell one: Windows 98's Setup (`xor ax,ax`, `sahf`, 5 / 2, `lahf`: AH 2
+ * all clear) took our 486, whose DIV left them, for a Cyrix, read its
+ * configuration registers at 22h/23h (FFh: none) as a Cx486's and timed
+ * the DX2-66 by the Cyrix's clocks, 62 MHz: "requires a 66MHz or faster
+ * processor" without /NM. IDIV's aren't this (its signed path; left alone)
+ */
+static void div_flags(x86_t *c, uint32_t q, uint32_t r, uint32_t d, int w)
+{
+    uint32_t a = (r + ((q & 1) ? d : 0)) & wmask[w];
+    lazy(c, LF3(K_SUB, w), (a - d) & wmask[w], a, d);
+}
+
 static void muldiv(x86_t *c, int op, uint32_t v, int w)
 {
     materialize(c);
@@ -1789,6 +1806,7 @@ static void muldiv(x86_t *c, int op, uint32_t v, int w)
             uint16_t n = AX;
             AL = (uint8_t)(n / d);
             AH = (uint8_t)(n % d);
+            div_flags(c, AL, AH, d, 0);
         } else if (w == 1) {
             uint16_t d = (uint16_t)v;
             uint32_t n = (uint32_t)DX << 16 | AX;
@@ -1797,6 +1815,7 @@ static void muldiv(x86_t *c, int op, uint32_t v, int w)
             }
             AX = (uint16_t)(n / d);
             DX = (uint16_t)(n % d);
+            div_flags(c, AX, DX, d, 1);
         } else {
             uint64_t n = (uint64_t)EDX << 32 | EAX;
             if (v == 0 || n / v > 0xFFFFFFFFu) {
@@ -1804,6 +1823,7 @@ static void muldiv(x86_t *c, int op, uint32_t v, int w)
             }
             EAX = (uint32_t)(n / v);
             EDX = (uint32_t)(n % v);
+            div_flags(c, EAX, EDX, v, 2);
         }
         break;
     }
