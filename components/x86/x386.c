@@ -5082,9 +5082,6 @@ static INLINE void run_body(x86_t *c)
     c->insns += n;
 }
 
-/* (Not X86_HOT: beside the 286's loop it overflows the P4's internal RAM;
- * the speed step decides what of it goes there)
- */
 static NOINLINE void run_386(x86_t *c)
 {
     run_body(c);

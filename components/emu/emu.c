@@ -868,6 +868,19 @@ static PRESENT_HOT void present_task(void *arg)
         if (keys != NULL && drawn > 0) {
             ready_at = (ready_at > now ? ready_at : now) + drawn * 1000000LL / PRESENT_ROWS_PER_S;
         }
+        if (drawn > 0) {
+            /* A round longer than its share: a quarter of its time to the
+             * rest of core 0 before the next. With two strips nothing in a
+             * round blocks (the PPA turns one while the next is made), and
+             * the PC's VGA under Windows' Mystify (most rows changed every
+             * frame, each scaled 3:2) took rounds back to back: the idle
+             * task starved (the watchdog), the console and the status with
+             * it (esp32pc, 2026-12-22)
+             */
+            int64_t end = esp_timer_get_time();
+            int64_t rest = end + (end - now) / 4;
+            ready_at = ready_at > rest ? ready_at : rest;
+        }
     }
 }
 

@@ -4009,12 +4009,12 @@ static INLINE void run_body(x86_t *c, const bool i286, const bool dbg)
     c->insns += n;
 }
 
-static X86_HOT NOINLINE void run_286(x86_t *c)
+static NOINLINE void run_286(x86_t *c)
 {
     run_body(c, true, false);
 }
 
-/* The 8088 and 8086 (the XT's 4.77 MHz need far less): not in internal RAM */
+/* The 8088 and 8086 */
 static NOINLINE void run_8086(x86_t *c)
 {
     run_body(c, false, false);
@@ -4028,7 +4028,7 @@ static NOINLINE void run_debug(x86_t *c)
 }
 #endif
 
-X86_HOT int32_t x86_run(x86_t *c, int32_t clocks)
+int32_t x86_run(x86_t *c, int32_t clocks)
 {
 #if X86_HAS_386
     if (c->model >= X86_80386) {

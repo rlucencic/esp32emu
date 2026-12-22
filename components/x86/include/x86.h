@@ -43,7 +43,8 @@
  * its bus cycles). x86_run() runs until the clocks given are used up.
  *
  * Speed: one run loop per model with the whole instruction set inlined
- * into it (the 286's: in internal RAM on the P4, X86_HOT), the code read
+ * into it (from PSRAM through the cache on the boards: the P4's internal
+ * RAM made no difference, 2026-12-22), the code read
  * through a host pointer held in registers, no per-access bounds but the
  * segments' windows. The SingleStepTests suites (test/) check it.
  *
@@ -80,18 +81,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* The 286's run loop (~43 KB) and x86_run(): in internal RAM on the P4,
- * which has room for them; the S3's internal RAM hasn't, there they run
- * from PSRAM through the instruction cache
+/* The run loops run from PSRAM through the cache on both boards. On the
+ * P4 the 286's (~52 KB) was in internal RAM until 2026-12-22: Windows
+ * 3.1's idle at 8 MHz took core 1 as long from PSRAM (the code there, the
+ * flash's too, comes through the same L2 cache), and the presenter wants
+ * that RAM for its second strip
  */
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
-#endif
-#if defined(ESP_PLATFORM) && CONFIG_IDF_TARGET_ESP32P4
-#include "esp_attr.h"
-#define X86_HOT     IRAM_ATTR
-#else
-#define X86_HOT
 #endif
 
 /* The 386: on the host and sdlemu (sdlpc's 386 machine); on neither board
