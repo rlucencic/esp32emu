@@ -740,7 +740,7 @@ static void seg_clamp(x86_seg_t *g)
  */
 static NOINLINE void seg_window(x86_t *c, x86_seg_t *g)
 {
-    x86_window_t *w = &c->windows[(g->base >> 4) & 63];
+    x86_window_t *w = X86_WINDOW_OF(c, g->base);
     g->stale = false;
     if (w->base == g->base && w->gen == c->window_gen) {
         g->host = w->host;
@@ -1589,6 +1589,15 @@ static inline uint32_t desc_base(const desc_t *d)
     return d->w1 | (uint32_t)d->b4 << 16;
 }
 
+/* A descriptor across a page's end, or where the bus answers */
+static NOINLINE void read_desc_slow(x86_t *c, uint32_t addr, desc_t *d)
+{
+    d->w0 = mem_rd16(c, addr);
+    d->w1 = mem_rd16(c, addr + 2);
+    d->b4 = mem_rd8(c, addr + 4);
+    d->access = mem_rd8(c, addr + 5);
+}
+
 static void read_desc_at(x86_t *c, uint32_t addr, desc_t *d)
 {
     d->addr = addr;
@@ -1608,10 +1617,7 @@ static void read_desc_at(x86_t *c, uint32_t addr, desc_t *d)
             return;
         }
     }
-    d->w0 = mem_rd16(c, addr);
-    d->w1 = mem_rd16(c, addr + 2);
-    d->b4 = mem_rd8(c, addr + 4);
-    d->access = mem_rd8(c, addr + 5);
+    read_desc_slow(c, addr, d);     /* (out of line: the usual way saves no registers) */
 }
 
 /* The descriptor a selector names, false beyond its table (the GDT, or
@@ -1648,40 +1654,61 @@ static void null_seg(x86_seg_t *g, uint16_t sel)
     seg_stale(g);
 }
 
-/* A segment register from its descriptor (marked accessed) */
-static void set_seg(x86_t *c, x86_seg_t *g, uint16_t sel, desc_t *d)
+/* A segment register from its descriptor (marked accessed). True if its
+ * base, limits or rights changed; if not, its window stays as it was
+ * (worked out, or stale): it depends on nothing else but the page table
+ * and A20, whose changes mark every segment stale. A third of Windows
+ * 3.1's loads are such (a far call or return within one code segment,
+ * PUSH DS ... POP DS)
+ */
+static bool set_seg(x86_t *c, x86_seg_t *g, uint16_t sel, desc_t *d)
 {
     if (!(d->access & 1)) {
         d->access |= 1;
         mem_wr8(c, d->addr + 5, d->access);
     }
-    g->sel = sel;
-    g->base = desc_base(d);
-    g->access = d->access;
-    uint16_t lim = d->w0;
+    const uint32_t base = desc_base(d);
+    const uint16_t lim = d->w0;
+    uint32_t rlo, rhi, wlo, whi;
     if ((d->access & (A_CODE | A_DOWN)) == A_DOWN) {
-        g->rlo = lim == 0xFFFF ? 1 : (uint16_t)(lim + 1);  /* expand-down: above the limit */
-        g->rhi = lim == 0xFFFF ? 0 : 0xFFFF;
+        rlo = lim == 0xFFFF ? 1 : (uint16_t)(lim + 1);  /* expand-down: above the limit */
+        rhi = lim == 0xFFFF ? 0 : 0xFFFF;
     } else {
-        g->rlo = 0;
-        g->rhi = lim;
+        rlo = 0;
+        rhi = lim;
     }
     if (!(d->access & A_CODE) && (d->access & A_RW)) {
-        g->wlo = g->rlo;
-        g->whi = g->rhi;
+        wlo = rlo;
+        whi = rhi;
     } else {
-        g->wlo = 1;
-        g->whi = 0;
+        wlo = 1;
+        whi = 0;
     }
+    g->sel = sel;
+    if (g->base == base && g->access == d->access && g->rlo == rlo && g->rhi == rhi &&
+        g->wlo == wlo && g->whi == whi) {
+        return false;
+    }
+    g->base = base;
+    g->access = d->access;
+    g->rlo = rlo;
+    g->rhi = rhi;
+    g->wlo = wlo;
+    g->whi = whi;
     seg_stale(g);
+    return true;
 }
 
-/* CS, at privilege level rpl (the new CPL) */
+/* CS, at privilege level rpl (the new CPL): the code window kept if CS's
+ * base and limits are what they were (it changes with them, and with the
+ * page table and A20, which empty it)
+ */
 static void set_cs(x86_t *c, uint16_t sel, desc_t *d, int rpl)
 {
-    set_seg(c, &c->seg[CS], (uint16_t)(SEL(sel) | rpl), d);
+    if (set_seg(c, &c->seg[CS], (uint16_t)(SEL(sel) | rpl), d)) {
+        c->win_n = 0;
+    }
     c->cpl = (uint8_t)rpl;
-    c->win_n = 0;
     c->resync = true;
 }
 
@@ -4081,6 +4108,7 @@ void x86_init(x86_t *c, x86_model_t model, const x86_bus_t *bus, const uintptr_t
     /* the address bus: 20 bits, the 286's and 386SX's 24, the 386DX's and 486s' 32 */
     c->addr_mask = X86_BUS32(model) ? 0xFFFFFFFF : model >= X86_80286 ? 0xFFFFFF : 0xFFFFF;
     c->max_len = model == X86_80286 ? 10 : model >= X86_80386 ? 15 : 255;
+    c->window_gen = 1;              /* (0: the never-filled entries') */
 #if X86_HAS_386
     if (model >= X86_80386) {
         x386_init(c);
@@ -4097,6 +4125,26 @@ void x86_init(x86_t *c, x86_model_t model, const x86_bus_t *bus, const uintptr_t
     }
     if (X86_IS486(model)) {
         x86_set_cache_bus(c, 2, 1, 2);      /* (no wait states: 2-1-1-1) */
+    }
+}
+
+/* The segments' and the code's windows worked out again at their next
+ * use. The windows by base stay: they hold what the page table and the
+ * A20 gate give, which x86_flush() moves on from; a reset changes neither
+ * (Windows 3.x's Standard Mode resets the 286 to reach real mode, ~600
+ * times a second while it idles, and each emptied them)
+ */
+static void drop_windows(x86_t *c)
+{
+#if X86_HAS_386
+    if (c->model >= X86_80386) {
+        x386_flush(c);
+    }
+#endif
+    c->win_n = 0;
+    c->resync = true;
+    for (int s = 0; s < 6; s++) {
+        seg_stale(&c->seg[s]);
     }
 }
 
@@ -4144,7 +4192,7 @@ void x86_reset(x86_t *c)
         x386_reset(c);
     }
 #endif
-    x86_flush(c);
+    drop_windows(c);
     /* (from a bus callback: the instruction leaves IP so) */
     c->fetched = 0;
     c->flush = true;
@@ -4212,20 +4260,11 @@ void x86_set_wait(x86_t *c, int waits)
 
 void x86_flush(x86_t *c)
 {
-#if X86_HAS_386
-    if (c->model >= X86_80386) {
-        x386_flush(c);
-    }
-#endif
-    c->win_n = 0;
-    c->resync = true;
     if (++c->window_gen == 0) {         /* (0: the never-filled entries') */
         c->window_gen = 1;
         memset(c->windows, 0, sizeof(c->windows));
     }
-    for (int s = 0; s < 6; s++) {
-        seg_stale(&c->seg[s]);
-    }
+    drop_windows(c);
 }
 
 void x86_set_a20(x86_t *c, bool open)

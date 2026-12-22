@@ -183,6 +183,19 @@ typedef struct {
     uint32_t span;
 } x86_window_t;
 
+/* The windows kept, by base from its bit 5 (Windows 3.x's segments start at
+ * 16 bytes, a quarter at 32: bit 4 left half the entries unused). 128
+ * where internal RAM allows (Windows 3.1's idle loop uses ~250 bases: 1,459
+ * walks in 200 frames against 20,007 with 64 entries by bit 4), 64 on the
+ * S3
+ */
+#if defined(ESP_PLATFORM) && !CONFIG_IDF_TARGET_ESP32P4
+#define X86_WINDOWS     64
+#else
+#define X86_WINDOWS     128
+#endif
+#define X86_WINDOW_OF(c, b)  (&(c)->windows[((b) >> 5) & (X86_WINDOWS - 1)])
+
 typedef struct x86 x86_t;
 
 /* The coprocessor's registers: 80-bit values */
@@ -374,7 +387,7 @@ struct x86 {
     /* Segment windows worked out before, by base (x86.c's seg_window()):
      * valid while gen is window_gen (x86_flush() moves it on)
      */
-    x86_window_t windows[64];
+    x86_window_t windows[X86_WINDOWS];
     uint32_t window_gen;
     jmp_buf fault_jmp;              /* the 286's faults leave the instruction */
     int fault_vector;

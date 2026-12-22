@@ -821,7 +821,7 @@ static NOINLINE void seg_window(x86_t *c, x86_seg_t *g)
     const uint32_t wlo = write_lo(c, g), whi = write_hi(c, g);
     const uint32_t wcap = whi < 0x100000 ? whi + 1 : 0x100000;
     const uint32_t need = cap > wcap ? cap : wcap;
-    x86_window_t *w = &c->windows[(g->base >> 4) & 63];
+    x86_window_t *w = X86_WINDOW_OF(c, g->base);
     uint32_t rd, wr;
     if (w->base == g->base && w->gen == c->window_gen &&
         (w->span >= need || (w->rd_lim < w->span && w->wr_lim < w->span))) {
