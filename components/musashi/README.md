@@ -94,6 +94,9 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
     PC-relative and instruction faults' frames, the ATC's WP and S (Amix).
 43. `0043` 68030 MMU: page descriptors' unused address bits, bus errors at
     the logical address, bit fields' bytes, PFLUSH's operand (NetBSD).
+44. `0044` 68030: a data read's fault in the long frame, and a read a
+    handler completed (DF cleared) taken from its data input buffer
+    (Atari System V).
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -533,6 +536,10 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
   the ATC's WP and S kept beside M); a bus error the machine raises for a
   translated access reports the logical address and function code, and a
   page descriptor's address bits under the page size are ignored (0043).
+  A data read's fault stacks the long frame (format $B) and a write's the
+  short one, as a 68030 does; RTE from a long frame whose DF the handler
+  cleared completes the read from its data input buffer (0044: UniSoft's
+  System V answers user reads of page 0 so).
   Built without bus errors the faults are logged and the access goes
   through untranslated. Accesses pass
   their function code and direction (`pmmu_translate_addr(addr, fc,

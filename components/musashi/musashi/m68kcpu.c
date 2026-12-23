@@ -158,6 +158,7 @@ jmp_buf m68ki_aerr_trap;
 uint    m68ki_aerr_address;
 #if M68K_EMULATE_PMMU
 uint    m68ki_mmu_logical, m68ki_mmu_fc;   /* (m68kcpu.h: the access being translated) */
+uint    m68ki_completed, m68ki_completed_addr, m68ki_completed_pc, m68ki_completed_data;
 #endif
 uint    m68ki_aerr_write_mode;
 uint    m68ki_aerr_fc;

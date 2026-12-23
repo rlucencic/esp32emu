@@ -1329,6 +1329,19 @@ extern uint pmmu_translate_addr(uint addr, uint fc, int write);
  * logical address and function code, as the 68030 does
  */
 extern uint m68ki_mmu_logical, m68ki_mmu_fc;
+/* A data read a fault handler completed (RTE from a long frame with DF
+ * cleared): the restarted instruction at m68ki_completed_pc reads
+ * m68ki_completed_addr from the frame's data input buffer, not the bus */
+extern uint m68ki_completed, m68ki_completed_addr, m68ki_completed_pc, m68ki_completed_data;
+static inline int m68ki_read_completed(uint address)
+{
+	if (m68ki_completed && address == m68ki_completed_addr && REG_PPC == m68ki_completed_pc)
+	{
+		m68ki_completed = 0;
+		return 1;
+	}
+	return 0;
+}
 
 /* The MMU's fast path: a page this function code read or wrote lately */
 static inline uint pmmu_translate(uint addr, uint fc, int write)
@@ -1539,7 +1552,11 @@ static inline uint m68ki_read_8_fc(uint address, uint fc)
 
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
+	{
+		if (m68ki_completed && m68ki_read_completed(address))
+			return m68ki_completed_data & 0xff;
 	    address = pmmu_translate(address, fc, 0);
+	}
 #endif
 
 #if M68K_FETCH_READS
@@ -1585,6 +1602,8 @@ static inline uint m68ki_read_16_fc(uint address, uint fc)
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
 	{
+		if (m68ki_completed && m68ki_read_completed(address))
+			return m68ki_completed_data & 0xffff;
 		if (M68KI_PAGE_CROSSED(address, 2))
 			return m68ki_read_split(address, fc, 2);
 	    address = pmmu_translate(address, fc, 0);
@@ -1612,6 +1631,8 @@ static inline uint m68ki_read_32_fc(uint address, uint fc)
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
 	{
+		if (m68ki_completed && m68ki_read_completed(address))
+			return m68ki_completed_data;
 		if (M68KI_PAGE_CROSSED(address, 4))
 			return m68ki_read_split(address, fc, 4);
 	    address = pmmu_translate(address, fc, 0);
@@ -2634,9 +2655,20 @@ static inline void m68ki_exception_bus_error(void)
 
 	if(CPU_TYPE_IS_020_PLUS(CPU_TYPE))
 	{
+		/* The long frame for an instruction fault past PC+4 (its stage B
+		 * address the word's) and for a data read (stage B PC+4); the short
+		 * one for PC+2's and PC+4's words and for writes, an instruction's
+		 * last bus cycle. A 68030 takes the short frame only for a fault at
+		 * an instruction's end: a read's frame is long, and UniSoft's System
+		 * V completes a user read of page 0 through it (the data input
+		 * buffer, DF cleared: below and RTE), its stock inetd and telnetd
+		 * reading NULL (2026-12-23; every data fault was short)
+		 */
 		uint off = m68ki_aerr_address - REG_PPC;
 		if (m68ki_ifault() && off != 2 && off != 4)
 			m68ki_stack_frame_1011(sr, EXCEPTION_BUS_ERROR, REG_PPC, m68ki_aerr_address);
+		else if (!m68ki_ifault() && m68ki_aerr_write_mode == MODE_READ)
+			m68ki_stack_frame_1011(sr, EXCEPTION_BUS_ERROR, REG_PPC, REG_PPC + 4);
 		else
 			m68ki_stack_frame_1010(sr, EXCEPTION_BUS_ERROR, REG_PPC);
 	}

@@ -303,8 +303,30 @@ static void arp_ask(usernet_t *u, uint32_t ip)
     out_end(u, 60);
 }
 
+/* cfg.follow_guest: a guest's address on another /24 moves the network
+ * there, the gateway and DNS to its .2 and .3 (a guest set up for
+ * Hatari's or QEMU's 10.0.2.15, beside guests on 192.0.2.x); an address
+ * a host could have, from a unicast hardware address
+ */
+static void follow(usernet_t *u, const uint8_t *mac, uint32_t ip)
+{
+    uint32_t a = ip >> 24, h = ip & 0xFF;
+    if (!u->cfg.follow_guest || (ip & 0xFFFFFF00u) == u->net || (mac[0] & 1) || a == 0 || a == 127 || a >= 224 ||
+        h == 0 || h == 2 || h == 3 || h == 255) {
+        return;
+    }
+    u->net = ip & 0xFFFFFF00u;
+    u->gw = u->net | 2;
+    u->dnsaddr = u->net | 3;
+    u->guest_seen = false;
+    logf_(u, "the guest is at %u.%u.%u.%u: the network %u.%u.%u.0/24, the gateway .2, DNS .3", (unsigned)a,
+          (unsigned)((ip >> 16) & 255), (unsigned)((ip >> 8) & 255), (unsigned)h, (unsigned)a,
+          (unsigned)((ip >> 16) & 255), (unsigned)((ip >> 8) & 255));
+}
+
 static void learn(usernet_t *u, const uint8_t *mac, uint32_t ip)
 {
+    follow(u, mac, ip);
     if ((ip & 0xFFFFFF00u) != u->net || ip == u->gw || ip == u->dnsaddr || (ip & 0xFF) == 0 || (ip & 0xFF) == 255 ||
         (mac[0] & 1)) {
         return;
@@ -1553,6 +1575,7 @@ void usernet_stats(const usernet_t *u, usernet_stats_t *st)
 {
     *st = u->st;
     st->guest_ip = u->guest;
+    st->net = u->net;
     memcpy(st->guest_mac, u->guest_mac, 6);
     st->guest_seen = u->guest_seen;
 }

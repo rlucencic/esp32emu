@@ -1071,7 +1071,7 @@ static void test_mmu_faults(void)
     unsigned count = rd32(0x5100);
     CHECK(count == 2, "mmu fault count = %u, want 2", count);
     /* Fault 1: unmapped read at $6000 from PC $100C */
-    CHECK(rd16(0x5000) == 0xA008, "fault 1 format/vec = %04x, want A008", rd16(0x5000));
+    CHECK(rd16(0x5000) == 0xB008, "fault 1 format/vec = %04x, want B008 (a read's long frame)", rd16(0x5000));
     CHECK(rd16(0x5002) == 0x0145, "fault 1 SSW = %04x, want 0145", rd16(0x5002));
     CHECK(rd32(0x5004) == 0x100C, "fault 1 PC = %08x, want 0000100C", rd32(0x5004));
     CHECK(rd32(0x5008) == 0x6000, "fault 1 addr = %08x, want 00006000", rd32(0x5008));
@@ -1217,6 +1217,37 @@ static void test_mmu_berr_logical(void)
     CHECK(rd32(0x5100) == 1, "bus error, logical: %u faults, want 1", rd32(0x5100));
     CHECK(rd32(0x5004) == 0x8010, "bus error, logical: address %08x, want 00008010", rd32(0x5004));
     CHECK(rd16(0x5000) == 0x0145, "bus error, logical: SSW %04x, want 0145", rd16(0x5000));
+}
+
+/* A read completed by the handler: the long frame's DF cleared and its data
+ * input buffer given, RTE, and the instruction takes the value without
+ * the page (UniSoft's System V answers a user read of page 0 so); once
+ */
+static void test_mmu_read_completed(void)
+{
+    static const unsigned short prog[] = {
+        0x2039, 0x0000, 0x8010,                 /* MOVE.L ($8010).L, D0 */
+        0x4E72, 0x2700                          /* STOP #$2700 */
+    };
+    mmu_test_setup(0, 0, prog, sizeof(prog) / 2);   /* $8000 unmapped */
+    static const unsigned short handler[] = {
+        0x52B8, 0x5100,                         /* ADDQ.L #1, ($5100).W */
+        0x31EF, 0x0006, 0x5000,                 /* MOVE.W 6(SP), ($5000).W: format/vector */
+        0x026F, 0xFEFF, 0x000A,                 /* ANDI.W #$FEFF, 10(SP): DF off */
+        0x2F7C, 0x1234, 0x5678, 0x002C,         /* MOVE.L #$12345678, $2C(SP): data input buffer */
+        0x4E73                                  /* RTE */
+    };
+    for (unsigned i = 0; i < sizeof(handler) / 2; i++) {
+        wr16(0x2000 + i * 2, handler[i]);
+    }
+    m68k_pulse_reset();
+    m68k_execute(10000);
+    CHECK(rd32(0x5100) == 1, "read completed: %u faults, want 1", rd32(0x5100));
+    CHECK(rd16(0x5000) == 0xB008, "read completed: frame %04x, want B008", rd16(0x5000));
+    CHECK(m68k_get_reg(NULL, M68K_REG_D0) == 0x12345678, "read completed: D0 = %08x, want 12345678",
+          m68k_get_reg(NULL, M68K_REG_D0));
+    CHECK(m68k_get_reg(NULL, M68K_REG_PC) == 0x1016, "read completed: PC = %08x, want 00001016 (at STOP's end)",
+          m68k_get_reg(NULL, M68K_REG_PC));
 }
 
 /* Bit fields in memory touch only their bytes: at a page's end before an
@@ -1407,6 +1438,7 @@ int main(void)
     test_mmu_page_frame();
     test_mmu_berr_logical();
     test_bf_page_end();
+    test_mmu_read_completed();
 #else
     test_movem_pd_writes(0);
 #endif

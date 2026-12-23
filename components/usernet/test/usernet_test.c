@@ -582,6 +582,90 @@ static void test_dhcp(void)
     u = NULL;
 }
 
+/* follow_guest: a guest at 10.0.2.15 (Hatari's and QEMU's address) finds
+ * its gateway at 10.0.2.2; an ARP probe from 0.0.0.0 moves nothing; off,
+ * the network stays 192.0.2.0/24 and 10.0.2.2 goes unanswered
+ */
+static void arp_from(uint32_t sip, uint32_t tip)
+{
+    uint8_t f[60];
+    memset(f, 0, sizeof(f));
+    memset(f, 0xFF, 6);
+    memcpy(f + 6, GMAC, 6);
+    p16(f + 12, 0x0806);
+    uint8_t *a = f + 14;
+    p16(a, 1);
+    p16(a + 2, 0x0800);
+    a[4] = 6;
+    a[5] = 4;
+    p16(a + 6, 1);
+    memcpy(a + 8, GMAC, 6);
+    p32(a + 14, sip);
+    p32(a + 24, tip);
+    usernet_from_guest(u, f, 60);
+}
+
+static void echo_from(uint32_t src, uint32_t dst)
+{
+    uint8_t f[14 + 20 + 16];
+    memset(f, 0, sizeof(f));
+    memset(f, 0x52, 6);
+    memcpy(f + 6, GMAC, 6);
+    p16(f + 12, 0x0800);
+    uint8_t *ip = f + 14;
+    ip[0] = 0x45;
+    p16(ip + 2, 20 + 16);
+    ip[8] = 64;
+    ip[9] = 1;
+    p32(ip + 12, src);
+    p32(ip + 16, dst);
+    p16(ip + 10, fold(sum(0, ip, 20)));
+    uint8_t *e = ip + 20;
+    e[0] = 8;
+    p16(e + 4, 0x4242);
+    p16(e + 6, 7);
+    p16(e + 2, fold(sum(0, e, 16)));
+    usernet_from_guest(u, f, (int)sizeof(f));
+}
+
+static void test_follow(void)
+{
+    usernet_t *keep = u;
+    frame_t fr;
+    const uint32_t gip = 0x0A00020Fu, gw = 0x0A000202u;
+    usernet_config_t cfg = { .log = logger, .loopback_only = true, .dns = 0x7F000001u, .follow_guest = true };
+    u = usernet_new(&cfg);
+    arp_from(0, gip);                                   /* (an address probe) */
+    check(!next(&fr), "follow: a probe from 0.0.0.0 goes unanswered");
+    arp_from(gip, gw);
+    check(next(&fr) && fr.type == 0x0806 && g16(fr.f + 14 + 6) == 2 && g32(fr.f + 14 + 14) == gw &&
+              g32(fr.f + 14 + 24) == gip,
+          "follow: 10.0.2.15's ARP for 10.0.2.2 answered");
+    while (next(&fr)) {
+    }
+    echo_from(gip, gw);
+    bool got = false;
+    for (int i = 0; i < 4 && !got; i++) {
+        tick(1);
+        while (!got && next(&fr)) {
+            got = fr.type == 0x0800 && fr.proto == 1 && fr.src == gw && fr.dst == gip && fr.l4[0] == 0 &&
+                  g16(fr.l4 + 4) == 0x4242 && fr.ip_ok && fr.l4_ok;
+        }
+    }
+    check(got, "follow: 10.0.2.2 answers 10.0.2.15's echo");
+    usernet_stats_t st;
+    usernet_stats(u, &st);
+    check(st.guest_seen && st.guest_ip == gip, "follow: the guest 10.0.2.15");
+    usernet_free(u);
+
+    cfg.follow_guest = false;
+    u = usernet_new(&cfg);
+    arp_from(gip, gw);
+    check(!next(&fr), "no follow: 10.0.2.2 unanswered on 192.0.2.0/24");
+    usernet_free(u);
+    u = keep;
+}
+
 int main(void)
 {
     srand(1);
@@ -982,6 +1066,7 @@ int main(void)
     usernet_free(u);
     test_slip();
     test_dhcp();
+    test_follow();
     printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

@@ -23,7 +23,8 @@
  *   .3 dns.usernet, else no such name), inverse queries (the same names,
  *   else not implemented), the two names' addresses;
  * - the guest: any other address, learned from its frames (cfg.guest until
- *   then), or DHCP's: the gateway answers DISCOVER and REQUEST with the
+ *   then; with cfg.follow_guest one on another /24 moves the network to
+ *   it), or DHCP's: the gateway answers DISCOVER and REQUEST with the
  *   guest's address (cfg.guest until it shows another), the /24's mask,
  *   itself as the router, .3 as DNS, a day's lease.
  * TCP: the guest's connections end in usernet's own TCP (a 64 KB window
@@ -58,6 +59,10 @@ typedef struct {
     } fwd[USERNET_FORWARDS];
     int nfwd;
     bool loopback_only;             /* forwards listen on 127.0.0.1 only (else every interface) */
+    bool follow_guest;              /* the network moves to the guest's /24 when its frames show
+                                       an address on another (the gateway and DNS at .2 and .3
+                                       there): a guest set up for 10.0.2.15, Hatari's and QEMU's,
+                                       beside guests on 192.0.2.x */
     /* Messages (forwards that couldn't listen, a flow's errors): NULL none */
     void (*log)(void *ctx, const char *text);
     void *ctx;
@@ -98,6 +103,7 @@ typedef struct {
     uint32_t frames_in, frames_out, frames_dropped;     /* from the guest, to it, lost (the queue full) */
     uint32_t tcp_open, tcp_total, udp_open;             /* connections and flows now, TCP ever */
     uint32_t guest_ip;                                  /* the guest's address as seen (host order) */
+    uint32_t net;                                       /* the network now (host order; .2 the gateway) */
     uint8_t guest_mac[6];
     bool guest_seen;
 } usernet_stats_t;

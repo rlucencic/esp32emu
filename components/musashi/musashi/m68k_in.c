@@ -9490,6 +9490,21 @@ rte_loop:
 				CPU_RUN_MODE = RUN_MODE_NORMAL;
 				return;
 			case 0xB: /* Long bus cycle fault (46 words: 4 header + 42 body) */
+#if M68K_EMULATE_PMMU
+			{
+				/* DF cleared by the handler on a data read: it completed the
+				 * read itself, the data input buffer the value (MC68030
+				 * 8.2.3); the instruction restarts and takes it there */
+				uint ssw = m68ki_read_16(REG_A[7] + 0x0a);
+				if (!(ssw & 0xc100) && (ssw & 0x0040))
+				{
+					m68ki_completed = 1;
+					m68ki_completed_addr = m68ki_read_32(REG_A[7] + 0x10);
+					m68ki_completed_data = m68ki_read_32(REG_A[7] + 0x2c);
+					m68ki_completed_pc = m68ki_read_32(REG_A[7] + 2);
+				}
+			}
+#endif
 				new_sr = m68ki_pull_16();
 				new_pc = m68ki_pull_32();
 				m68ki_fake_pull_16();	/* format word */
