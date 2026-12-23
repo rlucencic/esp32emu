@@ -19,7 +19,7 @@
     "esp32pc": {"rev": "7cf61616c8320b2de7690643eb66e6aa8f8a91c8", "boards": ["matouch", "tab5"]},
     "esp32pcw": {"rev": "aed693371b8baf4af00b236d989ff5a3e270f3f1", "boards": ["matouch", "tab5"]},
     "esp32ql": {"rev": "d006ce989f9c1cc825d5c379a3d4b140a8e17733", "boards": ["matouch", "tab5"]},
-    "esp32ste": {"rev": "a3cca8b9e1678fb2e30ce92d3aa6070fc6f85ec2", "boards": ["matouch", "tab5"]},
+    "esp32ste": {"rev": "2178310a6b428a02449ccb5ac461374fb283e195", "boards": ["matouch", "tab5"]},
     "esp32xl": {"rev": "7bab1b94f9eb04abc5c401df4cac352333f045a6", "boards": ["matouch", "tab5"]},
     "esp32zx": {"rev": "1e8d28c5582ebce48368863150f28284d1deef2d", "boards": ["matouch", "tab5"]},
     "esp32sun": {"rev": "5289dd1beb0252eeb1e27298ec45a370850faece", "boards": ["tab5"], "host": "make -C components/sun4c/test test"},

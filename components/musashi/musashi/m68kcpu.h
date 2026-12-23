@@ -1324,9 +1324,17 @@ char* m68ki_disassemble_quick(unsigned int pc, unsigned int cpu_type);
 
 extern uint pmmu_translate_addr(uint addr, uint fc, int write);
 
+/* The access being translated: a bus error the machine raises for it
+ * (m68k_bus_error(), with its physical address) is reported at this
+ * logical address and function code, as the 68030 does
+ */
+extern uint m68ki_mmu_logical, m68ki_mmu_fc;
+
 /* The MMU's fast path: a page this function code read or wrote lately */
 static inline uint pmmu_translate(uint addr, uint fc, int write)
 {
+	m68ki_mmu_logical = addr;
+	m68ki_mmu_fc = fc;
 	uint i = ((((fc & 7) << 1) | write) << 4) | ((addr >> m68ki_cpu.mmu_page_shift) & 15);
 	uint page = addr & m68ki_cpu.mmu_page_mask;
 	if ((page | 1) == m68ki_mmu_last[i].tag)
@@ -1738,6 +1746,44 @@ static inline void m68ki_write_32_pd_fc(uint address, uint fc, uint value)
 		m68k_dbg_access(logical, 4, true);
 }
 #endif
+
+/* A bit field in memory (the 68020's and 68030's BFxxx): the first four of
+ * its bytes as a long, read and written only as far as the field reaches
+ * (the fifth, for an offset and width over 32, the instructions take
+ * apart). A whole long read a field ending at a page's last byte on into
+ * the next page (2026-12-23: NetBSD's child_return clears the format
+ * nibble of the frame's last word, at its kernel stack's top, with BFCLR;
+ * the page above is unmapped, and every forked process panicked the
+ * kernel: "MMU fault").
+ */
+static inline uint m68ki_bf_bytes(uint offset, uint width)
+{
+	uint n = (offset + width + 7) >> 3;
+	return n > 4 ? 4 : n;
+}
+
+static inline uint m68ki_read_bf_32(uint ea, uint offset, uint width)
+{
+	switch (m68ki_bf_bytes(offset, width))
+	{
+		case 1: return m68ki_read_8(ea) << 24;
+		case 2: return m68ki_read_16(ea) << 16;
+		case 3: return (m68ki_read_16(ea) << 16) | (m68ki_read_8(ea + 2) << 8);
+		default: return m68ki_read_32(ea);
+	}
+}
+
+static inline void m68ki_write_bf_32(uint ea, uint offset, uint width, uint data)
+{
+	switch (m68ki_bf_bytes(offset, width))
+	{
+		case 1: m68ki_write_8(ea, data >> 24); break;
+		case 2: m68ki_write_16(ea, data >> 16); break;
+		case 3: m68ki_write_16(ea, data >> 16); m68ki_write_8(ea + 2, (data >> 8) & 0xff); break;
+		default: m68ki_write_32(ea, data); break;
+	}
+}
+
 
 /* --------------------- Effective Address Calculation -------------------- */
 

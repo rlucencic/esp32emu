@@ -1143,6 +1143,108 @@ static void test_mmu_page_cross(void)
           m68k_get_reg(NULL, M68K_REG_D3));
 }
 
+/* The MMU set up as the other tests have it (CRP at $4000, 4 KB pages,
+ * pages 0-7 as they are), page 8 and 9's descriptors given, and a bus
+ * error handler at $2000 that keeps the SSW and the fault address at $5000
+ * and $5004, counts at $5100 and stops
+ */
+static void mmu_test_setup(unsigned page8, unsigned page9, const unsigned short *prog, unsigned words)
+{
+    memset(ram, 0, sizeof(ram));
+    wr32(0x0000, 0x00003000);       /* initial SSP */
+    wr32(0x0004, 0x00001000);       /* initial PC */
+    wr32(0x0008, 0x00002000);       /* vector 2: bus error */
+    wr32(0x3F00, 0x80000002);       /* CRP: short table at $4000 */
+    wr32(0x3F04, 0x00004000);
+    wr32(0x3F08, 0x80CC8000);       /* TC: 4 KB pages */
+    for (unsigned p = 0; p < 8; p++) {
+        wr32(0x4000 + p * 4, (p << 12) | 1);
+    }
+    wr32(0x4000 + 8 * 4, page8);
+    wr32(0x4000 + 9 * 4, page9);
+    static const unsigned short handler[] = {
+        0x31EF, 0x000A, 0x5000,                 /* MOVE.W 10(SP), ($5000).W: the SSW */
+        0x21EF, 0x0010, 0x5004,                 /* MOVE.L 16(SP), ($5004).W: the fault address */
+        0x52B8, 0x5100,                         /* ADDQ.L #1, ($5100).W */
+        0x4E72, 0x2700                          /* STOP #$2700 */
+    };
+    for (unsigned i = 0; i < sizeof(handler) / 2; i++) {
+        wr16(0x2000 + i * 2, handler[i]);
+    }
+    static const unsigned short start[] = {
+        0xF038, 0x4C00, 0x3F00,                 /* PMOVE ($3F00).W, CRP */
+        0xF038, 0x4000, 0x3F08,                 /* PMOVE ($3F08).W, TC */
+    };
+    for (unsigned i = 0; i < 6; i++) {
+        wr16(0x1000 + i * 2, start[i]);
+    }
+    for (unsigned i = 0; i < words; i++) {
+        wr16(0x100C + i * 2, prog[i]);
+    }
+}
+
+/* A page descriptor's address bits under the page size don't count
+ * (NetBSD keeps PG_W, $100, in its 8 KB pages': they were added in)
+ */
+static void test_mmu_page_frame(void)
+{
+    static const unsigned short prog[] = {
+        0x2039, 0x0000, 0x8004,                 /* MOVE.L ($8004).L, D0 */
+        0x4E72, 0x2700                          /* STOP #$2700 */
+    };
+    mmu_test_setup(0xA101, 0, prog, sizeof(prog) / 2);   /* $8000 at $A000, bit 8 set */
+    wr32(0xA004, 0x600DF00D);
+    wr32(0xA104, 0xBAD0BAD0);
+    m68k_pulse_reset();
+    m68k_execute(10000);
+    CHECK(m68k_get_reg(NULL, M68K_REG_D0) == 0x600DF00D, "page frame: D0 = %08x, want 600DF00D",
+          m68k_get_reg(NULL, M68K_REG_D0));
+}
+
+/* A bus error the machine raises for a translated access: the frame has
+ * the logical address (NetBSD's handler PTESTs it; with the physical one it
+ * found no mapping and took a VME probe for an MMU fault)
+ */
+static void test_mmu_berr_logical(void)
+{
+    static const unsigned short prog[] = {
+        0x2039, 0x0000, 0x8010,                 /* MOVE.L ($8010).L, D0 */
+        0x4E72, 0x2700                          /* STOP #$2700 */
+    };
+    mmu_test_setup(BERR_BASE | 1, 0, prog, sizeof(prog) / 2);   /* $8000 where reads fault */
+    m68k_pulse_reset();
+    m68k_execute(10000);
+    CHECK(rd32(0x5100) == 1, "bus error, logical: %u faults, want 1", rd32(0x5100));
+    CHECK(rd32(0x5004) == 0x8010, "bus error, logical: address %08x, want 00008010", rd32(0x5004));
+    CHECK(rd16(0x5000) == 0x0145, "bus error, logical: SSW %04x, want 0145", rd16(0x5000));
+}
+
+/* Bit fields in memory touch only their bytes: at a page's end before an
+ * unmapped page (NetBSD's child_return clears a nibble of the kernel
+ * stack's last word with BFCLR), and the 2- and 3-byte cases' values
+ */
+static void test_bf_page_end(void)
+{
+    static const unsigned short prog[] = {
+        0x243C, 0x0000, 0xABCD,                 /* MOVE.L #$ABCD, D2 */
+        0xECF9, 0x0004, 0x0000, 0x8FFE,         /* BFCLR ($8FFE).L{0:4} */
+        0xE9F9, 0x1008, 0x0000, 0x8FFF,         /* BFEXTU ($8FFF).L{0:8}, D1 */
+        0xEEF9, 0x0108, 0x0000, 0x8FFC,         /* BFSET ($8FFC).L{4:8} */
+        0xEFF9, 0x2110, 0x0000, 0x8FF0,         /* BFINS D2, ($8FF0).L{4:16} */
+        0x4E72, 0x2700                          /* STOP #$2700 */
+    };
+    mmu_test_setup(0xA001, 0, prog, sizeof(prog) / 2);   /* $8000 at $A000, $9000 unmapped */
+    wr16(0xAFFE, 0xFF5A);
+    wr32(0xAFF0, 0x11223344);
+    m68k_pulse_reset();
+    m68k_execute(10000);
+    CHECK(rd32(0x5100) == 0, "bit fields at a page's end: %u faults (at %08x), want 0", rd32(0x5100), rd32(0x5004));
+    CHECK(ram[0xAFFE] == 0x0F, "BFCLR: %02x, want 0F", ram[0xAFFE]);
+    CHECK(m68k_get_reg(NULL, M68K_REG_D1) == 0x5A, "BFEXTU: D1 = %08x, want 0000005A", m68k_get_reg(NULL, M68K_REG_D1));
+    CHECK(rd16(0xAFFC) == 0x0FF0, "BFSET: %04x, want 0FF0", rd16(0xAFFC));
+    CHECK(rd32(0xAFF0) == 0x1ABCD344, "BFINS: %08x, want 1ABCD344", rd32(0xAFF0));
+}
+
 /* Instruction faults: an extension word at PC+4 on an unmapped page in
  * stage B (FB, a short frame: a kernel takes PC+4), an opcode on one in a
  * long frame with the word's address as the stage B address (Amix's
@@ -1302,6 +1404,9 @@ int main(void)
     test_mmu_page_cross();
     test_mmu_ifault();
     test_mmu_wp_cached();
+    test_mmu_page_frame();
+    test_mmu_berr_logical();
+    test_bf_page_end();
 #else
     test_movem_pd_writes(0);
 #endif

@@ -20,9 +20,11 @@
       looked up inline in m68kcpu.h), emptied whenever translation changes
     - PMOVE (all three formats), PFLUSH/PFLUSHA, PLOAD, PTEST (MMUSR, An)
 
-    Faults (invalid descriptors, write protection) are logged and the
-    access goes through untranslated: no MMU exceptions, so no virtual
-    memory.
+    Faults (invalid descriptors, limits, write protection) raise a bus
+    error with the 68030's frame (short or long, the SSW's stage bits);
+    a bus error the machine raises for a translated access reports its
+    logical address. Built without bus errors (M68K_NO_BUS_ERRORS) they
+    are logged and the access goes through untranslated.
 */
 
 #define MMU_ATC_SIZE        256
@@ -199,6 +201,18 @@ static int pmmu_walking;
  * and the levels walked (I set: no translation), *desc_at the last
  * descriptor's address.
  */
+/* A page descriptor's physical address: bits 31-8, those under the page
+ * size unused (MC68030 9.5.1). NetBSD keeps PG_W (wired, $100) there in its
+ * 8 KB pages' descriptors: added in, every wired kernel page came out 256
+ * bytes on, and a free vm_page's CPU pointer read 0 (2026-12-23: "panic:
+ * lock error" at its first page allocation on the TT).
+ */
+static inline uint pmmu_page_frame(uint tc)
+{
+	uint ps = (tc >> 20) & 0xf;
+	return ps > 8 ? ~((1u << ps) - 1) : 0xffffff00;
+}
+
 static uint pmmu_walk(uint addr, uint fc, int write, int update, uint *status, uint *desc_at)
 {
 	uint tc = m68ki_cpu.mmu_tc;
@@ -234,7 +248,7 @@ static uint pmmu_walk(uint addr, uint fc, int write, int update, uint *status, u
 	{
 		/* the root pointer is a page descriptor: no tables */
 		*status = 0;
-		return (root_aptr & 0xffffff00) + ((addr << is) >> is);
+		return (root_aptr & pmmu_page_frame(tc)) + ((addr << is) >> is);
 	}
 
 	for (int level = -1; level < 4; level++)
@@ -313,7 +327,7 @@ static uint pmmu_walk(uint addr, uint fc, int write, int update, uint *status, u
 			if (d & 0x10)
 				s |= MMUSR_M;
 			*status = s | levels;
-			return (target & 0xffffff00) + (used < 32 ? (addr << used) >> used : 0);
+			return (target & pmmu_page_frame(tc)) + (used < 32 ? (addr << used) >> used : 0);
 		}
 		pmmu_mark(at, d, 0, update);
 		limit_word = d;
@@ -527,8 +541,11 @@ void m68881_mmu_ops(void)
 					pmmu_atc_load(addr, fc, !((modes >> 9) & 1));
 				return;
 			}
-			/* PFLUSH, PFLUSHA (by function code and address as well: all of it) */
-			if (((modes >> 10) & 7) >= 4)
+			/* PFLUSH, PFLUSHA (by function code and address as well: all of
+			 * it); only mode 6 (by address too) has an operand: mode 4's
+			 * EA field is 0, and reading it logged "unexpected mode" for
+			 * NetBSD's TBIAS/TBIAU */
+			if (((modes >> 10) & 7) == 6)
 				(void)pmmu_ea(ea);
 			pmmu_flush();
 			return;

@@ -5381,13 +5381,13 @@ static void m68k_op_bfchg_32_ai(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long ^ mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long ^ mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -5435,13 +5435,13 @@ static void m68k_op_bfchg_32_di(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long ^ mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long ^ mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -5489,13 +5489,13 @@ static void m68k_op_bfchg_32_ix(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long ^ mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long ^ mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -5543,13 +5543,13 @@ static void m68k_op_bfchg_32_aw(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long ^ mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long ^ mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -5597,13 +5597,13 @@ static void m68k_op_bfchg_32_al(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long ^ mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long ^ mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -5688,13 +5688,13 @@ static void m68k_op_bfclr_32_ai(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long & ~mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long & ~mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -5742,13 +5742,13 @@ static void m68k_op_bfclr_32_di(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long & ~mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long & ~mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -5796,13 +5796,13 @@ static void m68k_op_bfclr_32_ix(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long & ~mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long & ~mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -5850,13 +5850,13 @@ static void m68k_op_bfclr_32_aw(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long & ~mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long & ~mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -5904,13 +5904,13 @@ static void m68k_op_bfclr_32_al(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long & ~mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long & ~mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -5985,7 +5985,7 @@ static void m68k_op_bfexts_32_ai(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
@@ -6033,7 +6033,7 @@ static void m68k_op_bfexts_32_di(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
@@ -6081,7 +6081,7 @@ static void m68k_op_bfexts_32_ix(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
@@ -6129,7 +6129,7 @@ static void m68k_op_bfexts_32_aw(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
@@ -6177,7 +6177,7 @@ static void m68k_op_bfexts_32_al(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
@@ -6225,7 +6225,7 @@ static void m68k_op_bfexts_32_pcdi(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
@@ -6273,7 +6273,7 @@ static void m68k_op_bfexts_32_pcix(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
@@ -6355,7 +6355,7 @@ static void m68k_op_bfextu_32_ai(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
 		if((offset+width) > 32)
@@ -6402,7 +6402,7 @@ static void m68k_op_bfextu_32_di(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
 		if((offset+width) > 32)
@@ -6449,7 +6449,7 @@ static void m68k_op_bfextu_32_ix(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
 		if((offset+width) > 32)
@@ -6496,7 +6496,7 @@ static void m68k_op_bfextu_32_aw(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
 		if((offset+width) > 32)
@@ -6543,7 +6543,7 @@ static void m68k_op_bfextu_32_al(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
 		if((offset+width) > 32)
@@ -6590,7 +6590,7 @@ static void m68k_op_bfextu_32_pcdi(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
 		if((offset+width) > 32)
@@ -6637,7 +6637,7 @@ static void m68k_op_bfextu_32_pcix(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<offset);
 
 		if((offset+width) > 32)
@@ -6724,7 +6724,7 @@ static void m68k_op_bfffo_32_ai(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<local_offset);
 
 		if((local_offset+width) > 32)
@@ -6776,7 +6776,7 @@ static void m68k_op_bfffo_32_di(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<local_offset);
 
 		if((local_offset+width) > 32)
@@ -6828,7 +6828,7 @@ static void m68k_op_bfffo_32_ix(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<local_offset);
 
 		if((local_offset+width) > 32)
@@ -6880,7 +6880,7 @@ static void m68k_op_bfffo_32_aw(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<local_offset);
 
 		if((local_offset+width) > 32)
@@ -6932,7 +6932,7 @@ static void m68k_op_bfffo_32_al(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<local_offset);
 
 		if((local_offset+width) > 32)
@@ -6984,7 +6984,7 @@ static void m68k_op_bfffo_32_pcdi(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<local_offset);
 
 		if((local_offset+width) > 32)
@@ -7036,7 +7036,7 @@ static void m68k_op_bfffo_32_pcix(void)
 		}
 		width = ((width-1) & 31) + 1;
 
-		data = m68ki_read_32(ea);
+		data = m68ki_read_bf_32(ea, offset, width);
 		data = MASK_OUT_ABOVE_32(data<<local_offset);
 
 		if((local_offset+width) > 32)
@@ -7143,11 +7143,11 @@ static void m68k_op_bfins_32_ai(void)
 		FLAG_Z = insert_base;
 		insert_long = insert_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, (data_long & ~mask_long) | insert_long);
+		m68ki_write_bf_32(ea, offset, width, (data_long & ~mask_long) | insert_long);
 
 		if((width + offset) > 32)
 		{
@@ -7204,11 +7204,11 @@ static void m68k_op_bfins_32_di(void)
 		FLAG_Z = insert_base;
 		insert_long = insert_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, (data_long & ~mask_long) | insert_long);
+		m68ki_write_bf_32(ea, offset, width, (data_long & ~mask_long) | insert_long);
 
 		if((width + offset) > 32)
 		{
@@ -7265,11 +7265,11 @@ static void m68k_op_bfins_32_ix(void)
 		FLAG_Z = insert_base;
 		insert_long = insert_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, (data_long & ~mask_long) | insert_long);
+		m68ki_write_bf_32(ea, offset, width, (data_long & ~mask_long) | insert_long);
 
 		if((width + offset) > 32)
 		{
@@ -7326,11 +7326,11 @@ static void m68k_op_bfins_32_aw(void)
 		FLAG_Z = insert_base;
 		insert_long = insert_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, (data_long & ~mask_long) | insert_long);
+		m68ki_write_bf_32(ea, offset, width, (data_long & ~mask_long) | insert_long);
 
 		if((width + offset) > 32)
 		{
@@ -7387,11 +7387,11 @@ static void m68k_op_bfins_32_al(void)
 		FLAG_Z = insert_base;
 		insert_long = insert_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, (data_long & ~mask_long) | insert_long);
+		m68ki_write_bf_32(ea, offset, width, (data_long & ~mask_long) | insert_long);
 
 		if((width + offset) > 32)
 		{
@@ -7478,13 +7478,13 @@ static void m68k_op_bfset_32_ai(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long | mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long | mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -7533,13 +7533,13 @@ static void m68k_op_bfset_32_di(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long | mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long | mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -7588,13 +7588,13 @@ static void m68k_op_bfset_32_ix(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long | mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long | mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -7643,13 +7643,13 @@ static void m68k_op_bfset_32_aw(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long | mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long | mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -7698,13 +7698,13 @@ static void m68k_op_bfset_32_al(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = NFLAG_32(data_long << offset);
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 
-		m68ki_write_32(ea, data_long | mask_long);
+		m68ki_write_bf_32(ea, offset, width, data_long | mask_long);
 
 		if((width + offset) > 32)
 		{
@@ -7787,7 +7787,7 @@ static void m68k_op_bftst_32_ai(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = ((data_long & (0x80000000 >> offset))<<offset)>>24;
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
@@ -7838,7 +7838,7 @@ static void m68k_op_bftst_32_di(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = ((data_long & (0x80000000 >> offset))<<offset)>>24;
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
@@ -7889,7 +7889,7 @@ static void m68k_op_bftst_32_ix(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = ((data_long & (0x80000000 >> offset))<<offset)>>24;
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
@@ -7940,7 +7940,7 @@ static void m68k_op_bftst_32_aw(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = ((data_long & (0x80000000 >> offset))<<offset)>>24;
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
@@ -7991,7 +7991,7 @@ static void m68k_op_bftst_32_al(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = ((data_long & (0x80000000 >> offset))<<offset)>>24;
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
@@ -8042,7 +8042,7 @@ static void m68k_op_bftst_32_pcdi(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = ((data_long & (0x80000000 >> offset))<<offset)>>24;
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;
@@ -8093,7 +8093,7 @@ static void m68k_op_bftst_32_pcix(void)
 		mask_base = MASK_OUT_ABOVE_32(0xffffffff << (32 - width));
 		mask_long = mask_base >> offset;
 
-		data_long = m68ki_read_32(ea);
+		data_long = m68ki_read_bf_32(ea, offset, width);
 		FLAG_N = ((data_long & (0x80000000 >> offset))<<offset)>>24;
 		FLAG_Z = data_long & mask_long;
 		FLAG_V = VFLAG_CLEAR;

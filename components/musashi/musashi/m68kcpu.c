@@ -156,6 +156,9 @@ jmp_buf m68ki_aerr_trap;
 #endif /* M68K_EMULATE_ADDRESS_ERROR */
 
 uint    m68ki_aerr_address;
+#if M68K_EMULATE_PMMU
+uint    m68ki_mmu_logical, m68ki_mmu_fc;   /* (m68kcpu.h: the access being translated) */
+#endif
 uint    m68ki_aerr_write_mode;
 uint    m68ki_aerr_fc;
 
@@ -1377,6 +1380,21 @@ void m68k_bus_error(unsigned int address, int write)
 #endif
 	m68ki_aerr_write_mode = write ? MODE_WRITE : MODE_READ;
 	m68ki_aerr_fc = FLAG_S | FUNCTION_CODE_USER_DATA;
+#if M68K_EMULATE_PMMU
+	if (PMMU_ENABLED)
+	{
+		/* The machine has the physical address: the frame gets the logical
+		 * one (the noted page, the offset in it the same) and the access's
+		 * function code (2026-12-23: with the physical one NetBSD's handler
+		 * ran PTEST on it, found no mapping and took a VME probe's bus
+		 * error in badbaddr() for an MMU fault: "panic: MMU fault" at the
+		 * TT's le0)
+		 */
+		uint in_page = ~m68ki_cpu.mmu_page_mask;
+		m68ki_aerr_address = (m68ki_mmu_logical & ~in_page) | (ADDRESS_68K(address) & in_page);
+		m68ki_aerr_fc = m68ki_mmu_fc;
+	}
+#endif
 	pmmu_walking = 0;       /* (a walk the error ended) */
 	m68ki_exception_bus_error();
 #endif

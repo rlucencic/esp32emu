@@ -90,6 +90,10 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 39. `0039` 68040 PFLUSH and PTEST dispatch.
 40. `0040` 68030 MMU fault delivery and return from fault frames.
 41. `0041` data breakpoints after completed data-space reads and writes.
+42. `0042` 68030 MMU: accesses over a page's end, limit violations,
+    PC-relative and instruction faults' frames, the ATC's WP and S (Amix).
+43. `0043` 68030 MMU: page descriptors' unused address bits, bus errors at
+    the logical address, bit fields' bytes, PFLUSH's operand (NetBSD).
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -522,8 +526,15 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
   termination, indirect descriptors, U and M written back, a direct-mapped
   ATC of 256 pages; PMOVE (all three formats, FD respected: TC, SRP and CRP
   flush the ATC without it, TT0/TT1 never do), PFLUSH, PLOAD (fills the
-  ATC), PTEST (MMUSR, An). Faults are logged and the access goes through
-  untranslated: no MMU exceptions, so no virtual memory. Accesses pass
+  ATC), PTEST (MMUSR, An). Faults raise bus errors with the 68030's
+  frames (format $A, or $B for an instruction fault's later stages; patch
+  0040, then 0042: the SSW's stage bits, DF for PC-relative operands, a
+  table walk stopped at a limit, page-crossing accesses split per page,
+  the ATC's WP and S kept beside M); a bus error the machine raises for a
+  translated access reports the logical address and function code, and a
+  page descriptor's address bits under the page size are ignored (0043).
+  Built without bus errors the faults are logged and the access goes
+  through untranslated. Accesses pass
   their function code and direction (`pmmu_translate_addr(addr, fc,
   write)`), a reset turns translation off. **The instructions after a
   PMOVE that changes translation keep the old mapping** up to the end of
@@ -531,6 +542,12 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
   PMOVEs keeps the first mapping): Apple's ROMs switch with `pmove
   (a3),tc; jmp (a5)`, where the `jmp` was fetched before and its address
   means something else under the new tables.
+- Bit fields in memory (`m68k_in.c`'s eight BFxxx handlers, regenerated,
+  2026-12-23, patch 0043): the first four bytes of a field are read and
+  written only as far as it reaches (`m68ki_read_bf_32()`,
+  `m68ki_write_bf_32()` in `m68kcpu.h`); a whole long ran past a field at
+  a page's last byte into the next page, and NetBSD's `child_return`
+  (BFCLR on its kernel stack's last word) faulted at every fork.
 - The disassembler's opcode table (`m68kdasm.c`, 256 KB) is allocated
   when it's first used instead of being static: the firmware disassembles
   for the debugger only, and 256 KB of static RAM doesn't fit next to the
