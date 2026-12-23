@@ -1,0 +1,160 @@
+From 4dca01638686db81edca1128e03a6619e5b42edb Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Wed, 23 Dec 2026 13:36:12 +0100
+Subject: [PATCH] 68030 long fault frames for reads; usernet follows the
+ guest's network
+
+For Atari System V (UniSoft 1.1-06) on sdltt's TT:
+
+Musashi: a 68030 data read's bus error stacks the long frame (format
+$B), as the chip does: the short one ($A) only for a fault on an
+instruction's last write. RTE from a format $B frame whose handler
+cleared DF (SSW bit 8) with a read's RW completes that read with the
+data input buffer (frame+$2C): the next read of the same address by
+the same instruction takes it, once (m68ki_read_completed(), the read
+hooks under PMMU_ENABLED; m68k_in.c's RTE, generated/m68kops.c
+regenerated: only RTE changed). UniSoft's kernel answers a user read
+of page 0 with 0 that way, and inetd (inetd.conf's blank second line)
+and in.telnetd (a pty's name) read NULL: both died of SIGSEGV until
+now. test_mmu_faults' first fault now expects $B008;
+test_mmu_read_completed() (a handler that clears DF and puts a value
+in the buffer) loops on the fault with the old code. Every
+configuration passes. README: entry 44.
+
+usernet: usernet_config_t.follow_guest moves the NAT's /24 to a guest
+that turns out to use another one (its first unicast ARP or IP from an
+ordinary host address): the gateway .2, DNS .3 there. System V's image
+is set up for Hatari's 10.0.2.15 with 10.0.2.2. usernet_stats_t.net
+says which network is in use. test_follow() (4 checks, 3 fail with it
+off); 310 checks.
+
+matrix.json: esp32ste at its System V network and monitor commit.
+Build matrix (all, the working tree): 52 of 55, every board build and
+variant; the three failures are the host tests that need Linux
+(esp32ami's JIT build, esp32sun's and esp32sgi's clang path). sdlemu's
+st, mac, mac2, mac3, ami, a3000, a4000, tt and falcon smoke tests pass;
+Amix 2.03 and NetBSD 6.1.4 still boot to their logins.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68k_in.c | 15 +++++++++++++++
+ m68kcpu.c |  1 +
+ m68kcpu.h | 32 ++++++++++++++++++++++++++++++++
+ 3 files changed, 48 insertions(+)
+
+diff --git a/m68k_in.c b/m68k_in.c
+index ac2f25c..0aa9557 100644
+--- a/m68k_in.c
++++ b/m68k_in.c
+@@ -9490,6 +9490,21 @@ rte_loop:
+ 				CPU_RUN_MODE = RUN_MODE_NORMAL;
+ 				return;
+ 			case 0xB: /* Long bus cycle fault (46 words: 4 header + 42 body) */
++#if M68K_EMULATE_PMMU
++			{
++				/* DF cleared by the handler on a data read: it completed the
++				 * read itself, the data input buffer the value (MC68030
++				 * 8.2.3); the instruction restarts and takes it there */
++				uint ssw = m68ki_read_16(REG_A[7] + 0x0a);
++				if (!(ssw & 0xc100) && (ssw & 0x0040))
++				{
++					m68ki_completed = 1;
++					m68ki_completed_addr = m68ki_read_32(REG_A[7] + 0x10);
++					m68ki_completed_data = m68ki_read_32(REG_A[7] + 0x2c);
++					m68ki_completed_pc = m68ki_read_32(REG_A[7] + 2);
++				}
++			}
++#endif
+ 				new_sr = m68ki_pull_16();
+ 				new_pc = m68ki_pull_32();
+ 				m68ki_fake_pull_16();	/* format word */
+diff --git a/m68kcpu.c b/m68kcpu.c
+index 3b79cb5..ed39886 100644
+--- a/m68kcpu.c
++++ b/m68kcpu.c
+@@ -158,6 +158,7 @@ jmp_buf m68ki_aerr_trap;
+ uint    m68ki_aerr_address;
+ #if M68K_EMULATE_PMMU
+ uint    m68ki_mmu_logical, m68ki_mmu_fc;   /* (m68kcpu.h: the access being translated) */
++uint    m68ki_completed, m68ki_completed_addr, m68ki_completed_pc, m68ki_completed_data;
+ #endif
+ uint    m68ki_aerr_write_mode;
+ uint    m68ki_aerr_fc;
+diff --git a/m68kcpu.h b/m68kcpu.h
+index b664495..844b57c 100644
+--- a/m68kcpu.h
++++ b/m68kcpu.h
+@@ -1329,6 +1329,19 @@ extern uint pmmu_translate_addr(uint addr, uint fc, int write);
+  * logical address and function code, as the 68030 does
+  */
+ extern uint m68ki_mmu_logical, m68ki_mmu_fc;
++/* A data read a fault handler completed (RTE from a long frame with DF
++ * cleared): the restarted instruction at m68ki_completed_pc reads
++ * m68ki_completed_addr from the frame's data input buffer, not the bus */
++extern uint m68ki_completed, m68ki_completed_addr, m68ki_completed_pc, m68ki_completed_data;
++static inline int m68ki_read_completed(uint address)
++{
++	if (m68ki_completed && address == m68ki_completed_addr && REG_PPC == m68ki_completed_pc)
++	{
++		m68ki_completed = 0;
++		return 1;
++	}
++	return 0;
++}
+ 
+ /* The MMU's fast path: a page this function code read or wrote lately */
+ static inline uint pmmu_translate(uint addr, uint fc, int write)
+@@ -1539,7 +1552,11 @@ static inline uint m68ki_read_8_fc(uint address, uint fc)
+ 
+ #if M68K_EMULATE_PMMU
+ 	if (PMMU_ENABLED)
++	{
++		if (m68ki_completed && m68ki_read_completed(address))
++			return m68ki_completed_data & 0xff;
+ 	    address = pmmu_translate(address, fc, 0);
++	}
+ #endif
+ 
+ #if M68K_FETCH_READS
+@@ -1585,6 +1602,8 @@ static inline uint m68ki_read_16_fc(uint address, uint fc)
+ #if M68K_EMULATE_PMMU
+ 	if (PMMU_ENABLED)
+ 	{
++		if (m68ki_completed && m68ki_read_completed(address))
++			return m68ki_completed_data & 0xffff;
+ 		if (M68KI_PAGE_CROSSED(address, 2))
+ 			return m68ki_read_split(address, fc, 2);
+ 	    address = pmmu_translate(address, fc, 0);
+@@ -1612,6 +1631,8 @@ static inline uint m68ki_read_32_fc(uint address, uint fc)
+ #if M68K_EMULATE_PMMU
+ 	if (PMMU_ENABLED)
+ 	{
++		if (m68ki_completed && m68ki_read_completed(address))
++			return m68ki_completed_data;
+ 		if (M68KI_PAGE_CROSSED(address, 4))
+ 			return m68ki_read_split(address, fc, 4);
+ 	    address = pmmu_translate(address, fc, 0);
+@@ -2634,9 +2655,20 @@ static inline void m68ki_exception_bus_error(void)
+ 
+ 	if(CPU_TYPE_IS_020_PLUS(CPU_TYPE))
+ 	{
++		/* The long frame for an instruction fault past PC+4 (its stage B
++		 * address the word's) and for a data read (stage B PC+4); the short
++		 * one for PC+2's and PC+4's words and for writes, an instruction's
++		 * last bus cycle. A 68030 takes the short frame only for a fault at
++		 * an instruction's end: a read's frame is long, and UniSoft's System
++		 * V completes a user read of page 0 through it (the data input
++		 * buffer, DF cleared: below and RTE), its stock inetd and telnetd
++		 * reading NULL (2026-12-23; every data fault was short)
++		 */
+ 		uint off = m68ki_aerr_address - REG_PPC;
+ 		if (m68ki_ifault() && off != 2 && off != 4)
+ 			m68ki_stack_frame_1011(sr, EXCEPTION_BUS_ERROR, REG_PPC, m68ki_aerr_address);
++		else if (!m68ki_ifault() && m68ki_aerr_write_mode == MODE_READ)
++			m68ki_stack_frame_1011(sr, EXCEPTION_BUS_ERROR, REG_PPC, REG_PPC + 4);
+ 		else
+ 			m68ki_stack_frame_1010(sr, EXCEPTION_BUS_ERROR, REG_PPC);
+ 	}
+-- 
+2.54.0 (Apple Git-157)
+
