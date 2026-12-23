@@ -472,9 +472,15 @@ typedef uint32 uint64;
 #define m68k_read_immediate_16(A) m68ki_read_program_16(A)
 #define m68k_read_immediate_32(A) m68ki_read_program_32(A)
 
-#define m68k_read_pcrelative_8(A) m68ki_read_program_8(A)
-#define m68k_read_pcrelative_16(A) m68ki_read_program_16(A)
-#define m68k_read_pcrelative_32(A) m68ki_read_program_32(A)
+/* PC-relative operands: in program space, but data cycles: a bus error on
+ * one is the 020/030 frame's DF (a data fault, its address the operand's),
+ * not an instruction fetch's FC (m68ki_pcrel_read). Amix's page fault
+ * handler took one for a fetch, paged the instruction's own page in again
+ * and returned to the same fault forever (sdlami's A3000, 2026-12-22)
+ */
+#define m68k_read_pcrelative_8(A) m68ki_read_pcrel_program(A, 1)
+#define m68k_read_pcrelative_16(A) m68ki_read_pcrel_program(A, 2)
+#define m68k_read_pcrelative_32(A) m68ki_read_pcrel_program(A, 4)
 #endif /* M68K_SEPARATE_READS */
 
 /* Opcode fetch; a host may map this to a faster aligned-only path */
@@ -1537,6 +1543,28 @@ static inline uint m68ki_read_8_fc(uint address, uint fc)
 		m68k_dbg_access(logical, 1, false);
 	return result;
 }
+
+#if M68K_EMULATE_PMMU
+/* A 16- or 32-bit access over an MMU page's end: each page through its own
+ * translation, as the 68030 splits it into bus cycles (words from an even
+ * address, bytes from an odd one). One translation for all of it took the
+ * rest from the page after the first one's frame: Amix's libc, 2 KB pages,
+ * read a 32-bit displacement that began two bytes before a page's end
+ * from the wrong page. Out of line: it is rare.
+ */
+#define M68KI_PAGE_CROSSED(A, N) (((A) ^ ((A) + (N) - 1)) & m68ki_cpu.mmu_page_mask)
+static __attribute__((noinline, unused)) uint m68ki_read_split(uint address, uint fc, int bytes)
+{
+	uint v = 0;
+	if (!(address & 1))
+		for (int i = 0; i < bytes; i += 2)
+			v = (v << 16) | m68ki_read_16_fc(address + i, fc);
+	else
+		for (int i = 0; i < bytes; i++)
+			v = (v << 8) | m68ki_read_8_fc(address + i, fc);
+	return v;
+}
+#endif
 static inline uint m68ki_read_16_fc(uint address, uint fc)
 {
 	(void)fc;
@@ -1548,7 +1576,11 @@ static inline uint m68ki_read_16_fc(uint address, uint fc)
 
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
+	{
+		if (M68KI_PAGE_CROSSED(address, 2))
+			return m68ki_read_split(address, fc, 2);
 	    address = pmmu_translate(address, fc, 0);
+	}
 #endif
 
 #if M68K_FETCH_READS
@@ -1571,7 +1603,11 @@ static inline uint m68ki_read_32_fc(uint address, uint fc)
 
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
+	{
+		if (M68KI_PAGE_CROSSED(address, 4))
+			return m68ki_read_split(address, fc, 4);
 	    address = pmmu_translate(address, fc, 0);
+	}
 #endif
 
 #if M68K_FETCH_READS
@@ -1583,6 +1619,17 @@ static inline uint m68ki_read_32_fc(uint address, uint fc)
 		m68k_dbg_access(logical, 4, false);
 	return result;
 }
+
+#if !M68K_SEPARATE_READS
+extern int m68ki_pcrel_read;   /* (set during a PC-relative operand's read) */
+static inline uint m68ki_read_pcrel_program(uint a, int size)
+{
+	m68ki_pcrel_read = 1;
+	uint v = size == 1 ? m68ki_read_program_8(a) : size == 2 ? m68ki_read_program_16(a) : m68ki_read_program_32(a);
+	m68ki_pcrel_read = 0;
+	return v;
+}
+#endif
 
 static inline void m68ki_write_8_fc(uint address, uint fc, uint value)
 {
@@ -1603,6 +1650,20 @@ static inline void m68ki_write_8_fc(uint address, uint fc, uint value)
 	if ((fc & 3) == FUNCTION_CODE_USER_DATA)
 		m68k_dbg_access(logical, 1, true);
 }
+
+#if M68K_EMULATE_PMMU
+static inline void m68ki_write_16_fc(uint address, uint fc, uint value);
+/* (as m68ki_read_split(): the parts in address order) */
+static __attribute__((noinline, unused)) void m68ki_write_split(uint address, uint fc, uint value, int bytes)
+{
+	if (!(address & 1))
+		for (int i = 0; i < bytes; i += 2)
+			m68ki_write_16_fc(address + i, fc, (value >> ((bytes - 2 - i) * 8)) & 0xffff);
+	else
+		for (int i = 0; i < bytes; i++)
+			m68ki_write_8_fc(address + i, fc, (value >> ((bytes - 1 - i) * 8)) & 0xff);
+}
+#endif
 static inline void m68ki_write_16_fc(uint address, uint fc, uint value)
 {
 	(void)fc;
@@ -1615,7 +1676,14 @@ static inline void m68ki_write_16_fc(uint address, uint fc, uint value)
 
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
+	{
+		if (M68KI_PAGE_CROSSED(address, 2))
+		{
+			m68ki_write_split(address, fc, value, 2);
+			return;
+		}
 	    address = pmmu_translate(address, fc, 1);
+	}
 #endif
 
 	m68k_write_memory_16(ADDRESS_68K(address), value);
@@ -1634,7 +1702,14 @@ static inline void m68ki_write_32_fc(uint address, uint fc, uint value)
 
 #if M68K_EMULATE_PMMU
 	if (PMMU_ENABLED)
+	{
+		if (M68KI_PAGE_CROSSED(address, 4))
+		{
+			m68ki_write_split(address, fc, value, 4);
+			return;
+		}
 	    address = pmmu_translate(address, fc, 1);
+	}
 #endif
 
 	m68k_write_memory_32(ADDRESS_68K(address), value);
@@ -2182,6 +2257,40 @@ static inline void m68ki_stack_frame_1000(uint pc, uint sr, uint vector)
 	m68ki_push_16(sr);
 }
 
+/* A bus error during a PC-relative operand's read (a data cycle) */
+static inline int m68ki_pcrel_fault(void)
+{
+#if !M68K_SEPARATE_READS
+	return m68ki_pcrel_read;
+#else
+	return 0;
+#endif
+}
+
+/* A bus error's instruction fault: the word's place after the PC */
+static inline int m68ki_ifault(void)
+{
+	return (m68ki_aerr_fc & 3) == FUNCTION_CODE_USER_PROGRAM && !m68ki_pcrel_fault();
+}
+
+/* The bus error frames' special status word (MC68030 §8.2.1): FC and RC
+ * (bit 15, 13) for an instruction fault in stage C, the word at PC+2; FB
+ * and RB (14, 12) for one in stage B (PC+4 in a short frame, the stage B
+ * address in a long one); DF (8) for a data fault; RW (6), FC2-0. A
+ * kernel finds an instruction fault's address from them and the frame:
+ * Amix's get_fault() PC+2 for FC, PC+4 for FB. (Every one was FC until
+ * 2026-12-23: an extension word at PC+4 on the next page, unmapped, sent
+ * Amix to page in PC+2's page, there already, and the fetch faulted again
+ * forever: its fsck and adb hung.)
+ */
+static inline uint m68ki_bus_ssw(void)
+{
+	uint ssw = ((m68ki_aerr_write_mode == MODE_READ) ? 0x0040u : 0u) | (m68ki_aerr_fc & 7u);
+	if (!m68ki_ifault())
+		return ssw | 0x0100u;
+	return ssw | ((m68ki_aerr_address - REG_PPC == 2) ? 0xA000u : 0x5000u);
+}
+
 /* Format A stack frame (short bus fault).
  * This is used only by 68020 for bus fault and address error
  * if the error happens at an instruction boundary.
@@ -2213,13 +2322,8 @@ static inline void m68ki_stack_frame_1010(uint sr, uint vector, uint pc)
 	/* INSTRUCTION PIPE STAGE C */
 	m68ki_push_16(0);
 
-	/* SPECIAL STATUS REGISTER (MC68030 §8.2.1): FC(15) or DF(8), RW(6), FC2-0(2:0) */
-	{
-		uint ssw = (((m68ki_aerr_fc & 3) == FUNCTION_CODE_USER_PROGRAM) ? 0x8000u : 0x0100u)
-			| ((m68ki_aerr_write_mode == MODE_READ) ? 0x0040u : 0u)
-			| (m68ki_aerr_fc & 7u);
-		m68ki_push_16(ssw);
-	}
+	/* SPECIAL STATUS REGISTER */
+	m68ki_push_16(m68ki_bus_ssw());
 
 	/* INTERNAL REGISTER */
 	m68ki_push_16(0);
@@ -2234,12 +2338,12 @@ static inline void m68ki_stack_frame_1010(uint sr, uint vector, uint pc)
 	m68ki_push_16(sr);
 }
 
-/* Format B stack frame (long bus fault).
- * This is used only by 68020 for bus fault and address error
- * if the error happens during instruction execution.
- * PC stacked is address of instruction in progress.
+/* Format B stack frame (long bus fault): an instruction fault neither at
+ * PC+2 nor at PC+4 (its opcode, a later extension word), the word's
+ * address in the stage B address field (FB). PC stacked is the address
+ * of the instruction in progress.
  */
-static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
+static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc, uint stage_b)
 {
 	/* INTERNAL REGISTERS (18 words) */
 	m68ki_push_32(0);
@@ -2266,7 +2370,7 @@ static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
 	m68ki_push_32(0);
 
 	/* STAGE B ADDRESS (2 words) */
-	m68ki_push_32(0);
+	m68ki_push_32(stage_b);
 
 	/* INTERNAL REGISTER (4 words) */
 	m68ki_push_32(0);
@@ -2290,13 +2394,8 @@ static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
 	/* INSTRUCTION PIPE STAGE C */
 	m68ki_push_16(0);
 
-	/* SPECIAL STATUS REGISTER (MC68030 §8.2.1): FC(15) or DF(8), RW(6), FC2-0(2:0) */
-	{
-		uint ssw = (((m68ki_aerr_fc & 3) == FUNCTION_CODE_USER_PROGRAM) ? 0x8000u : 0x0100u)
-			| ((m68ki_aerr_write_mode == MODE_READ) ? 0x0040u : 0u)
-			| (m68ki_aerr_fc & 7u);
-		m68ki_push_16(ssw);
-	}
+	/* SPECIAL STATUS REGISTER */
+	m68ki_push_16(m68ki_bus_ssw());
 
 	/* INTERNAL REGISTER */
 	m68ki_push_16(0);
@@ -2488,9 +2587,18 @@ static inline void m68ki_exception_bus_error(void)
 	uint sr = m68ki_init_exception();
 
 	if(CPU_TYPE_IS_020_PLUS(CPU_TYPE))
-		m68ki_stack_frame_1010(sr, EXCEPTION_BUS_ERROR, REG_PPC);
+	{
+		uint off = m68ki_aerr_address - REG_PPC;
+		if (m68ki_ifault() && off != 2 && off != 4)
+			m68ki_stack_frame_1011(sr, EXCEPTION_BUS_ERROR, REG_PPC, m68ki_aerr_address);
+		else
+			m68ki_stack_frame_1010(sr, EXCEPTION_BUS_ERROR, REG_PPC);
+	}
 	else
 		m68ki_stack_frame_1000(REG_PPC, sr, EXCEPTION_BUS_ERROR);
+#if !M68K_SEPARATE_READS
+	m68ki_pcrel_read = 0;           /* (the read the error ended) */
+#endif
 
 	m68ki_jump_vector(EXCEPTION_BUS_ERROR);
 

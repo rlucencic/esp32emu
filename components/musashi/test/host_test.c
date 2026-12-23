@@ -1085,6 +1085,185 @@ static void test_mmu_faults(void)
           m68k_get_reg(NULL, M68K_REG_D0));
     CHECK(rd32(0x7000) == 0xDEADBEEF, "restarted write [$7000] = %08x, want DEADBEEF", rd32(0x7000));
 }
+
+/* A long over a page's end: each page through its own translation, the
+ * frame after the first page's never touched (Amix's libc read a 32-bit
+ * displacement two bytes before a 2 KB page's end from the wrong frame)
+ */
+static void test_mmu_page_cross(void)
+{
+    memset(ram, 0, sizeof(ram));
+    wr32(0x0000, 0x00003000);       /* initial SSP */
+    wr32(0x0004, 0x00001000);       /* initial PC */
+    wr32(0x0008, 0x00002000);       /* vector 2: bus error */
+    wr16(0x2000, 0x4E72);           /* $2000: STOP #$2700 (no fault expected) */
+    wr16(0x2002, 0x2700);
+    wr32(0x3F00, 0x80000002);       /* CRP: short table at $4000 */
+    wr32(0x3F04, 0x00004000);
+    wr32(0x3F08, 0x80CC8000);       /* TC: 4 KB pages */
+    for (unsigned p = 0; p < 8; p++) {
+        wr32(0x4000 + p * 4, (p << 12) | 1);    /* pages 0-7 as they are */
+    }
+    wr32(0x4000 + 0x8 * 4, 0xA001);             /* data: $8000 at $A000, $9000 at $C000 */
+    wr32(0x4000 + 0x9 * 4, 0xC001);
+    wr32(0x4000 + 0xA * 4, 0xD001);             /* code: $A000 at $D000, $B000 at $F000 */
+    wr32(0x4000 + 0xB * 4, 0xF001);
+    wr32(0xAFFC, 0x11112222);
+    wr32(0xB000, 0xBBBBBBBB);                   /* (the frames after the first pages') */
+    wr32(0xE000, 0xEEEEEEEE);
+    wr32(0xC000, 0x33334444);
+    wr16(0xDFFC, 0x263C);                       /* $AFFC: MOVE.L #$12345678, D3 */
+    wr16(0xDFFE, 0x1234);
+    wr16(0xF000, 0x5678);
+    wr16(0xF002, 0x4E72);                       /* $B002: STOP #$2700 */
+    wr16(0xF004, 0x2700);
+    static const unsigned short prog[] = {
+        0xF038, 0x4C00, 0x3F00,                 /* PMOVE ($3F00).W, CRP */
+        0xF038, 0x4000, 0x3F08,                 /* PMOVE ($3F08).W, TC */
+        0x2039, 0x0000, 0x8FFE,                 /* MOVE.L ($8FFE).L, D0 */
+        0x2239, 0x0000, 0x8FFF,                 /* MOVE.L ($8FFF).L, D1 */
+        0x243C, 0x5566, 0x7788,                 /* MOVE.L #$55667788, D2 */
+        0x23C2, 0x0000, 0x8FFE,                 /* MOVE.L D2, ($8FFE).L */
+        0x4EF9, 0x0000, 0xAFFC                  /* JMP ($AFFC).L */
+    };
+    for (unsigned i = 0; i < sizeof(prog) / 2; i++) {
+        wr16(0x1000 + i * 2, prog[i]);
+    }
+    m68k_pulse_reset();
+    m68k_execute(10000);
+    CHECK(m68k_get_reg(NULL, M68K_REG_PC) == 0xB006, "page cross: PC = %08x, want 0000B006 (no fault)",
+          m68k_get_reg(NULL, M68K_REG_PC));
+    CHECK(m68k_get_reg(NULL, M68K_REG_D0) == 0x22223333, "page cross: even read %08x, want 22223333",
+          m68k_get_reg(NULL, M68K_REG_D0));
+    CHECK(m68k_get_reg(NULL, M68K_REG_D1) == 0x22333344, "page cross: odd read %08x, want 22333344",
+          m68k_get_reg(NULL, M68K_REG_D1));
+    CHECK(rd32(0xAFFC) == 0x11115566 && rd16(0xC000) == 0x7788 && rd32(0xB000) == 0xBBBBBBBB,
+          "page cross: write %08x %04x %08x, want 11115566 7788 BBBBBBBB", rd32(0xAFFC), rd16(0xC000), rd32(0xB000));
+    CHECK(m68k_get_reg(NULL, M68K_REG_D3) == 0x12345678, "page cross: immediate %08x, want 12345678",
+          m68k_get_reg(NULL, M68K_REG_D3));
+}
+
+/* Instruction faults: an extension word at PC+4 on an unmapped page in
+ * stage B (FB, a short frame: a kernel takes PC+4), an opcode on one in a
+ * long frame with the word's address as the stage B address (Amix's
+ * get_fault(); with FC for both it paged in PC+2's page and looped)
+ */
+/* A write-protected page the ATC holds from a read: dirty (M) from before,
+ * then write protected (Amix's fork, for copy-on-write), read, and written:
+ * the write faults (the ATC took M for writable and let it through)
+ */
+static void test_mmu_wp_cached(void)
+{
+    memset(ram, 0, sizeof(ram));
+    wr32(0x0000, 0x00003000);       /* initial SSP */
+    wr32(0x0004, 0x00001000);       /* initial PC */
+    wr32(0x0008, 0x00002000);       /* vector 2: bus error */
+    wr32(0x3F00, 0x80000002);       /* CRP: short table at $4000 */
+    wr32(0x3F04, 0x00004000);
+    wr32(0x3F08, 0x80CC8000);       /* TC: 4 KB pages */
+    for (unsigned p = 0; p < 8; p++) {
+        wr32(0x4000 + p * 4, (p << 12) | 1);
+    }
+    static const unsigned short prog[] = {
+        0xF038, 0x4C00, 0x3F00,                 /* PMOVE ($3F00).W, CRP */
+        0xF038, 0x4000, 0x3F08,                 /* PMOVE ($3F08).W, TC */
+        0x21FC, 0x0000, 0x0001, 0x7000,         /* MOVE.L #1, ($7000).W: M set */
+        0x21FC, 0x0000, 0x701D, 0x401C,         /* MOVE.L #$701D, ($401C).W: + WP, U and M kept */
+        0xF000, 0x2400,                         /* PFLUSHA */
+        0x2238, 0x7000,                         /* MOVE.L ($7000).W, D1: cached */
+        0x21FC, 0x0000, 0x0002, 0x7000,         /* MOVE.L #2, ($7000).W: faults */
+        0x4E72, 0x2700                          /* STOP #$2700 */
+    };
+    for (unsigned i = 0; i < sizeof(prog) / 2; i++) {
+        wr16(0x1000 + i * 2, prog[i]);
+    }
+    static const unsigned short handler[] = {
+        0x52B8, 0x5100,                         /* ADDQ.L #1, ($5100).W */
+        0x21EF, 0x0010, 0x5104,                 /* MOVE.L 16(SP), ($5104).W (fault address) */
+        0x31EF, 0x000A, 0x5108,                 /* MOVE.W 10(SP), ($5108).W (SSW) */
+        0x21FC, 0x0000, 0x7019, 0x401C,         /* MOVE.L #$7019, ($401C).W: WP off */
+        0xF000, 0x2400,                         /* PFLUSHA */
+        0x4E73                                  /* RTE */
+    };
+    for (unsigned i = 0; i < sizeof(handler) / 2; i++) {
+        wr16(0x2000 + i * 2, handler[i]);
+    }
+    m68k_pulse_reset();
+    m68k_execute(10000);
+    CHECK(rd32(0x5100) == 1 && rd32(0x5104) == 0x7000 && rd16(0x5108) == 0x0105,
+          "cached WP: %u faults, address %08x, SSW %04x, want 1 00007000 0105", rd32(0x5100), rd32(0x5104),
+          rd16(0x5108));
+    CHECK(rd32(0x7000) == 2 && m68k_get_reg(NULL, M68K_REG_D1) == 1, "cached WP: [$7000] %08x D1 %08x, want 2 1",
+          rd32(0x7000), m68k_get_reg(NULL, M68K_REG_D1));
+}
+
+static void test_mmu_ifault(void)
+{
+    memset(ram, 0, sizeof(ram));
+    wr32(0x0000, 0x00003000);       /* initial SSP */
+    wr32(0x0004, 0x00001000);       /* initial PC */
+    wr32(0x0008, 0x00002000);       /* vector 2: bus error */
+    wr32(0x3F00, 0x80000002);       /* CRP: short table at $4000 */
+    wr32(0x3F04, 0x00004000);
+    wr32(0x3F08, 0x80CC8000);       /* TC: 4 KB pages */
+    for (unsigned p = 0; p < 0xB; p++) {
+        wr32(0x4000 + p * 4, (p << 12) | 1);    /* pages 0-$A as they are; $B and $C unmapped */
+    }
+    wr16(0xAFFC, 0x263C);           /* $AFFC: MOVE.L #$12345678, D3 (its low word on page $B) */
+    wr16(0xAFFE, 0x1234);
+    wr16(0xB000, 0x5678);
+    wr16(0xB002, 0x4EF9);           /* $B002: JMP ($C000).L */
+    wr32(0xB004, 0x0000C000);
+    wr16(0xC000, 0x4E72);           /* $C000: STOP #$2700 */
+    wr16(0xC002, 0x2700);
+    static const unsigned short prog[] = {
+        0xF038, 0x4C00, 0x3F00,                 /* PMOVE ($3F00).W, CRP */
+        0xF038, 0x4000, 0x3F08,                 /* PMOVE ($3F08).W, TC */
+        0x4EF9, 0x0000, 0xAFFC                  /* JMP ($AFFC).L */
+    };
+    for (unsigned i = 0; i < sizeof(prog) / 2; i++) {
+        wr16(0x1000 + i * 2, prog[i]);
+    }
+    /* Bus error handler at $2000: logs the format, SSW, PC and the long
+     * frame's stage B address (16 bytes at $5000 + n*16), maps page $B at
+     * the first fault and $C at the second, PFLUSHA, RTE
+     */
+    static const unsigned short handler[] = {
+        0x48E7, 0xC080,                         /* MOVEM.L D0-D1/A0, -(SP) (+12 bytes) */
+        0x2038, 0x5100,                         /* MOVE.L ($5100).W, D0 */
+        0x2200,                                 /* MOVE.L D0, D1 */
+        0xE989,                                 /* LSL.L #4, D1 */
+        0x41F8, 0x5000,                         /* LEA ($5000).W, A0 */
+        0xD1C1,                                 /* ADDA.L D1, A0 */
+        0x30EF, 0x0012,                         /* MOVE.W 18(SP), (A0)+ (format/vector) */
+        0x30EF, 0x0016,                         /* MOVE.W 22(SP), (A0)+ (SSW) */
+        0x20EF, 0x000E,                         /* MOVE.L 14(SP), (A0)+ (PC) */
+        0x20EF, 0x0030,                         /* MOVE.L 48(SP), (A0)+ (stage B address: $24 + 12) */
+        0x52B8, 0x5100,                         /* ADDQ.L #1, ($5100).W */
+        0x0CB8, 0x0000, 0x0002, 0x5100,         /* CMPI.L #2, ($5100).W */
+        0x6608,                                 /* BNE.S +8 */
+        0x21FC, 0x0000, 0xC001, 0x4030,         /* MOVE.L #$C001, ($4030).W */
+        0x21FC, 0x0000, 0xB001, 0x402C,         /* MOVE.L #$B001, ($402C).W */
+        0xF000, 0x2400,                         /* PFLUSHA */
+        0x4CDF, 0x0103,                         /* MOVEM.L (SP)+, D0-D1/A0 */
+        0x4E73                                  /* RTE */
+    };
+    for (unsigned i = 0; i < sizeof(handler) / 2; i++) {
+        wr16(0x2000 + i * 2, handler[i]);
+    }
+    m68k_pulse_reset();
+    m68k_execute(10000);
+    CHECK(rd32(0x5100) == 2, "ifault: %u faults, want 2", rd32(0x5100));
+    CHECK(rd16(0x5000) == 0xA008 && rd16(0x5002) == 0x5046 && rd32(0x5004) == 0xAFFC,
+          "ifault 1: format %04x SSW %04x PC %08x, want A008 5046 (FB RB) 0000AFFC", rd16(0x5000), rd16(0x5002),
+          rd32(0x5004));
+    CHECK(rd16(0x5010) == 0xB008 && rd16(0x5012) == 0x5046 && rd32(0x5014) == 0xC000 && rd32(0x5018) == 0xC000,
+          "ifault 2: format %04x SSW %04x PC %08x stage B %08x, want B008 5046 0000C000 0000C000", rd16(0x5010),
+          rd16(0x5012), rd32(0x5014), rd32(0x5018));
+    CHECK(m68k_get_reg(NULL, M68K_REG_D3) == 0x12345678 && m68k_get_reg(NULL, M68K_REG_PC) == 0xC004,
+          "ifault: restarted D3 %08x PC %08x, want 12345678 0000C004", m68k_get_reg(NULL, M68K_REG_D3),
+          m68k_get_reg(NULL, M68K_REG_PC));
+}
 #endif
 
 static int done(void)
@@ -1120,6 +1299,9 @@ int main(void)
 #ifdef M68K_68030
     test_movem_pd_writes(1);
     test_mmu_faults();
+    test_mmu_page_cross();
+    test_mmu_ifault();
+    test_mmu_wp_cached();
 #else
     test_movem_pd_writes(0);
 #endif

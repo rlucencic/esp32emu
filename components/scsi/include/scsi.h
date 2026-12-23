@@ -3,9 +3,12 @@
 /*
  * SCSI targets for the machines' host adapters: a direct-access disk, a
  * CD-ROM and a removable direct-access drive (the SCSI floppies of SGI's
- * workstations), on raw images through the machine's callbacks. Platform
- * independent; one scsi_target_t a SCSI ID. Written from the SCSI-2
- * standard (X3.131-1994): the command set, sense data, mode pages.
+ * workstations) on raw images, and a sequential-access tape drive on a
+ * SIMH .tap image (the Amiga 3000's A3070, for Amix's installation tape:
+ * 512-byte blocks and filemarks, never written), all through the
+ * machine's callbacks. Platform independent; one scsi_target_t a SCSI ID.
+ * Written from the SCSI-2 standard (X3.131-1994): the command set, sense
+ * data, mode pages.
  *
  * The adapter (the Sun's NCR 53C90, the SGI's WD33C93A, ...) owns the bus
  * phases' signals and timing; it talks to a target a transaction at a time:
@@ -37,6 +40,7 @@ typedef enum {
     SCSI_DISK,              /* direct access, fixed */
     SCSI_CDROM,             /* CD-ROM: read only, removable, READ TOC */
     SCSI_REMOVABLE,         /* direct access, removable (a SCSI floppy drive) */
+    SCSI_TAPE,              /* sequential access (a QIC cartridge drive): a SIMH .tap image */
 } scsi_type_t;
 
 typedef enum {
@@ -62,6 +66,7 @@ typedef enum {
 #define SCSI_SENSE_ILLEGAL_REQUEST  0x5
 #define SCSI_SENSE_UNIT_ATTENTION   0x6
 #define SCSI_SENSE_DATA_PROTECT     0x7
+#define SCSI_SENSE_BLANK_CHECK      0x8
 #define SCSI_SENSE_ABORTED_COMMAND  0xB
 
 /* The image: bytes at an offset; false on an I/O error (MEDIUM ERROR) */
@@ -136,6 +141,19 @@ typedef struct {
 
     /* Counters for status pages */
     uint32_t reads, writes;
+
+    /* A tape (SCSI_TAPE): where it stands in its SIMH .tap image (records
+     * framed by their 32-bit little-endian lengths, 0 a filemark, all ones
+     * or the image's end the end of the data). A fixed-block READ takes a
+     * file's records as one stream of blocks; a variable one a record.
+     */
+    uint64_t tape_pos;          /* the next record's or mark's header */
+    uint64_t tape_rec_data;     /* the current record's next byte */
+    uint32_t tape_rec_left;     /* its bytes still to read (0: at tape_pos) */
+    uint64_t tape_rec_next;     /* the header after the current record */
+    bool tape_mark_after;       /* the data phase ends at a filemark: past it then */
+    bool tape_drop_rest;        /* a variable READ shorter than its record: the rest skipped */
+    uint8_t sense_flags;        /* REQUEST SENSE byte 2's FILEMARK $80, EOM $40, ILI $20 */
 } scsi_target_t;
 
 /* Empty, no device */

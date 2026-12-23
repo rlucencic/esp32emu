@@ -1,8 +1,9 @@
 /*
- * SCSI targets (scsi.h): a disk, a CD-ROM, a removable drive on raw images.
- * From the SCSI-2 standard (X3.131-1994): the commands of the direct-access
- * (§9) and CD-ROM (§14) device models and those all devices share (§8),
- * sense data (§8.2.14), mode parameters (§8.3.3, §9.3.3, §14.3.3).
+ * SCSI targets (scsi.h): a disk, a CD-ROM, a removable drive on raw images,
+ * a tape drive on a SIMH .tap image. From the SCSI-2 standard
+ * (X3.131-1994): the commands of the direct-access (§9), sequential-access
+ * (§10) and CD-ROM (§14) device models and those all devices share (§8),
+ * sense data (§8.2.14), mode parameters (§8.3.3, §9.3.3, §10.3.3, §14.3.3).
  */
 #include <string.h>
 #include "scsi.h"
@@ -21,6 +22,11 @@
 #define ASC_RESET               0x29
 #define ASC_SAVING_NOT_SUPPORTED 0x39
 #define ASC_NO_MEDIUM           0x3A
+/* (ASC 00 with these ASCQs: a tape's positions) */
+#define ASCQ_FILEMARK           0x01
+#define ASCQ_END_OF_PARTITION   0x02
+#define ASCQ_BEGINNING          0x04
+#define ASCQ_END_OF_DATA        0x05
 
 static void put16(uint8_t *p, uint32_t v)
 {
@@ -108,6 +114,8 @@ void scsi_medium(scsi_target_t *t, const scsi_io_t *io, uint64_t bytes, bool wri
     if (t->drive.type == SCSI_CDROM) {
         t->block = t->drive.block;
     }
+    t->tape_pos = t->tape_rec_left = 0;     /* (a tape: at its beginning) */
+    t->tape_mark_after = t->tape_drop_rest = false;
     t->prevent_removal = false;
 }
 
@@ -184,6 +192,7 @@ static uint64_t blocks_of(const scsi_target_t *t)
 
 static scsi_phase_t check(scsi_target_t *t, uint8_t key, uint8_t asc, uint8_t ascq)
 {
+    t->sense_flags = 0;
     t->sense_key = key;
     t->asc = asc;
     t->ascq = ascq;
@@ -264,7 +273,7 @@ static scsi_phase_t do_inquiry(scsi_target_t *t, const uint8_t *cdb)
         b[4] = 31;
         return reply(t, 36, alloc);
     }
-    uint8_t type = t->drive.type == SCSI_CDROM ? 0x05 : 0x00;
+    uint8_t type = t->drive.type == SCSI_CDROM ? 0x05 : t->drive.type == SCSI_TAPE ? 0x01 : 0x00;
     if (cdb[1] & 1) {                   /* vital product data */
         b[0] = type;
         b[1] = cdb[2];
@@ -307,7 +316,7 @@ static scsi_phase_t do_request_sense(scsi_target_t *t, const uint8_t *cdb)
         b[2] = SCSI_SENSE_UNIT_ATTENTION;
         b[12] = t->ua_asc;
     } else {
-        b[2] = t->sense_key;
+        b[2] = t->sense_key | t->sense_flags;
         b[12] = t->asc;
         b[13] = t->ascq;
         if (t->sense_valid) {
@@ -317,9 +326,39 @@ static scsi_phase_t do_request_sense(scsi_target_t *t, const uint8_t *cdb)
     }
     b[0] |= 0x70;                       /* current errors */
     b[7] = 10;                          /* additional sense length */
+    if (t->drive.type == SCSI_TAPE) {
+        /* Bytes 8-9: the QIC-02 status bytes, as Archive's SCSI QIC drives
+         * (the A3070's Viper) give them there. Amix's ct driver leaves a
+         * rewind's end state only when it sees BOM at its next open, and
+         * opens for writing only without WRP.
+         */
+        uint8_t key = b[2] & 0x0F;
+        uint8_t s0 = 0, s1 = 0;
+        if (t->bytes == 0) {
+            s0 |= 0x40;                 /* CNI: no cartridge */
+        } else {
+            s0 |= 0x10;                 /* WRP: never written */
+            if (t->tape_pos == 0 && t->tape_rec_left == 0) {
+                s1 |= 0x08;             /* BOM */
+            }
+        }
+        if (b[2] & 0x80) {
+            s0 |= 0x01;                 /* FIL: a filemark read */
+        }
+        if (key == SCSI_SENSE_BLANK_CHECK) {
+            s0 |= 0x08;                 /* EOM */
+            s1 |= 0x20 | 0x02;          /* NDT, ERM: past the recorded data */
+        }
+        if (key == SCSI_SENSE_UNIT_ATTENTION) {
+            s1 |= 0x01;                 /* POR */
+        }
+        b[8] = s0 ? (uint8_t)(s0 | 0x80) : 0;
+        b[9] = s1 ? (uint8_t)(s1 | 0x80) : 0;
+    }
     t->sense_key = SCSI_SENSE_NONE;
     t->asc = t->ascq = 0;
     t->sense_valid = false;
+    t->sense_flags = 0;
     uint32_t alloc = cdb[4] ? cdb[4] : 4;   /* 0: four bytes (§8.2.14) */
     return reply(t, 18, alloc);
 }
@@ -488,10 +527,16 @@ static void mode_select_done(scsi_target_t *t, bool ten)
     uint32_t bdl = ten ? get16(b + 6) : b[3];
     if (bdl >= 8 && got >= hdr + 8) {
         uint32_t len = get24(b + hdr + 5);
+        if (t->drive.type == SCSI_TAPE && len == 0) {
+            t->block = 0;               /* (a tape: variable-length records) */
+            return;
+        }
         if (len == 0 || len == t->block) {
             return;
         }
         if (t->drive.type == SCSI_CDROM && (len == 512 || len == 2048)) {
+            t->block = len;
+        } else if (t->drive.type == SCSI_TAPE && len == 512) {
             t->block = len;
         } else {
             check(t, SCSI_SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD_PARAM, 0);
@@ -607,6 +652,329 @@ static bool needs_medium(uint8_t op)
     }
 }
 
+
+/* ---- A tape (SCSI_TAPE): a SIMH .tap image ----
+ *
+ * Records: a 32-bit little-endian length, the bytes (padded to an even
+ * count), the length again; a length of 0 is a filemark, all ones (or the
+ * image's end) the end of the recorded data. A fixed-block READ (the QIC
+ * drives' 512 bytes) takes the records up to the next filemark as one
+ * stream; a variable one returns a record. Never written: a write is
+ * DATA PROTECT.
+ */
+#define TAPE_EOD    0xFFFFFFFFu
+
+/* The length at `at` (TAPE_EOD past the image's end or on an error) */
+static uint32_t tape_word(scsi_target_t *t, uint64_t at)
+{
+    uint8_t b[4];
+    if (at + 4 > t->bytes || !t->io.read(t->io.ctx, at, b, 4)) {
+        return TAPE_EOD;
+    }
+    return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+}
+
+static bool tape_end(uint32_t len)
+{
+    return len == TAPE_EOD || (len & 0x80000000u);
+}
+
+/* The header at tape_pos opens its record: its length, 0 a filemark
+ * (passed), TAPE_EOD the end (stays there)
+ */
+static uint32_t tape_open(scsi_target_t *t)
+{
+    uint32_t len = tape_word(t, t->tape_pos);
+    if (tape_end(len)) {
+        return TAPE_EOD;
+    }
+    if (len == 0) {
+        t->tape_pos += 4;
+        return 0;
+    }
+    t->tape_rec_data = t->tape_pos + 4;
+    t->tape_rec_left = len;
+    t->tape_rec_next = t->tape_pos + 4 + len + (len & 1) + 4;
+    t->tape_pos = t->tape_rec_next;
+    return len;
+}
+
+/* Bytes the stream holds from here before the next filemark or the end,
+ * up to `want`; *stop: 0 enough, 1 a filemark, 2 the end. Moves nothing.
+ */
+static uint32_t tape_ahead(scsi_target_t *t, uint32_t want, int *stop)
+{
+    uint32_t have = t->tape_rec_left;
+    uint64_t at = t->tape_rec_left ? t->tape_rec_next : t->tape_pos;
+    *stop = 0;
+    while (have < want) {
+        uint32_t len = tape_word(t, at);
+        if (tape_end(len)) {
+            *stop = 2;
+            break;
+        }
+        if (len == 0) {
+            *stop = 1;
+            break;
+        }
+        have += len;
+        at += 4 + len + (len & 1) + 4;
+    }
+    return have < want ? have : want;
+}
+
+/* n bytes of the stream (tape_ahead() said they're there) into dst */
+static bool tape_stream(scsi_target_t *t, uint8_t *dst, uint32_t n)
+{
+    while (n) {
+        if (t->tape_rec_left == 0) {
+            uint32_t len = tape_open(t);
+            if (len == 0 || len == TAPE_EOD) {
+                return false;           /* (a mark or the end: not where tape_ahead() said) */
+            }
+        }
+        uint32_t k = n < t->tape_rec_left ? n : t->tape_rec_left;
+        if (!t->io.read(t->io.ctx, t->tape_rec_data, dst, k)) {
+            return false;
+        }
+        t->tape_rec_data += k;
+        t->tape_rec_left -= k;
+        dst += k;
+        n -= k;
+    }
+    return true;
+}
+
+/* The command ends CHECK CONDITION with sense key `key`, byte 2's flags
+ * and the residue (information), after the data phase if there is one
+ */
+static scsi_phase_t tape_status(scsi_target_t *t, uint32_t data, uint8_t key, uint8_t flags, uint8_t ascq,
+                                uint32_t residue)
+{
+    t->sense_key = key;
+    t->sense_flags = flags;
+    t->asc = 0;
+    t->ascq = ascq;
+    t->sense_valid = true;
+    t->sense_info = residue;
+    t->status = SCSI_CHECK_CONDITION;
+    t->data_image = false;
+    t->data_len = t->data_left = data;
+    t->phase = data ? SCSI_PHASE_DATA_IN : SCSI_PHASE_STATUS;
+    return t->phase;
+}
+
+static scsi_phase_t tape_read(scsi_target_t *t, const uint8_t *cdb)
+{
+    bool fixed = cdb[1] & 1, sili = cdb[1] & 2;
+    uint32_t count = get24(cdb + 2);
+    t->tape_mark_after = t->tape_drop_rest = false;
+    t->data_image = false;
+    if (count == 0) {
+        return good(t);
+    }
+    if (fixed) {
+        if (t->block == 0) {
+            return check(t, SCSI_SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD_CDB, 0);
+        }
+        uint32_t want = count * t->block;
+        int stop;
+        uint32_t have = tape_ahead(t, want, &stop);
+        uint32_t blocks = have / t->block, data = blocks * t->block;
+        t->reads++;
+        t->busy_us = busy_for(t, data);
+        if (stop == 0) {
+            t->status = SCSI_GOOD;
+            t->data_len = t->data_left = data;
+            t->phase = SCSI_PHASE_DATA_IN;
+            return t->phase;
+        }
+        if (stop == 1) {
+            if (data == 0) {                    /* at the mark: past it now */
+                t->tape_rec_left = 0;
+                t->tape_pos += 4;
+            } else {
+                t->tape_mark_after = true;      /* (past it once the blocks are read) */
+            }
+            return tape_status(t, data, SCSI_SENSE_NONE, 0x80, ASCQ_FILEMARK, count - blocks);
+        }
+        return tape_status(t, data, SCSI_SENSE_BLANK_CHECK, 0x40, ASCQ_END_OF_DATA, count - blocks);
+    }
+    /* variable: a record */
+    if (t->tape_rec_left == 0) {
+        uint32_t len = tape_open(t);
+        if (len == 0) {
+            return tape_status(t, 0, SCSI_SENSE_NONE, 0x80, ASCQ_FILEMARK, count);
+        }
+        if (len == TAPE_EOD) {
+            return tape_status(t, 0, SCSI_SENSE_BLANK_CHECK, 0x40, ASCQ_END_OF_DATA, count);
+        }
+    }
+    uint32_t len = t->tape_rec_left;
+    uint32_t data = len < count ? len : count;
+    t->tape_drop_rest = true;
+    t->reads++;
+    t->busy_us = busy_for(t, data);
+    if (len != count && !sili) {
+        return tape_status(t, data, SCSI_SENSE_NONE, 0x20, 0, count - len);   /* ILI: the residue */
+    }
+    t->status = SCSI_GOOD;
+    t->data_len = t->data_left = data;
+    t->phase = SCSI_PHASE_DATA_IN;
+    return t->phase;
+}
+
+/* SPACE: blocks (records), filemarks or to the end of the data */
+static scsi_phase_t tape_space(scsi_target_t *t, const uint8_t *cdb)
+{
+    int code = cdb[1] & 7;
+    int32_t count = (int32_t)(get24(cdb + 2) << 8) >> 8;
+    if (t->tape_rec_left) {                     /* (past the record being read) */
+        t->tape_rec_left = 0;
+        t->tape_pos = t->tape_rec_next;
+    }
+    if (code == 3) {                            /* to the end of the data */
+        for (;;) {
+            uint32_t len = tape_word(t, t->tape_pos);
+            if (tape_end(len)) {
+                return good(t);
+            }
+            t->tape_pos += len ? 4 + len + (len & 1) + 4 : 4;
+        }
+    }
+    if (code != 0 && code != 1) {
+        return check(t, SCSI_SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD_CDB, 0);
+    }
+    bool marks = code == 1;
+    while (count > 0) {
+        uint32_t len = tape_word(t, t->tape_pos);
+        if (tape_end(len)) {
+            return tape_status(t, 0, SCSI_SENSE_BLANK_CHECK, 0x40, ASCQ_END_OF_DATA, (uint32_t)count);
+        }
+        if (len == 0) {
+            t->tape_pos += 4;
+            if (!marks) {                       /* blocks: a filemark stops them, crossed */
+                return tape_status(t, 0, SCSI_SENSE_NONE, 0x80, ASCQ_FILEMARK, (uint32_t)count);
+            }
+            count--;
+            continue;
+        }
+        t->tape_pos += 4 + len + (len & 1) + 4;
+        if (!marks) {
+            /* (a record of the block's size, or that many blocks of a longer one) */
+            uint32_t n = t->block ? (len + t->block - 1) / t->block : 1;
+            count -= (int32_t)(n < (uint32_t)count ? n : (uint32_t)count);
+        }
+    }
+    while (count < 0) {
+        if (t->tape_pos == 0) {                 /* the beginning */
+            return tape_status(t, 0, SCSI_SENSE_NONE, 0x40, ASCQ_BEGINNING, (uint32_t)-count);
+        }
+        uint32_t len = tape_word(t, t->tape_pos - 4);
+        if (len == TAPE_EOD) {
+            return check(t, SCSI_SENSE_MEDIUM_ERROR, ASC_READ_ERROR, 0);
+        }
+        if (len == 0) {                         /* a filemark: before it (its BOT side) */
+            t->tape_pos -= 4;
+            if (!marks) {
+                return tape_status(t, 0, SCSI_SENSE_NONE, 0x80, ASCQ_FILEMARK, (uint32_t)-count);
+            }
+            count++;
+            continue;
+        }
+        t->tape_pos -= 4 + len + (len & 1) + 4;
+        if (!marks) {
+            count++;
+        }
+    }
+    return good(t);
+}
+
+/* MODE SENSE on a tape: the header and a block descriptor (QIC-150's
+ * density, the block size: 0 variable); buffered, write protected
+ */
+static scsi_phase_t tape_mode_sense(scsi_target_t *t, const uint8_t *cdb, bool ten)
+{
+    uint32_t alloc = ten ? get16(cdb + 7) : cdb[4];
+    bool dbd = cdb[1] & 0x08;
+    uint8_t *b = t->buf;
+    memset(b, 0, 32);
+    int hdr = ten ? 8 : 4, n = hdr;
+    if (!dbd) {
+        b[n] = 0x10;                            /* density: QIC-150 */
+        put24(b + n + 5, t->block);
+        n += 8;
+    }
+    uint8_t specific = 0x80 | 0x10;             /* write protected, buffered */
+    if (ten) {
+        put16(b, (uint32_t)(n - 2));
+        b[3] = specific;
+        b[7] = dbd ? 0 : 8;
+    } else {
+        b[0] = (uint8_t)(n - 1);
+        b[2] = specific;
+        b[3] = dbd ? 0 : 8;
+    }
+    return reply(t, (uint32_t)n, alloc);
+}
+
+static scsi_phase_t tape_command(scsi_target_t *t, const uint8_t *cdb)
+{
+    uint8_t op = cdb[0];
+    switch (op) {
+    case 0x05:                                  /* READ BLOCK LIMITS: 512 bytes, fixed */
+        memset(t->buf, 0, 6);
+        put24(t->buf + 1, 512);
+        put16(t->buf + 4, 512);
+        return reply(t, 6, 6);
+    case 0x15:                                  /* MODE SELECT (6) */
+        return expect(t, cdb[4]);
+    case 0x55:                                  /* MODE SELECT (10) */
+        return expect(t, get16(cdb + 7));
+    case 0x1A:                                  /* MODE SENSE (6) */
+        return tape_mode_sense(t, cdb, false);
+    case 0x5A:                                  /* MODE SENSE (10) */
+        return tape_mode_sense(t, cdb, true);
+    case 0x16:                                  /* RESERVE UNIT */
+    case 0x17:                                  /* RELEASE UNIT */
+        return good(t);
+    case 0x1E:                                  /* PREVENT ALLOW MEDIUM REMOVAL */
+        t->prevent_removal = cdb[4] & 1;
+        return good(t);
+    default:
+        break;
+    }
+    if (t->bytes == 0) {
+        return check(t, SCSI_SENSE_NOT_READY, ASC_NO_MEDIUM, 0);
+    }
+    switch (op) {
+    case 0x00:                                  /* TEST UNIT READY */
+        return good(t);
+    case 0x01:                                  /* REWIND */
+    case 0x1B:                                  /* LOAD UNLOAD: both to the beginning */
+        t->tape_pos = t->tape_rec_left = 0;
+        t->tape_mark_after = t->tape_drop_rest = false;
+        return good(t);
+    case 0x08:                                  /* READ (6) */
+        return tape_read(t, cdb);
+    case 0x11:                                  /* SPACE */
+        return tape_space(t, cdb);
+    case 0x13:                                  /* VERIFY (6): nothing compared */
+        return good(t);
+    case 0x34:                                  /* READ POSITION: at the beginning or not */
+        memset(t->buf, 0, 20);
+        t->buf[0] = (t->tape_pos == 0 && t->tape_rec_left == 0) ? 0x80 : 0x00;
+        return reply(t, 20, 20);
+    case 0x0A:                                  /* WRITE (6) */
+    case 0x10:                                  /* WRITE FILEMARKS */
+    case 0x19:                                  /* ERASE */
+        return check(t, SCSI_SENSE_DATA_PROTECT, ASC_WRITE_PROTECTED, 0);
+    default:
+        break;
+    }
+    return check(t, SCSI_SENSE_ILLEGAL_REQUEST, ASC_INVALID_OPCODE, 0);
+}
+
 scsi_phase_t scsi_command(scsi_target_t *t, const uint8_t *cdb, int len)
 {
     if (len > (int)sizeof(t->cdb)) {
@@ -636,6 +1004,9 @@ scsi_phase_t scsi_command(scsi_target_t *t, const uint8_t *cdb, int len)
     if (t->unit_attention) {
         t->unit_attention = false;
         return check(t, SCSI_SENSE_UNIT_ATTENTION, t->ua_asc, 0);
+    }
+    if (t->drive.type == SCSI_TAPE) {
+        return tape_command(t, cdb);
     }
     if (needs_medium(op) && t->bytes == 0) {
         return check(t, SCSI_SENSE_NOT_READY, ASC_NO_MEDIUM, 0);
@@ -749,6 +1120,27 @@ uint32_t scsi_data_in(scsi_target_t *t, uint8_t *dst, uint32_t max)
         return 0;
     }
     uint32_t n = max < t->data_left ? max : t->data_left;
+    if (t->drive.type == SCSI_TAPE && t->cdb[0] == 0x08) {
+        if (!tape_stream(t, dst, n)) {
+            check(t, SCSI_SENSE_MEDIUM_ERROR, ASC_READ_ERROR, 0);
+            return 0;
+        }
+        t->data_left -= n;
+        if (t->data_left == 0) {
+            if (t->tape_mark_after) {           /* the filemark the blocks stopped at: past it */
+                t->tape_mark_after = false;
+                t->tape_rec_left = 0;
+                t->tape_pos += 4;
+            }
+            if (t->tape_drop_rest && t->tape_rec_left) {    /* the record's rest */
+                t->tape_rec_left = 0;
+                t->tape_pos = t->tape_rec_next;
+            }
+            t->tape_drop_rest = false;
+            t->phase = SCSI_PHASE_STATUS;
+        }
+        return n;
+    }
     if (t->data_image) {
         /* After the image's end (a partial last block): zeros */
         uint64_t end = t->data_offset + n;

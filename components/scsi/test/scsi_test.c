@@ -1,7 +1,7 @@
 /*
  * The SCSI targets' test: an adapter's transactions against a disk, a
- * CD-ROM and a removable drive on images in memory, checked against the
- * SCSI-2 standard's replies.
+ * CD-ROM, a removable drive and a tape on images in memory, checked
+ * against the SCSI-2 standard's replies.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -351,11 +351,118 @@ static void test_removable(void)
     free(m.data);
 }
 
+/* A SIMH .tap record of 512 bytes of `fill` at *at */
+static void tap_record(uint8_t *img, uint32_t *at, uint8_t fill)
+{
+    static const uint8_t len[4] = { 0x00, 0x02, 0x00, 0x00 };   /* 512, little-endian */
+    memcpy(img + *at, len, 4);
+    memset(img + *at + 4, fill, 512);
+    memcpy(img + *at + 516, len, 4);
+    *at += 520;
+}
+
+static void tap_word(uint8_t *img, uint32_t *at, uint32_t v)
+{
+    img[*at] = (uint8_t)v;
+    img[*at + 1] = (uint8_t)(v >> 8);
+    img[*at + 2] = (uint8_t)(v >> 16);
+    img[*at + 3] = (uint8_t)(v >> 24);
+    *at += 4;
+}
+
+static void test_tape(void)
+{
+    /* file 0: records A B C; file 1: D E; an empty file; the end */
+    uint8_t *img = calloc(1, 8192);
+    uint32_t size = 0;
+    tap_record(img, &size, 'A');
+    tap_record(img, &size, 'B');
+    tap_record(img, &size, 'C');
+    tap_word(img, &size, 0);
+    tap_record(img, &size, 'D');
+    tap_record(img, &size, 'E');
+    tap_word(img, &size, 0);
+    tap_word(img, &size, 0);
+    tap_word(img, &size, 0xFFFFFFFF);
+    mem_t m = { img, size, false };
+    scsi_target_t t;
+    scsi_drive_t d = { .type = SCSI_TAPE, .vendor = "ARCHIVE", .product = "VIPER 150  21247", .revision = "-005",
+                       .block = 512, .ansi = 1 };
+    scsi_attach(&t, &d);
+    scsi_io_t io = { mem_read, NULL, &m };
+    scsi_medium(&t, &io, m.size, true);
+    uint8_t b[4096], asc;
+    uint32_t n;
+
+    uint8_t inq[6] = { 0x12, 0, 0, 0, 36, 0 }, tur[6] = { 0 };
+    CHECK(run(&t, 0, inq, b, &n, NULL, 0, 512) == SCSI_GOOD && b[0] == 0x01 && (b[1] & 0x80), "tape inquiry");
+    CHECK(run(&t, 0, tur, b, &n, NULL, 0, 512) == SCSI_CHECK_CONDITION, "tape power-on UA");
+    sense_key(&t, &asc);
+    uint8_t limits[6] = { 0x05, 0, 0, 0, 0, 0 };
+    CHECK(run(&t, 0, limits, b, &n, NULL, 0, 512) == SCSI_GOOD && n == 6 && b[2] == 0x02 && b[3] == 0 && b[5] == 0,
+          "block limits 512");
+
+    /* Fixed blocks: a stream through the records, short at the filemark */
+    uint8_t rd2[6] = { 0x08, 0x01, 0, 0, 2, 0 }, rd1[6] = { 0x08, 0x01, 0, 0, 1, 0 };
+    uint8_t rs[6] = { 0x03, 0, 0, 0, 14, 0 };
+    CHECK(run(&t, 0, rd2, b, &n, NULL, 0, 300) == SCSI_GOOD && n == 1024 && b[0] == 'A' && b[1023] == 'B',
+          "read 2 blocks");
+    CHECK(run(&t, 0, rd2, b, &n, NULL, 0, 512) == SCSI_CHECK_CONDITION && n == 512 && b[0] == 'C', "short read: %u", n);
+    CHECK(run(&t, 0, rs, b, &n, NULL, 0, 64) == SCSI_GOOD && n == 14, "sense");
+    CHECK(b[0] == 0xF0 && b[2] == 0x80 && b[6] == 1 && b[13] == 0x01, "FM, residue 1 block, ASCQ 01");
+    CHECK((b[8] & 0x91) == 0x91 && !(b[9] & 0x08), "QIC status: FIL, WRP, not BOM (%02x %02x)", b[8], b[9]);
+    CHECK(run(&t, 0, rd1, b, &n, NULL, 0, 512) == SCSI_GOOD && n == 512 && b[0] == 'D', "past the mark: D");
+
+    /* SPACE a filemark: to the empty file, whose read is the mark at once */
+    uint8_t sp_fm[6] = { 0x11, 0x01, 0, 0, 1, 0 };
+    CHECK(run(&t, 0, sp_fm, b, &n, NULL, 0, 512) == SCSI_GOOD, "space a filemark");
+    CHECK(run(&t, 0, rd1, b, &n, NULL, 0, 512) == SCSI_CHECK_CONDITION && n == 0, "empty file");
+    CHECK(run(&t, 0, rs, b, &n, NULL, 0, 64) == SCSI_GOOD && b[2] == 0x80 && b[6] == 1, "its mark");
+    CHECK(run(&t, 0, rd1, b, &n, NULL, 0, 512) == SCSI_CHECK_CONDITION && n == 0, "the end");
+    CHECK(run(&t, 0, rs, b, &n, NULL, 0, 64) == SCSI_GOOD && (b[2] & 0x4F) == 0x48 && b[13] == 0x05,
+          "blank check, EOM, end of data (%02x %02x)", b[2], b[13]);
+    CHECK((b[8] & 0x08) && (b[9] & 0x22) == 0x22, "QIC status: EOM, NDT, ERM (%02x %02x)", b[8], b[9]);
+
+    /* REWIND: BOM; SPACE back from it: the beginning */
+    uint8_t rew[6] = { 0x01, 0, 0, 0, 0, 0 }, sp_back[6] = { 0x11, 0x00, 0xFF, 0xFF, 0xFF, 0 };
+    CHECK(run(&t, 0, rew, b, &n, NULL, 0, 512) == SCSI_GOOD, "rewind");
+    CHECK(run(&t, 0, rs, b, &n, NULL, 0, 64) == SCSI_GOOD && (b[9] & 0x88) == 0x88, "BOM after rewind (%02x)", b[9]);
+    CHECK(run(&t, 0, sp_back, b, &n, NULL, 0, 512) == SCSI_CHECK_CONDITION, "space back at the beginning");
+    CHECK(run(&t, 0, rs, b, &n, NULL, 0, 64) == SCSI_GOOD && (b[2] & 0x40) && b[13] == 0x04, "EOM, ASCQ 04");
+
+    /* Variable records (MODE SELECT's block length 0): ILI unless SILI */
+    uint8_t sel[6] = { 0x15, 0x10, 0, 0, 12, 0 }, par[12] = { 0, 0, 0x10, 8, 0x10, 0, 0, 0, 0, 0, 0, 0 };
+    CHECK(run(&t, 0, sel, NULL, NULL, par, 12, 512) == SCSI_GOOD && t.block == 0, "variable mode");
+    uint8_t rdv[6] = { 0x08, 0x00, 0, 0x02, 0x58, 0 }, rdv_sili[6] = { 0x08, 0x02, 0, 0x02, 0x58, 0 };
+    CHECK(run(&t, 0, rdv, b, &n, NULL, 0, 512) == SCSI_CHECK_CONDITION && n == 512 && b[0] == 'A', "variable: ILI");
+    CHECK(run(&t, 0, rs, b, &n, NULL, 0, 64) == SCSI_GOOD && b[2] == 0x20 && b[6] == 88, "ILI, residue 88");
+    CHECK(run(&t, 0, rdv_sili, b, &n, NULL, 0, 512) == SCSI_GOOD && n == 512 && b[0] == 'B', "SILI: B");
+    par[10] = 0x02;                             /* back to 512 */
+    CHECK(run(&t, 0, sel, NULL, NULL, par, 12, 512) == SCSI_GOOD && t.block == 512, "fixed mode");
+
+    /* Never written */
+    uint8_t wr[6] = { 0x0A, 0x01, 0, 0, 1, 0 }, wfm[6] = { 0x10, 0, 0, 0, 1, 0 };
+    CHECK(run(&t, 0, wr, NULL, NULL, b, 512, 512) == SCSI_CHECK_CONDITION, "write refused");
+    CHECK(sense_key(&t, &asc) == SCSI_SENSE_DATA_PROTECT, "data protect");
+    CHECK(run(&t, 0, wfm, b, &n, NULL, 0, 512) == SCSI_CHECK_CONDITION, "write filemarks refused");
+    sense_key(&t, &asc);
+
+    /* No cartridge: NOT READY, CNI */
+    scsi_medium(&t, NULL, 0, true);
+    CHECK(run(&t, 0, tur, b, &n, NULL, 0, 512) == SCSI_CHECK_CONDITION, "tape taken out");
+    sense_key(&t, &asc);
+    CHECK(run(&t, 0, tur, b, &n, NULL, 0, 512) == SCSI_CHECK_CONDITION, "no tape");
+    CHECK(run(&t, 0, rs, b, &n, NULL, 0, 64) == SCSI_GOOD && (b[2] & 0x0F) == SCSI_SENSE_NOT_READY && (b[8] & 0x40),
+          "not ready, CNI");
+    free(img);
+}
+
 int main(void)
 {
     test_disk();
     test_cdrom();
     test_removable();
+    test_tape();
     printf("scsi   %d checks, %d failed\n", s_checks, s_failed);
     return s_failed != 0;
 }

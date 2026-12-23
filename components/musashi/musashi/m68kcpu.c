@@ -1342,6 +1342,10 @@ void m68k_init(void)
 	m68k_set_instr_hook_callback(NULL);
 }
 
+#if !M68K_SEPARATE_READS
+int m68ki_pcrel_read;           /* (m68kcpu.h: a PC-relative operand's read under way) */
+#endif
+
 /* Trigger a Bus Error exception */
 void m68k_pulse_bus_error(void)
 {

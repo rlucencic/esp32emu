@@ -32,7 +32,22 @@ typedef struct
 	uint tag;           /* logical page | 0x80000000 when valid, 0x40000000 supervisor root */
 	uint phys;          /* physical page base */
 	uint8 modified;     /* the page descriptor's M is set */
+	uint8 wp;           /* write protected (WP on the walk to it) */
+	uint8 super;        /* supervisor only (S on the walk to it) */
 } m68ki_atc_entry;
+
+/* An access the cached page allows without a walk: a write only to a page
+ * modified already and not write protected, a user access only to a page
+ * not for the supervisor alone. (The ATC took M for "writable" until
+ * 2026-12-23: a page Amix's fork had write protected for copy-on-write,
+ * dirty from before, was read, cached as modified, and the parent's writes
+ * then went into the page its child shared: the child returned from fork
+ * to $FFFFFFFF. Anything else walks, and faults as the chip does.)
+ */
+static inline int pmmu_atc_allows(const m68ki_atc_entry *e, uint fc, int write)
+{
+	return (!write || (e->modified && !e->wp)) && (!e->super || (fc & 4));
+}
 
 static m68ki_atc_entry m68ki_atc[MMU_ATC_SIZE];
 
@@ -242,9 +257,19 @@ static uint pmmu_walk(uint addr, uint fc, int write, int update, uint *status, u
 		}
 		if ((limit_word & 3) == 3)
 		{
+			/* A limit violation ends the search there (MC68030 §9.5.3):
+			 * the descriptor past the limit isn't fetched, MMUSR has L
+			 * and I and the levels before, An the last descriptor read.
+			 * (Walking on into it gave its bits and address: Amix's
+			 * stack growth, a lower limit raised at each fault, read
+			 * those through PTEST and killed the process.)
+			 */
 			uint lim = (limit_word >> 16) & 0x7fff;
 			if ((limit_word & 0x80000000) ? index < lim : index > lim)
-				s |= MMUSR_L;
+			{
+				*status = s | MMUSR_L | MMUSR_I | levels;
+				return addr;
+			}
 		}
 		uint at = table + index * (size == 3 ? 8 : 4);
 		uint d = m68k_read_memory_32(at);
@@ -323,7 +348,7 @@ uint pmmu_translate_addr(uint addr, uint fc, int write)
 	uint page = addr >> ps;
 	uint tag = 0x80000000 | page | ((tc & 0x02000000) && (fc & 4) ? 0x40000000 : 0);
 	m68ki_atc_entry *e = &m68ki_atc[page & (MMU_ATC_SIZE - 1)];
-	if (e->tag == tag && (!write || e->modified))
+	if (e->tag == tag && pmmu_atc_allows(e, fc, write))
 	{
 		pmmu_remember(addr, fc, write, e->phys);
 		return e->phys | (addr & ((1u << ps) - 1));
@@ -368,7 +393,9 @@ static uint pmmu_atc_load(uint addr, uint fc, int write)
 	e->tag = tag;
 	e->phys = phys & ~((1u << ps) - 1);
 	e->modified = (status & MMUSR_M) != 0;
-	if (!write || e->modified)
+	e->wp = (status & MMUSR_W) != 0;
+	e->super = (status & MMUSR_S) != 0;
+	if (pmmu_atc_allows(e, fc, write))
 		pmmu_remember(addr, fc, write, e->phys);
 	return phys;
 }
