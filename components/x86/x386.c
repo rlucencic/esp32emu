@@ -2364,7 +2364,7 @@ static void null_outer(x86_t *c, int s)
 static void set_pm_flags(x86_t *c, uint32_t f, uint32_t mask, int cpl)
 {
     if (cpl > 0) {
-        mask &= ~(uint32_t)X86_IOPL;
+        mask &= ~(uint32_t)(X86_IOPL | X86_VIF | X86_VIP);
     }
     if (cpl > (int)IOPL(c)) {
         mask &= ~(uint32_t)IF;
@@ -2959,18 +2959,35 @@ static NOINLINE void io_check_slow(x86_t *c, uint16_t port, int bytes)
 #define IO_CHECK(c, port, bytes) \
     do { if (UNLIKELY(PE(c)) && ((c)->cpl > IOPL(c) || VM86(c))) io_check_slow(c, port, bytes); } while (0)
 
+/* VME: check the 32-byte interrupt redirection bitmap immediately below the
+ * TSS I/O map base. Returns true if bit `n` is 0 (redirect to real-mode IVT).
+ */
+static NOINLINE bool v86_irb_redirect(x86_t *c, uint8_t n)
+{
+    const int type = c->tr.access & 0x1F;
+    if ((type != T_TSS32 && type != T_TSS32_BUSY) || c->tr.rhi < 0x67) {
+        return false;
+    }
+    SV_BEGIN;
+    const uint32_t iobase = mem_rd16(c, c->tr.base + 0x66);
+    if (iobase < 32) {
+        SV_END;
+        return false;
+    }
+    const uint32_t at = iobase - 32u + (n >> 3);
+    if (at > c->tr.rhi) {
+        SV_END;
+        return false;
+    }
+    const uint8_t byte = mem_rd8(c, c->tr.base + at);
+    SV_END;
+    return (byte & (1u << (n & 7))) == 0;
+}
+
 /* V86: PUSHF, POPF, INT n, IRET with IOPL below 3 */
 static INLINE void v86_iopl(x86_t *c)
 {
     if (UNLIKELY(VM86(c)) && IOPL(c) < 3) {
-        fault(c, 13);
-    }
-}
-
-/* CLI, STI: CPL up to IOPL */
-static INLINE void iopl_check(x86_t *c)
-{
-    if (UNLIKELY(PE(c)) && c->cpl > IOPL(c)) {
         fault(c, 13);
     }
 }
@@ -3480,7 +3497,7 @@ static void cpuid(x86_t *c)
     }
     EAX = 0x435;
     EBX = ECX = 0;
-    EDX = c->has_fpu ? 1 : 0;
+    EDX = (c->has_fpu ? 1u : 0u) | 2u;  /* FPU | VME */
 }
 
 static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool lock);
@@ -3953,7 +3970,16 @@ dispatch:
         if (lock) {
             undefined(c);
         }
-        v86_iopl(c);
+        if (UNLIKELY(VM86(c)) && IOPL(c) < 3) {
+            if (!o32 && (c->cr4 & X86_CR4_VME)) {
+                uint32_t fl = (get_eflags(c) & ~(uint32_t)(X86_IOPL | IF)) | X86_IOPL |
+                              ((c->eflags & X86_VIF) ? IF : 0);
+                push(c, fl, false);
+                c->clk += CK(4, 4);
+                break;
+            }
+            fault(c, 13);
+        }
         push(c, get_eflags(c), o32);
         c->clk += CK(4, PE(c) && !VM86(c) ? 3 : 4);
         break;
@@ -3961,10 +3987,24 @@ dispatch:
         if (lock) {
             undefined(c);
         }
-        v86_iopl(c);
+        if (UNLIKELY(VM86(c)) && IOPL(c) < 3) {
+            if (!o32 && (c->cr4 & X86_CR4_VME)) {
+                v = rdw(c, SS, sp_get(c), 2);
+                if ((v & TF) || ((v & IF) && (c->eflags & X86_VIP))) {
+                    fault(c, 13);
+                }
+                sp_set(c, (sp_get(c) + 2) & sp_mask(c));
+                set_eflags(c, (v & ~(uint32_t)(X86_IOPL | IF)) | ((v & IF) ? X86_VIF : 0),
+                           (0x7FD5u & ~(uint32_t)(X86_IOPL | IF)) | X86_VIF);
+                c->clk += CK(5, 9);
+                break;
+            }
+            fault(c, 13);
+        }
         v = pop(c, o32);
         if (PE(c)) {
-            set_pm_flags(c, v, o32 ? 0x7FD5 | c->eflags_ext : 0x7FD5, c->cpl);
+            uint32_t pm_ext = c->eflags_ext & ~(uint32_t)(X86_VIF | X86_VIP);
+            set_pm_flags(c, v, o32 ? 0x7FD5 | pm_ext : 0x7FD5, c->cpl);
         } else {
             set_eflags(c, v, o32 ? 0x7FD5 | c->eflags_ext : 0x7FD5);
         }
@@ -4160,6 +4200,25 @@ dispatch:
             undefined(c);
         }
         uint8_t n = fetch8(c, q);
+        if (UNLIKELY(VM86(c)) && (c->cr4 & X86_CR4_VME) && v86_irb_redirect(c, n)) {
+            sync(c, q);
+            uint32_t fl = get_eflags(c);
+            if (IOPL(c) < 3) {
+                fl = (fl & ~(uint32_t)(X86_IOPL | IF)) | X86_IOPL | ((c->eflags & X86_VIF) ? IF : 0);
+            }
+            SV_BEGIN;
+            uint16_t nip = mem_rd16(c, n * 4u);
+            uint16_t ncs = mem_rd16(c, n * 4u + 2u);
+            SV_END;
+            push(c, fl, false);
+            push(c, c->seg[CS].sel, false);
+            push(c, c->eip & 0xFFFF, false);
+            c->eflags &= ~(uint32_t)(TF | (IOPL(c) < 3 ? X86_VIF : IF));
+            v86_seg(c, CS, ncs);
+            set_ip(c, nip);
+            c->clk += CK(37, 30);
+            break;
+        }
         v86_iopl(c);
         sync(c, q);
         v = int_clk(c, CK(37, 30));
@@ -4184,7 +4243,10 @@ dispatch:
         if (lock) {
             undefined(c);
         }
-        v86_iopl(c);
+        const bool vme_iret = UNLIKELY(VM86(c)) && IOPL(c) < 3 && !o32 && (c->cr4 & X86_CR4_VME);
+        if (!vme_iret) {
+            v86_iopl(c);
+        }
         if (PE(c) && !VM86(c)) {
             sync(c, q);
             pm_return(c, 0, true, o32);
@@ -4195,12 +4257,18 @@ dispatch:
         uint32_t ip = rdw(c, SS, sp, OW);
         uint16_t cs = (uint16_t)rdw(c, SS, (sp + sz) & sp_mask(c), OW);
         uint32_t f = rdw(c, SS, (sp + 2 * sz) & sp_mask(c), OW);
+        if (vme_iret && ((f & TF) || ((f & IF) && (c->eflags & X86_VIP)))) {
+            fault(c, 13);
+        }
         if (!o32) {
             ip &= 0xFFFF;
         }
         far_jump(c, q, cs, ip, o32);
         sp_set(c, (sp + 3 * sz) & sp_mask(c));
-        if (VM86(c)) {
+        if (vme_iret) {
+            set_eflags(c, (f & ~(uint32_t)(X86_IOPL | IF)) | ((f & IF) ? X86_VIF : 0),
+                       (0x7FD5u & ~(uint32_t)(X86_IOPL | IF)) | X86_VIF);
+        } else if (VM86(c)) {
             set_pm_flags(c, f, o32 ? 0x7FD5 | X86_RF | c->eflags_ext : 0x7FD5, 3);
         } else {
             set_eflags(c, f, o32 ? 0x7FD5 | X86_RF | c->eflags_ext : 0x7FD5);
@@ -4447,7 +4515,15 @@ dispatch:
         if (lock) {
             undefined(c);
         }
-        iopl_check(c);
+        if (UNLIKELY(PE(c)) && c->cpl > IOPL(c)) {
+            if ((VM86(c) && (c->cr4 & X86_CR4_VME)) ||
+                (!VM86(c) && c->cpl == 3 && (c->cr4 & X86_CR4_PVI))) {
+                c->eflags &= ~(uint32_t)X86_VIF;
+                c->clk += CK(3, 5);
+                break;
+            }
+            fault(c, 13);
+        }
         c->eflags &= ~(uint32_t)IF;
         c->clk += CK(3, 5);
         break;
@@ -4455,7 +4531,18 @@ dispatch:
         if (lock) {
             undefined(c);
         }
-        iopl_check(c);
+        if (UNLIKELY(PE(c)) && c->cpl > IOPL(c)) {
+            if ((VM86(c) && (c->cr4 & X86_CR4_VME)) ||
+                (!VM86(c) && c->cpl == 3 && (c->cr4 & X86_CR4_PVI))) {
+                if (c->eflags & X86_VIP) {
+                    fault(c, 13);
+                }
+                c->eflags |= X86_VIF;
+                c->clk += CK(3, 5);
+                break;
+            }
+            fault(c, 13);
+        }
         if (!(c->eflags & IF)) {
             c->inhibit = true;
         }
@@ -4753,6 +4840,12 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             case 0: R32(rm) = c->cr0; break;
             case 2: R32(rm) = c->cr2; break;
             case 3: R32(rm) = c->cr3; break;
+            case 4:
+                if (c->model != X86_80486DX2) {
+                    undefined(c);
+                }
+                R32(rm) = c->cr4;
+                break;
             default: undefined(c);
             }
             break;
@@ -4761,6 +4854,15 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             case 0: set_cr0(c, R32(rm)); break;
             case 2: c->cr2 = R32(rm); break;
             case 3: c->cr3 = R32(rm); tlb_flush(c); break;
+            case 4:
+                if (c->model != X86_80486DX2) {
+                    undefined(c);
+                }
+                if (R32(rm) & ~(X86_CR4_VME | X86_CR4_PVI)) {
+                    fault_err(c, 13, 0);
+                }
+                c->cr4 = R32(rm);
+                break;
             default: undefined(c);
             }
             break;
@@ -5146,7 +5248,7 @@ void x386_init(x86_t *c)
         c->tlb = calloc(TLB_N, sizeof(tlb_t));
     }
     c->i486 = X86_IS486(c->model);
-    c->eflags_ext = !c->i486 ? 0 : c->model == X86_80486DX2 ? X86_AC | X86_ID : X86_AC;
+    c->eflags_ext = !c->i486 ? 0 : c->model == X86_80486DX2 ? X86_AC | X86_VIF | X86_VIP | X86_ID : X86_AC;
     if (c->i486 && !c->cache) {
         c->cache = calloc(1, sizeof(cache_t));
     }

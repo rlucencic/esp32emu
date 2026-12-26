@@ -131,7 +131,8 @@ enum {
     X86_SF = 0x0080, X86_TF = 0x0100, X86_IF = 0x0200, X86_DF = 0x0400,
     X86_OF = 0x0800, X86_IOPL = 0x3000, X86_NT = 0x4000,
     X86_RF = 0x10000, X86_VM = 0x20000,             /* the 386's */
-    X86_AC = 0x40000, X86_ID = 0x200000,            /* the 486's (ID: with CPUID) */
+    X86_AC = 0x40000, X86_VIF = 0x80000,            /* the 486's (VIF/VIP/ID: with CPUID/VME) */
+    X86_VIP = 0x100000, X86_ID = 0x200000,
 };
 
 /* The 286's MSW */
@@ -150,6 +151,9 @@ enum { X86_MSW_PE = 0x0001, X86_MSW_MP = 0x0002, X86_MSW_EM = 0x0004, X86_MSW_TS
 #define X86_CR0_AM  0x00040000u
 #define X86_CR0_NW  0x20000000u
 #define X86_CR0_CD  0x40000000u
+/* CR4 (later 486s with VME) */
+#define X86_CR4_VME 0x00000001u
+#define X86_CR4_PVI 0x00000002u
 
 typedef struct {
     uint16_t sel;                   /* the segment register as the program sees it */
@@ -355,7 +359,7 @@ struct x86 {
     x86_bus_t bus;
     struct { uint32_t base; uint16_t limit; } gdtr, idtr;    /* the 286's */
     x86_seg_t ldtr, tr;
-    uint32_t cr2, cr3;              /* the 386's */
+    uint32_t cr2, cr3, cr4;         /* the 386's (cr4: later 486s) */
     uint32_t dr[8];                 /* DR0-DR7 (4 and 5 aren't there: 6 and 7) */
     uint32_t tr67[2];               /* TR6, TR7 */
     void *tlb;                      /* (x386.c's: linear pages while paging is on) */

@@ -74,6 +74,15 @@ static bool is_denormal(f80 a)
     return exp_of(a) == 0 && a.m != 0;
 }
 
+/* Unsupported extended-precision encodings on the 387+ (exponent != 0 with
+ * integer bit 63 clear): pseudo-zero, unnormal, pseudo-infinity, pseudo-NaN.
+ * The 8087 and 80287 accept them; the 387+ raises IE on operations.
+ */
+static bool is_unsupported(const x87_t *f, f80 a)
+{
+    return f->i387 && exp_of(a) != 0 && !(a.m & HALF);
+}
+
 static f80 with_sign(f80 a, bool neg)
 {
     a.se = (uint16_t)((a.se & 0x7FFF) | (neg ? 0x8000 : 0));
@@ -479,6 +488,10 @@ static bool denormal_operand(x87_t *f, f80 a, f80 b)
 
 static bool add(x87_t *f, f80 a, f80 b, bool negate_b, f80 *r)
 {
+    if (is_unsupported(f, a) || is_unsupported(f, b)) {
+        *r = F_INDEFINITE;
+        return !raise(f, IE);
+    }
     if (negate_b) {
         b = with_sign(b, !sign_of(b));
     }
@@ -555,6 +568,10 @@ static bool add(x87_t *f, f80 a, f80 b, bool negate_b, f80 *r)
 
 static bool mul(x87_t *f, f80 a, f80 b, f80 *r)
 {
+    if (is_unsupported(f, a) || is_unsupported(f, b)) {
+        *r = F_INDEFINITE;
+        return !raise(f, IE);
+    }
     bool neg = sign_of(a) != sign_of(b);
     if (is_nan(a) || is_nan(b)) {
         return nan_result(f, a, b, r);
@@ -590,6 +607,10 @@ static bool mul(x87_t *f, f80 a, f80 b, f80 *r)
 
 static bool divide(x87_t *f, f80 a, f80 b, f80 *r)
 {
+    if (is_unsupported(f, a) || is_unsupported(f, b)) {
+        *r = F_INDEFINITE;
+        return !raise(f, IE);
+    }
     bool neg = sign_of(a) != sign_of(b);
     if (is_nan(a) || is_nan(b)) {
         return nan_result(f, a, b, r);
@@ -652,6 +673,10 @@ static bool divide(x87_t *f, f80 a, f80 b, f80 *r)
  */
 static uint16_t compare(x87_t *f, f80 a, f80 b, bool quiet)
 {
+    if (is_unsupported(f, a) || is_unsupported(f, b)) {
+        raise(f, IE);
+        return C3 | C2 | C0;
+    }
     if (is_nan(a) || is_nan(b)) {
         if (!quiet || is_snan(a) || is_snan(b)) {
             raise(f, IE);
@@ -712,7 +737,7 @@ static void set_cc(x87_t *f, uint16_t cc)
 static bool to_int(x87_t *f, f80 a, int bits, int64_t *out)
 {
     const int64_t indefinite = bits == 64 ? INT64_MIN : -(1ll << (bits - 1));
-    if (is_nan(a) || is_inf(a)) {
+    if (is_unsupported(f, a) || is_nan(a) || is_inf(a)) {
         *out = indefinite;
         return !raise(f, IE);
     }
@@ -816,6 +841,10 @@ static uint64_t to_real(x87_t *f, f80 a, int frac, int expw)
 {
     int bias = (1 << (expw - 1)) - 1, emax = (1 << expw) - 1;
     uint64_t sign = (uint64_t)sign_of(a) << (frac + expw);
+    if (is_unsupported(f, a)) {
+        raise(f, IE);
+        return (1ull << (frac + expw)) | (uint64_t)emax << frac | 1ull << (frac - 1);
+    }
     if (is_nan(a)) {
         if (!(a.m & 0x4000000000000000ull)) {
             raise(f, IE);
@@ -1083,6 +1112,12 @@ static int prem(x87_t *f, bool ieee)
     if (!get(f, 0, &a) || !get(f, 1, &b)) {
         return 125;
     }
+    if (is_unsupported(f, a) || is_unsupported(f, b)) {
+        if (!raise(f, IE)) {
+            put(f, 0, F_INDEFINITE);
+        }
+        return 125;
+    }
     if (is_nan(a) || is_nan(b)) {
         put(f, 0, nan_of(f, a, b));
         return 125;
@@ -1151,6 +1186,16 @@ static int trig(x87_t *f, uint8_t rm_byte)
     if (!get(f, 0, &a)) {
         return 250;
     }
+    if (is_unsupported(f, a)) {
+        if (!raise(f, IE)) {
+            f->sw &= ~C2;
+            put(f, 0, F_INDEFINITE);
+            if (both) {
+                push(f, F_INDEFINITE);
+            }
+        }
+        return 250;
+    }
     if (is_nan(a) || is_inf(a)) {
         f80 r = is_nan(a) ? nan_of(f, a, a) : F_INDEFINITE;
         if (is_inf(a) && raise(f, IE)) {
@@ -1216,6 +1261,8 @@ static int d9_function(x87_t *f, uint8_t rm_byte)
         a = f->st[phys(f, 0)];
         if (empty(f, 0)) {
             cc = C3 | C0;
+        } else if (is_unsupported(f, a)) {
+            cc = 0;                 /* unsupported */
         } else if (is_nan(a)) {
             cc = C0;
         } else if (is_inf(a)) {
@@ -1236,9 +1283,15 @@ static int d9_function(x87_t *f, uint8_t rm_byte)
         push(f, s_constants[rm_byte - 0xE8]);
         return rm_byte == 0xEE ? 14 : 20;
     case 0xF0:                      /* F2XM1 */
-        if (get(f, 0, &a) && !is_nan(a)) {
-            put(f, 0, from_double(f, expm1(to_double(a) * M_LN2)));
-            raise(f, PE);
+        if (get(f, 0, &a)) {
+            if (is_unsupported(f, a)) {
+                if (!raise(f, IE)) {
+                    put(f, 0, F_INDEFINITE);
+                }
+            } else if (!is_nan(a)) {
+                put(f, 0, from_double(f, expm1(to_double(a) * M_LN2)));
+                raise(f, PE);
+            }
         }
         return 500;
     case 0xF1:                      /* FYL2X: ST(1) * log2(ST) */
@@ -1247,7 +1300,12 @@ static int d9_function(x87_t *f, uint8_t rm_byte)
             return 900;
         }
         double x = to_double(a), y = to_double(b);
-        if (is_nan(a) || is_nan(b)) {
+        if (is_unsupported(f, a) || is_unsupported(f, b)) {
+            r = F_INDEFINITE;
+            if (raise(f, IE)) {
+                return 900;
+            }
+        } else if (is_nan(a) || is_nan(b)) {
             r = nan_of(f, a, b);
         } else if (rm_byte == 0xF1 ? x < 0 : x < -1) {
             r = F_INDEFINITE;
@@ -1270,7 +1328,7 @@ static int d9_function(x87_t *f, uint8_t rm_byte)
     }
     case 0xF2:                      /* FPTAN: tan(ST) as ST(1) / ST, 1 the divisor */
         if (get(f, 0, &a)) {
-            if (is_nan(a) || is_inf(a)) {
+            if (is_unsupported(f, a) || is_nan(a) || is_inf(a)) {
                 if (!raise(f, IE)) {
                     put(f, 0, F_INDEFINITE);
                     push(f, F_INDEFINITE);
@@ -1289,10 +1347,17 @@ static int d9_function(x87_t *f, uint8_t rm_byte)
         return 450;
     case 0xF3:                      /* FPATAN: atan(ST(1) / ST) */
         if (get(f, 0, &a) && get(f, 1, &b)) {
-            r = is_nan(a) || is_nan(b) ? nan_of(f, a, b) : from_double(f, atan2(to_double(b), to_double(a)));
+            if (is_unsupported(f, a) || is_unsupported(f, b)) {
+                if (raise(f, IE)) {
+                    return 650;
+                }
+                r = F_INDEFINITE;
+            } else {
+                r = is_nan(a) || is_nan(b) ? nan_of(f, a, b) : from_double(f, atan2(to_double(b), to_double(a)));
+                raise(f, PE);
+            }
             put(f, 1, r);
             pop(f);
-            raise(f, PE);
         }
         return 650;
     case 0xF4: {                    /* FXTRACT: the exponent, then the significand */
@@ -1301,7 +1366,12 @@ static int d9_function(x87_t *f, uint8_t rm_byte)
         }
         int e;
         uint64_t m;
-        if (is_nan(a) || is_inf(a)) {
+        if (is_unsupported(f, a)) {
+            if (!raise(f, IE)) {
+                put(f, 0, F_INDEFINITE);
+                push(f, F_INDEFINITE);
+            }
+        } else if (is_nan(a) || is_inf(a)) {
             f80 x = is_inf(a) ? inf(false) : a;
             put(f, 0, x);
             push(f, a);
@@ -1334,7 +1404,12 @@ static int d9_function(x87_t *f, uint8_t rm_byte)
         return f->i387 ? trig(f, rm_byte) : 3;
     case 0xFA:                      /* FSQRT */
         if (get(f, 0, &a)) {
-            if (is_nan(a)) {
+            if (is_unsupported(f, a)) {
+                r = F_INDEFINITE;
+                if (raise(f, IE)) {
+                    return 180;
+                }
+            } else if (is_nan(a)) {
                 r = nan_of(f, a, a);
             } else if (sign_of(a) && !is_zero(a)) {
                 r = F_INDEFINITE;
@@ -1385,11 +1460,23 @@ static int d9_function(x87_t *f, uint8_t rm_byte)
         return 180;
     case 0xFC:                      /* FRNDINT */
         if (get(f, 0, &a)) {
-            put(f, 0, is_nan(a) ? nan_of(f, a, a) : round_int(f, a));
+            if (is_unsupported(f, a)) {
+                if (!raise(f, IE)) {
+                    put(f, 0, F_INDEFINITE);
+                }
+            } else {
+                put(f, 0, is_nan(a) ? nan_of(f, a, a) : round_int(f, a));
+            }
         }
         return 45;
     case 0xFD: {                    /* FSCALE: ST * 2^trunc(ST(1)) */
         if (!get(f, 0, &a) || !get(f, 1, &b)) {
+            return 35;
+        }
+        if (is_unsupported(f, a) || is_unsupported(f, b)) {
+            if (!raise(f, IE)) {
+                put(f, 0, F_INDEFINITE);
+            }
             return 35;
         }
         if (is_nan(a) || is_nan(b)) {
