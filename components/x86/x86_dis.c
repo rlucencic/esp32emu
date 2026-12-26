@@ -355,6 +355,15 @@ static void decode_0f(dis_t *d)
         }
         return;
     }
+    case 0x30:
+        if (d->i486) { mnem(d, "WRMSR"); return; }
+        break;
+    case 0x31:
+        if (d->i486) { mnem(d, "RDTSC"); return; }
+        break;
+    case 0x32:
+        if (d->i486) { mnem(d, "RDMSR"); return; }
+        break;
     case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87:
     case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x8C: case 0x8D: case 0x8E: case 0x8F: {
         int32_t v = d->o32 ? (int32_t)b32(d) : (int16_t)b16(d);
@@ -404,6 +413,16 @@ static void decode_0f(dis_t *d)
         put(d, "%s,", regw(d, m.reg));
         rm_op(d, &m, 1, 0);
         return;
+    case 0xC7:
+        if (d->i486) {
+            m = modrm(d);
+            if (m.reg == 1 && m.mod != 3) {
+                mnem(d, "CMPXCHG8B");
+                rm_op(d, &m, 1, 0);
+                return;
+            }
+        }
+        break;
     case 0xB0: case 0xB1: case 0xC0: case 0xC1:
         if (d->i486) {
             m = modrm(d);

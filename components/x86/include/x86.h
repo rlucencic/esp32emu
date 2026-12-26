@@ -110,16 +110,20 @@ enum {
     X86_NO_WRITE = 0x02,            /* writes go to bus.write (ROM: it ignores them) */
 };
 
-/* The 486s (x386.c too): the DX with its FPU, the SX without, the DX2 (the
- * DX's core at twice its bus's clock, and CPUID)
+/* The 486s and Pentium (x386.c too): the DX with its FPU, the SX without,
+ * the DX2 (the DX's core at twice its bus's clock, and CPUID), and the
+ * Pentium (P54C: RDTSC, RDMSR/WRMSR, CMPXCHG8B, CR4.PSE 4 MB pages)
  */
 typedef enum {
-    X86_8088, X86_8086, X86_80286, X86_80386, X86_80386SX, X86_80486, X86_80486SX, X86_80486DX2
+    X86_8088, X86_8086, X86_80286, X86_80386, X86_80386SX, X86_80486, X86_80486SX, X86_80486DX2,
+    X86_PENTIUM
 } x86_model_t;
 
-#define X86_IS486(m)    ((m) >= X86_80486)
-/* The 32-bit address bus: the 386DX and the 486s (the 386SX's is 24 bits) */
-#define X86_BUS32(m)    ((m) == X86_80386 || (m) >= X86_80486)
+#define X86_IS486(m)     ((m) >= X86_80486)
+#define X86_ISP5(m)      ((m) >= X86_PENTIUM)
+#define X86_HAS_CPUID(m) ((m) >= X86_80486DX2)
+/* The 32-bit address bus: the 386DX, 486s and Pentium (the 386SX's is 24 bits) */
+#define X86_BUS32(m)     ((m) == X86_80386 || (m) >= X86_80486)
 
 /* Registers as encoded in instructions */
 enum { X86_AX, X86_CX, X86_DX, X86_BX, X86_SP, X86_BP, X86_SI, X86_DI };
@@ -151,9 +155,13 @@ enum { X86_MSW_PE = 0x0001, X86_MSW_MP = 0x0002, X86_MSW_EM = 0x0004, X86_MSW_TS
 #define X86_CR0_AM  0x00040000u
 #define X86_CR0_NW  0x20000000u
 #define X86_CR0_CD  0x40000000u
-/* CR4 (later 486s with VME) */
+/* CR4 (later 486s with VME, Pentium with TSD/DE/PSE/MCE) */
 #define X86_CR4_VME 0x00000001u
 #define X86_CR4_PVI 0x00000002u
+#define X86_CR4_TSD 0x00000004u
+#define X86_CR4_DE  0x00000008u
+#define X86_CR4_PSE 0x00000010u
+#define X86_CR4_MCE 0x00000040u
 
 typedef struct {
     uint16_t sel;                   /* the segment register as the program sees it */
@@ -373,8 +381,11 @@ struct x86 {
     uint32_t dram_page;             /* the page used last */
     uint32_t slow_lo, slow_n;       /* a slow window (x86_set_slow(): the ISA bus's video memory) */
     uint8_t slow_clk;               /* and each 16-bit transfer's clocks there past a DRAM one's */
-    /* The 486 (x386.c's, x86_set_cache_bus()) */
+    /* The 486 and Pentium (x386.c's, x86_set_cache_bus()) */
     bool i486;
+    bool i586;
+    uint64_t tsc_offset;            /* Pentium TSC offset (WRMSR 0x10) */
+    uint64_t msr_mc_addr, msr_mc_type;  /* Pentium machine-check MSRs 0x00, 0x01 */
     bool ac_armed;                  /* CR0.AM and EFLAGS.AC: the alignment check at CPL 3 */
     uint32_t eflags_ext;            /* EFLAGS bits past the 386's it keeps: AC, and ID with CPUID */
     void *cache;                    /* its 8 KB cache's tags (timing only) */

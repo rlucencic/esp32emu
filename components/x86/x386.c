@@ -430,7 +430,7 @@ typedef struct {
     uint8_t user, rw, dirty, pcd;   /* U/S and R/W of both levels; D set; 486 PCD */
 } tlb_t;
 
-enum { PTE_P = 0x01, PTE_RW = 0x02, PTE_US = 0x04, PTE_PWT = 0x08, PTE_PCD = 0x10, PTE_A = 0x20, PTE_D = 0x40 };
+enum { PTE_P = 0x01, PTE_RW = 0x02, PTE_US = 0x04, PTE_PWT = 0x08, PTE_PCD = 0x10, PTE_A = 0x20, PTE_D = 0x40, PTE_PS = 0x80 };
 
 #define PG(c)   ((c)->cr0 & X86_CR0_PG)
 /* The 486's WP (the 386's CR0 reads its reserved bits as 1: bit 16 too) */
@@ -463,6 +463,25 @@ static NOINLINE uint32_t walk(x86_t *c, uint32_t lin, bool write)
     uint32_t pde = phys_rd32(c, pde_at);
     if (!(pde & PTE_P)) {
         page_fault(c, lin, err);
+    }
+    if (UNLIKELY(c->i586 && (c->cr4 & X86_CR4_PSE) && (pde & PTE_PS))) {
+        /* 4 MB page (Pentium PSE) */
+        const bool us = (pde & PTE_US) != 0, rw = (pde & PTE_RW) != 0;
+        if (user ? !us || (write && !rw) : write && !rw && WP(c)) {
+            page_fault(c, lin, err | 1);
+        }
+        uint32_t npde = pde | PTE_A | (write ? PTE_D : 0);
+        if (npde != pde) {
+            phys_wr32(c, pde_at, npde);
+        }
+        tlb_t *t = &((tlb_t *)c->tlb)[(lin >> 12) & (TLB_N - 1)];
+        t->tag = (lin & ~0xFFFu) | 1;
+        t->phys = (npde & 0xFFC00000u) | (lin & 0x003FF000u);
+        t->user = us;
+        t->rw = rw;
+        t->dirty = (npde & PTE_D) != 0;
+        t->pcd = (npde & PTE_PCD) != 0;
+        return t->phys | (lin & 0xFFF);
     }
     const uint32_t pte_at = (pde & ~0xFFFu) + (((lin >> 12) & 0x3FF) << 2);
     uint32_t pte = phys_rd32(c, pte_at);
@@ -3482,9 +3501,8 @@ static void invlpg(x86_t *c, uint32_t lin)
     c->resync = true;
 }
 
-/* CPUID (the 486DX2): leaf 0 the highest leaf and "GenuineIntel", leaf 1
- * (and beyond: the highest's) family 4, model 3 (the DX2), stepping 5, the
- * FPU its only feature
+/* CPUID (the 486DX2 and Pentium): leaf 0 the highest leaf and "GenuineIntel",
+ * leaf 1 family/model/stepping and feature flags
  */
 static void cpuid(x86_t *c)
 {
@@ -3493,6 +3511,13 @@ static void cpuid(x86_t *c)
         EBX = 0x756E6547;           /* "Genu" */
         EDX = 0x49656E69;           /* "ineI" */
         ECX = 0x6C65746E;           /* "ntel" */
+        return;
+    }
+    if (c->i586) {
+        EAX = 0x52C;                /* Pentium P54C (family 5, model 2, stepping C) */
+        EBX = ECX = 0;
+        /* FPU | VME | DE | PSE | TSC | MSR | MCE | CX8 */
+        EDX = (c->has_fpu ? 1u : 0u) | 0x000001BEu;
         return;
     }
     EAX = 0x435;
@@ -4653,7 +4678,8 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
      * with memory
      */
     if (lock && !(op == 0xAB || op == 0xB3 || op == 0xBB || op == 0xBA ||
-                  (c->i486 && (op == 0xB0 || op == 0xB1 || op == 0xC0 || op == 0xC1)))) {
+                  (c->i486 && (op == 0xB0 || op == 0xB1 || op == 0xC0 || op == 0xC1)) ||
+                  (c->i586 && op == 0xC7))) {
         undefined(c);
     }
     switch (op) {
@@ -4772,8 +4798,57 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
         cache_clear(c);             /* (written through: nothing to write back) */
         c->clk += op == 0x08 ? 4 : 5;
         break;
-    case 0xA2:                                      /* CPUID (the DX2) */
-        if (c->model != X86_80486DX2) {
+    case 0x30:                                      /* WRMSR (Pentium) */
+        if (!c->i586) {
+            undefined(c);
+        }
+        cpl0(c);
+        if (ECX == 0x10) {
+            c->tsc_offset = (((uint64_t)EDX << 32) | EAX) - (c->cycles + (uint64_t)c->clk);
+        } else if (ECX == 0x00) {
+            c->msr_mc_addr = ((uint64_t)EDX << 32) | EAX;
+        } else if (ECX == 0x01) {
+            c->msr_mc_type = ((uint64_t)EDX << 32) | EAX;
+        } else if (ECX > 0x13) {
+            fault_err(c, 13, 0);
+        }
+        c->clk += 30;
+        break;
+    case 0x31: {                                    /* RDTSC (Pentium) */
+        if (!c->i586) {
+            undefined(c);
+        }
+        if (PE(c) && c->cpl != 0 && (c->cr4 & X86_CR4_TSD)) {
+            fault_err(c, 13, 0);
+        }
+        uint64_t tsc = c->cycles + (uint64_t)c->clk + c->tsc_offset;
+        EAX = (uint32_t)tsc;
+        EDX = (uint32_t)(tsc >> 32);
+        c->clk += 11;
+        break;
+    }
+    case 0x32: {                                    /* RDMSR (Pentium) */
+        if (!c->i586) {
+            undefined(c);
+        }
+        cpl0(c);
+        uint64_t mv = 0;
+        if (ECX == 0x10) {
+            mv = c->cycles + (uint64_t)c->clk + c->tsc_offset;
+        } else if (ECX == 0x00) {
+            mv = c->msr_mc_addr;
+        } else if (ECX == 0x01) {
+            mv = c->msr_mc_type;
+        } else if (ECX > 0x13) {
+            fault_err(c, 13, 0);
+        }
+        EAX = (uint32_t)mv;
+        EDX = (uint32_t)(mv >> 32);
+        c->clk += 20;
+        break;
+    }
+    case 0xA2:                                      /* CPUID (the DX2 and Pentium) */
+        if (!X86_HAS_CPUID(c->model)) {
             undefined(c);
         }
         cpuid(c);
@@ -4814,6 +4889,33 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
         c->clk += m.mod == 3 ? 3 : 4;
         break;
     }
+    case 0xC7: {                                    /* CMPXCHG8B m64 (Pentium) */
+        if (!c->i586) {
+            undefined(c);
+        }
+        decode(c, q, &m, so, a32);
+        if (m.reg != 1 || m.mod == 3) {
+            undefined(c);
+        }
+        if (UNLIKELY(c->ac_armed)) {
+            align_check(c, c->seg[m.seg].base + m.off, 8);
+        }
+        const uint32_t lo = rdw(c, m.seg, m.off, 4);
+        const uint32_t hi = rdw(c, m.seg, m.off + 4, 4);
+        if (lo == EAX && hi == EDX) {
+            set_flag(c, ZF, true);
+            wrw(c, m.seg, m.off, EBX, 4);
+            wrw(c, m.seg, m.off + 4, ECX, 4);
+        } else {
+            set_flag(c, ZF, false);
+            wrw(c, m.seg, m.off, lo, 4);
+            wrw(c, m.seg, m.off + 4, hi, 4);
+            EAX = lo;
+            EDX = hi;
+        }
+        c->clk += 10;
+        break;
+    }
     case 0xC8: case 0xC9: case 0xCA: case 0xCB: case 0xCC: case 0xCD: case 0xCE: case 0xCF:
         if (!c->i486) {                             /* BSWAP (the 486) */
             undefined(c);
@@ -4841,7 +4943,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             case 2: R32(rm) = c->cr2; break;
             case 3: R32(rm) = c->cr3; break;
             case 4:
-                if (c->model != X86_80486DX2) {
+                if (!X86_HAS_CPUID(c->model)) {
                     undefined(c);
                 }
                 R32(rm) = c->cr4;
@@ -4854,15 +4956,23 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             case 0: set_cr0(c, R32(rm)); break;
             case 2: c->cr2 = R32(rm); break;
             case 3: c->cr3 = R32(rm); tlb_flush(c); break;
-            case 4:
-                if (c->model != X86_80486DX2) {
+            case 4: {
+                if (!X86_HAS_CPUID(c->model)) {
                     undefined(c);
                 }
-                if (R32(rm) & ~(X86_CR4_VME | X86_CR4_PVI)) {
+                const uint32_t allowed = c->i586
+                    ? (X86_CR4_VME | X86_CR4_PVI | X86_CR4_TSD | X86_CR4_DE | X86_CR4_PSE | X86_CR4_MCE)
+                    : (X86_CR4_VME | X86_CR4_PVI);
+                if (R32(rm) & ~allowed) {
                     fault_err(c, 13, 0);
                 }
+                const uint32_t was = c->cr4;
                 c->cr4 = R32(rm);
+                if ((was ^ c->cr4) & X86_CR4_PSE) {
+                    tlb_flush(c);
+                }
                 break;
+            }
             default: undefined(c);
             }
             break;
@@ -5248,7 +5358,8 @@ void x386_init(x86_t *c)
         c->tlb = calloc(TLB_N, sizeof(tlb_t));
     }
     c->i486 = X86_IS486(c->model);
-    c->eflags_ext = !c->i486 ? 0 : c->model == X86_80486DX2 ? X86_AC | X86_VIF | X86_VIP | X86_ID : X86_AC;
+    c->i586 = X86_ISP5(c->model);
+    c->eflags_ext = !c->i486 ? 0 : X86_HAS_CPUID(c->model) ? X86_AC | X86_VIF | X86_VIP | X86_ID : X86_AC;
     if (c->i486 && !c->cache) {
         c->cache = calloc(1, sizeof(cache_t));
     }
@@ -5369,14 +5480,17 @@ void x386_reset(x86_t *c)
     } else {
         c->cr0 = 0x7FFFFFE0 | (c->has_fpu ? X86_CR0_ET : 0);    /* ET: the 387 found on ERROR# */
     }
-    c->cr2 = c->cr3 = 0;
+    c->cr2 = c->cr3 = c->cr4 = 0;
+    c->tsc_offset = 0;
+    c->msr_mc_addr = c->msr_mc_type = 0;
     memset(c->dr, 0, sizeof(c->dr));
     c->dr[6] = 0xFFFF0FF0;
     c->dr[7] = 0x400;
     /* DX after reset: the component and revision (a 386DX D1: 0308; SX
-     * 2308; the 486s family 4: the DX model 0, the SX 2, the DX2 3)
+     * 2308; the 486s family 4: the DX model 0, the SX 2, the DX2 3;
+     * Pentium P54C: 052C)
      */
-    static const uint16_t signature[3] = { 0x0402, 0x0422, 0x0435 };
+    static const uint16_t signature[4] = { 0x0402, 0x0422, 0x0435, 0x052C };
     EDX = c->i486 ? signature[c->model - X86_80486] : c->model == X86_80386SX ? 0x2308 : 0x0308;
     if (c->i486) {
         cache_clear(c);
