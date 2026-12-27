@@ -197,8 +197,9 @@ static const emudbg_reg_t s_regs32[] = {
     { "CS", 16, 0, NULL }, { "DS", 16, 0, NULL }, { "ES", 16, 0, NULL }, { "SS", 16, 0, NULL },
     { "FS", 16, 0, NULL }, { "GS", 16, 0, NULL },
     { "EIP", 32, 0, NULL },
-    { "EFLAGS", 32, EMUDBG_REG_FLAGS, "----------I--AVR-N--ODITSZ-A-P-C" },
-    { "CR0", 32, EMUDBG_REG_RO, NULL }, { "CR2", 32, EMUDBG_REG_RO, NULL }, { "CR3", 32, EMUDBG_REG_RO, NULL },
+    { "EFLAGS", 32, EMUDBG_REG_FLAGS, "----------IPFAVR-N--ODITSZ-A-P-C" },
+    { "CR0", 32, EMUDBG_REG_RO, NULL }, { "CR2", 32, EMUDBG_REG_RO, NULL },
+    { "CR3", 32, EMUDBG_REG_RO, NULL }, { "CR4", 32, EMUDBG_REG_RO, NULL },
     { "PC", 32, EMUDBG_REG_PC, NULL },
     { "SSP", 32, EMUDBG_REG_SP | EMUDBG_REG_RO, NULL },
     { "clocks", 32, EMUDBG_REG_RO, NULL },
@@ -209,7 +210,7 @@ static const emudbg_reg_t s_regs32[] = {
     { "ST6", 32, EMUDBG_REG_FLOAT | EMUDBG_REG_RO, NULL }, { "ST7", 32, EMUDBG_REG_FLOAT | EMUDBG_REG_RO, NULL },
 };
 
-enum { E_EAX, E_ESP = 7, E_CS, E_DS, E_ES, E_SS, E_FS, E_GS, E_EIP, E_EFLAGS, E_CR0, E_CR2, E_CR3, E_PC, E_SSP,
+enum { E_EAX, E_ESP = 7, E_CS, E_DS, E_ES, E_SS, E_FS, E_GS, E_EIP, E_EFLAGS, E_CR0, E_CR2, E_CR3, E_CR4, E_PC, E_SSP,
        E_CLOCKS, E_FCW, E_FSW, E_FTW, E_ST0 };
 
 static const uint8_t s_seg32[6] = { X86_CS, X86_DS, X86_ES, X86_SS, X86_FS, X86_GS };
@@ -241,6 +242,7 @@ static uint32_t get_reg32(emudbg_cpu_t *cpu, int reg)
     case E_CR0: return c->cr0;
     case E_CR2: return c->cr2;
     case E_CR3: return c->cr3;
+    case E_CR4: return c->cr4;
     case E_PC: return linear32(c, X86_CS, c->eip);
     case E_SSP: return stack32(cpu);
     case E_CLOCKS: return get_reg(cpu, R_CLOCKS);

@@ -665,6 +665,9 @@ static INLINE void cache_write(x86_t *c, uint32_t pa, int w)
     const int way = cache_way(k, line);
     if (way >= 0) {
         cache_touch(k, line & (CACHE_SETS - 1), way);
+        if (c->i586 && !uncached(c, pa)) {
+            return;                 /* Pentium write-back D-cache hit */
+        }
     }
     if (c->wb[c->wb_i] > c->clk) {
         c->clk = c->wb[c->wb_i];    /* (the buffer full: until its oldest is written) */
@@ -1441,7 +1444,7 @@ static INLINE void decode(x86_t *c, code_t *q, modrm_t *m, int so, bool a32)
         }
         off &= 0xFFFF;
         if (m->rm < 4) {
-            c->clk += c->i486;      /* ([BX+SI] and the like) */
+            c->clk += c->i486 && !c->i586;  /* 486 base+index penalty; Pentium AGU has none */
         }
     } else {
         if (m->rm == 4) {
@@ -1458,7 +1461,7 @@ static INLINE void decode(x86_t *c, code_t *q, modrm_t *m, int so, bool a32)
             if (index != 4) {
                 off += R32(index) << scale;
                 if (!(base == 5 && m->mod == 0)) {
-                    c->clk += c->i486;
+                    c->clk += c->i486 && !c->i586;
                 }
             } else if (scale != 0 && !(base == 5 && m->mod == 0)) {
                 off = off << scale;     /* (the undefined rows: the base scaled) */
@@ -1743,10 +1746,13 @@ static uint32_t muldiv_clocks(int op, uint32_t v, int w)
 /* The 486's: MUL and IMUL 13 to 18, 26, 42 by the multiplier (the 386's
  * early out, 4 more), DIV and IDIV fixed; a memory operand none more
  */
-static uint32_t muldiv486_clocks(int op, uint32_t v, int w)
+static uint32_t muldiv486_clocks(const x86_t *c, int op, uint32_t v, int w)
 {
     static const uint8_t div[2][3] = { { 16, 24, 40 }, { 19, 27, 43 } };
-    return op < 6 ? mul_clocks(v, op == 5, w) + 4 : div[op == 7][w];
+    if (op < 6) {
+        return c->i586 ? (w == 2 ? 10u : 11u) : mul_clocks(v, op == 5, w) + 4;
+    }
+    return div[op == 7][w];
 }
 
 /* DIV's flags, undefined in Intel's books: a restoring divide's last trial
@@ -3202,10 +3208,21 @@ static NOINLINE void string_op(x86_t *c, uint8_t op, int rep, int so, int w, boo
      * STOS LODS SCAS INS OUTS); the 386's, the 486's (its INS and OUTS in
      * protected mode below)
      */
-    static const uint8_t once_t[2][7] = { { 7, 10, 4, 5, 7, 15, 14 }, { 7, 8, 5, 5, 6, 17, 17 } },
-                         start_t[2][7] = { { 7, 5, 5, 5, 5, 13, 12 }, { 12, 7, 7, 7, 7, 16, 17 } },
-                         round_t[2][7] = { { 4, 9, 5, 6, 8, 6, 5 }, { 3, 7, 4, 4, 5, 8, 5 } };
-    const uint8_t *once = once_t[c->i486], *start = start_t[c->i486], *round = round_t[c->i486];
+    static const uint8_t once_t[3][7] = {
+        { 7, 10, 4, 5, 7, 15, 14 },
+        { 7, 8, 5, 5, 6, 17, 17 },
+        { 4, 5, 3, 2, 4, 17, 17 },
+    }, start_t[3][7] = {
+        { 7, 5, 5, 5, 5, 13, 12 },
+        { 12, 7, 7, 7, 7, 16, 17 },
+        { 12, 8, 9, 7, 8, 16, 17 },
+    }, round_t[3][7] = {
+        { 4, 9, 5, 6, 8, 6, 5 },
+        { 3, 7, 4, 4, 5, 8, 5 },
+        { 1, 4, 1, 2, 4, 8, 5 },
+    };
+    const int ci = c->i586 ? 2 : c->i486;
+    const uint8_t *once = once_t[ci], *start = start_t[ci], *round = round_t[ci];
     int k;
     switch (op & 0xFE) {
     case 0xA4: k = 0; break;
@@ -3565,7 +3582,7 @@ dispatch:
     case 0xF2: case 0xF3:
         rep = op;
     prefix:
-        c->clk += c->i486;          /* (the 486 decodes a prefix a clock) */
+        c->clk += c->i486 && !c->i586;  /* (the 486 decodes a prefix a clock) */
         if (!capped) {
             /* Prefixes make an instruction longer than 15 bytes: the fast
              * reads cut at its 15th (back after it: resync)
@@ -4529,7 +4546,7 @@ dispatch:
             }
             v = get_rm(c, &m, w);
             muldiv(c, m.reg, v, w);
-            c->clk += c->i486 ? muldiv486_clocks(m.reg, v, w) : muldiv_clocks(m.reg, v, w) + (m.mod != 3 ? 3 : 0);
+            c->clk += c->i486 ? muldiv486_clocks(c, m.reg, v, w) : muldiv_clocks(m.reg, v, w) + (m.mod != 3 ? 3 : 0);
             break;
         }
         break;
@@ -5411,6 +5428,10 @@ static bool quiet_xlate(const x86_t *c, uint32_t addr, uint32_t *pa)
         uint32_t pde = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
         if (!(pde & PTE_P)) {
             return false;
+        }
+        if (c->i586 && (c->cr4 & X86_CR4_PSE) && (pde & PTE_PS)) {
+            *pa = ((pde & ~0x3FFFFFu) | (addr & 0x3FFFFFu)) & c->addr_mask;
+            return true;
         }
         uint32_t pte_at = ((pde & ~0xFFFu) + (((addr >> 12) & 0x3FF) << 2)) & c->addr_mask;
         e = page_entry(c, pte_at);
