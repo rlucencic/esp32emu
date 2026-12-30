@@ -101,6 +101,10 @@ typedef struct {
     bool ready_motor;
     uint8_t motor_track0;
     bool pcw_units;
+    /* Optional monotonic clock in microseconds for 300 RPM (200 ms/rev)
+     * floppy rotation timing (READ ID angular position + sector search delay)
+     */
+    uint64_t (*clock_us)(void);
 } upd765_wiring_t;
 
 void upd765_wire(const upd765_wiring_t *wiring);

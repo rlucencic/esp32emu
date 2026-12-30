@@ -118,7 +118,31 @@ static struct {
     bool moving_on;             /* looking for the next sector after one went through */
     bool at_no_next;            /* that found none ("no data"), result unread */
     int scan_cmp;               /* SCAN: 0 equal so far, -1 disk < cpu, +1 disk > cpu */
+    uint64_t ready_us;          /* rotation delay target (when w.clock_us is set) */
 } f;
+
+#define REV_US  200000ull       /* 300 RPM = 200 ms per revolution */
+
+static void rot_delay_for(const track_t *trk, const sector_t *sec)
+{
+    if (!w.clock_us || !trk || !sec || trk->nsec == 0) {
+        f.ready_us = 0;
+        return;
+    }
+    int idx = (int)(sec - trk->sec);
+    if (idx < 0 || idx >= trk->nsec) {
+        f.ready_us = 0;
+        return;
+    }
+    uint64_t now = w.clock_us();
+    uint64_t pos = now % REV_US;
+    uint64_t target = (uint64_t)idx * REV_US / (uint64_t)trk->nsec;
+    uint64_t wait = target >= pos ? (target - pos) : (REV_US - pos + target);
+    if (wait < 100) {
+        wait = 100;
+    }
+    f.ready_us = now + wait;
+}
 
 static bool is_scan(uint8_t op)
 {
@@ -1092,7 +1116,19 @@ static void execute(void)
         } else if (f.trk == NULL || f.trk->nsec == 0) {
             rw_error(0x40, 0x01, 0);
         } else {
-            sector_t *s = &f.trk->sec[disk()->id_index++ % f.trk->nsec];
+            int idx;
+            if (w.clock_us) {
+                uint64_t now = w.clock_us();
+                idx = (int)((now % REV_US) * (uint64_t)f.trk->nsec / REV_US);
+                if (idx == (int)(disk()->id_index % f.trk->nsec)) {
+                    idx = (idx + 1) % f.trk->nsec;
+                }
+                disk()->id_index = (uint8_t)idx;
+                rot_delay_for(f.trk, &f.trk->sec[idx]);
+            } else {
+                idx = disk()->id_index++ % f.trk->nsec;
+            }
+            sector_t *s = &f.trk->sec[idx];
             f.c = s->c;
             f.h = s->h;
             f.r = s->r;
@@ -1104,6 +1140,9 @@ static void execute(void)
     case 0x02: case 0x05: case 0x06: case 0x09: case 0x0C:
     case 0x11: case 0x19: case 0x1D:
         start_rw();
+        if (w.clock_us && f.trk && f.sec && (f.phase == PH_EXEC_READ || f.phase == PH_EXEC_WRITE)) {
+            rot_delay_for(f.trk, f.sec);
+        }
         break;
     case 0x0D:                          /* FORMAT TRACK */
         f.c = f.h = f.r = 0;
@@ -1144,6 +1183,12 @@ static void execute(void)
 
 uint8_t upd765_status(void)
 {
+    if (w.clock_us && f.ready_us) {
+        if (w.clock_us() < f.ready_us) {
+            return f.msr & ~0x80u;      /* busy: waiting for sector to rotate under head */
+        }
+        f.ready_us = 0;
+    }
     return f.msr;
 }
 
