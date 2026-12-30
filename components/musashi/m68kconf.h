@@ -89,7 +89,11 @@
 #define M68K_EMULATE_040            OPT_OFF
 #elif defined(M68K_68020)
 #define M68K_EMULATE_030            OPT_OFF
+#ifdef M68K_PMMU
+#define M68K_EMULATE_PMMU           OPT_ON
+#else
 #define M68K_EMULATE_PMMU           OPT_OFF
+#endif
 #define M68K_FIXED_CPU_TYPE         CPU_TYPE_020
 #elif defined(M68K_RUNTIME)
 #define M68K_EMULATE_030            OPT_OFF

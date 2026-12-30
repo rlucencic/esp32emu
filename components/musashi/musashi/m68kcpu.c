@@ -1253,6 +1253,11 @@ void m68k_set_fpu(int on)
 	m68ki_cpu.has_fpu = on == 2 ? 2 : on != 0;     /* (2: a 68882) */
 }
 
+void m68k_set_pmmu(int on)
+{
+	m68ki_cpu.has_pmmu = on != 0;
+}
+
 int m68k_mmu_walking(void)
 {
 	return pmmu_walking;

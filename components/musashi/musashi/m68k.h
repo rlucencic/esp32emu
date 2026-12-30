@@ -378,6 +378,9 @@ int m68k_packed_dispatch(void);
  */
 void m68k_set_fpu(int on);
 
+/* An external 68851 PMMU coprocessor beside a 68020 (requires M68K_PMMU) */
+void m68k_set_pmmu(int on);
+
 /* True while the 68030's MMU reads or updates its descriptors: supervisor
  * data accesses, whatever the access they translate
  */
