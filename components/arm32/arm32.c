@@ -881,6 +881,8 @@ static void exec_insn(arm32_t *c, uint32_t pc, uint32_t insn)
             if (mode_is_32(c->cpsr)) {
                 if (write_rd && !mode_is_user(c->cpsr)) {
                     switch_mode(c, c->spsr);
+                } else if (!write_rd && !(c->cp15_ctrl & ARM32_CP15_P)) {
+                    c->cpsr = (c->cpsr & ~ARM32_FLAGS) | (res & ARM32_FLAGS);
                 }
             } else {
                 set_psr_26(c, res, true);
